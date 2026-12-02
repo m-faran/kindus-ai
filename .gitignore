@@ -1,0 +1,12 @@
+.env
+.venv/
+media/
+output/
+temp_scene.py
+__pycache__/
+*.pyc
+.pytest_cache/
+.next/
+node_modules/
+
+*_scene.py 
