@@ -21,7 +21,7 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "gemini-3.5-flash-lite",
         "key_env": "GEMINI_API_KEY",
     },
 }
@@ -216,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=None,
-        help="Model name override (e.g., openai/gpt-oss-120b or gemini-2.5-flash).",
+        help="Model name override (e.g., openai/gpt-oss-120b or gemini-3.5-flash-lite).",
     )
     parser.add_argument(
         "--script-path",

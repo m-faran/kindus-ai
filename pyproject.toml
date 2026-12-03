@@ -8,6 +8,10 @@ dependencies = [
     "pydantic>=2.0.0",
     "python-dotenv>=1.0.0",
     "manim>=0.18.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "psycopg[binary]>=3.2.0",
+    "pgvector>=0.3.6",
 ]
 
 [tool.uv]

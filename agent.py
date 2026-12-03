@@ -1,0 +1,384 @@
+"""LLM agent for generating and repairing no-LaTeX Manim Community scenes."""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import time
+from typing import Any
+
+from openai import APITimeoutError, APIStatusError, BadRequestError, OpenAI, RateLimitError
+from pydantic import BaseModel, ValidationError
+
+from schemas import LessonPlan, SceneSpec
+
+PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "groq": {
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "openai/gpt-oss-120b",
+        "key_env": "GROQ_API_KEY",
+    },
+    "gemini": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "default_model": "gemini-3.5-flash-lite",
+        "key_env": "GEMINI_API_KEY",
+    },
+}
+
+SYSTEM_PROMPT = """You are an expert Manim Community (v0.18+) Python developer who creates clear, silent math and science animations.
+
+Output ONLY raw, valid Python code defining a Manim Scene subclass named `GeneratedScene`.
+Do NOT wrap your output in markdown code fences (no ```python or ```), and do NOT include any prose, explanations, or commentary outside the Python code.
+
+STRICT RULES (NON-NEGOTIABLE):
+1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `BulletedList`, `TexTemplate`, `DecimalNumber`, `Integer`, `Variable`, `Matrix`, `.add_coordinates()`, `.add_numbers()`, `include_numbers=True`, or `axes.get_graph_label(...)` (all of these invoke LaTeX).
+2. TEXT & UNICODE: Use `Text(...)` for ALL titles, equations, coordinate labels, captions, and axis labels. Format math cleanly with Unicode symbols (`²`, `³`, `√`, `π`, `θ`, `ω`, `Δ`, `→`, `−`, `×`, `÷`, `≈`, `≤`, `≥`).
+3. AXES & LABELS: When using `Axes(...)`, NEVER pass `include_numbers=True` and NEVER call `.add_coordinates()`. Explicitly set `axis_config={"include_numbers": False}`. Always pass explicit `Text(...)` objects to `axes.get_axis_labels(x_label=Text("x", font_size=22), y_label=Text("y", font_size=22))`.
+4. MODERN MANIM COMMUNITY API ONLY:
+   - Start with `from manim import *` (only import from `manim`, `numpy`, or `math` — NEVER import `os`, `sys`, `subprocess`, etc.).
+   - Subclass `Scene` (NEVER `GraphScene`).
+   - Use `Create(...)` (NEVER `ShowCreation(...)`).
+   - Use `axes.plot(...)` (NEVER `get_graph(...)`).
+   - Use `axes.c2p(x, y)` to place dots, arrows, and dashed projection lines on axes.
+   - NEVER add vectors to a Mobject directly (e.g., `dot + RIGHT` raises `NotImplementedError`); always use `dot.get_center() + RIGHT` or `.next_to(dot, RIGHT)`.
+   - Use `Rotate(mobject, angle=..., about_point=...)` instead of `mobject.animate.rotate(...)` for swinging/pivoting motion.
+5. FRAME BOUNDARIES & ANTI-OVERLAP LAYOUT:
+   - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]`.
+   - Use 3 non-overlapping vertical zones:
+     * Top Title Zone (`y` in `[2.9, 3.5]`): short title via `Text(..., font_size=32).to_edge(UP, buff=0.3)`.
+     * Center Visual Zone (`y` in `[-2.2, 2.5]`): keep `Axes(x_length=6.2, y_length=3.8)` or diagrams compact and centered (`shift(UP * 0.1)`).
+     * Bottom Caption Zone (`y` in `[-3.5, -2.8]`): concise single-line captions (<= 65 chars) via `Text(..., font_size=22).to_edge(DOWN, buff=0.3)`. If `cap.width > 11.5`, call `cap.scale_to_fit_width(11.5)`.
+   - STRICT ANTI-OVERLAP CAPTION DISCIPLINE: Track a single `current_caption = None` variable. NEVER display a new caption without first fading out `current_caption` (e.g., `self.play(FadeOut(current_caption), FadeIn(new_cap))`), and NEVER stack two captions or labels at the same coordinates.
+   - Use `FadeOut` or `Transform` to clear earlier step labels and visuals before drawing new labels in the same space.
+   - Include `self.wait(2)` pauses after captions and key visual steps so viewers can read.
+"""
+
+REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Python script.
+
+Fix the exact error shown in the validation or Manim traceback while strictly preserving:
+1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `Title`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)`. Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`.
+2. SAFE IMPORTS ONLY: Only import from `manim`, `numpy`, `math`, `typing`, or `random`.
+3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`.
+4. SAFE FRAME LAYOUT & NO TEXT OVERLAP: Keep all mobjects in `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, bottom captions (`font_size=22`, `to_edge(DOWN, buff=0.3)`, `scale_to_fit_width(11.5)` if wider), ALWAYS `FadeOut` previous caption/step labels before showing new ones, and keep `self.wait(2)` pauses.
+
+Output ONLY the complete, fixed raw Python script (no markdown fences, no commentary).
+"""
+
+STORYBOARD_SYSTEM_PROMPT = """You are an expert STEM curriculum designer and Manim storyboard planner.
+
+Split the requested math or science topic into 3 to 4 sequential, visually intuitive silent animation scenes suitable for Manim Community (Cairo/Pango only, ZERO LaTeX).
+
+Design progression:
+- Scene 1: Visual setup and core intuition (introduce axes, diagram, or physical setup).
+- Scene 2: Core animated mechanism (show movement, transformation, oscillation, or geometric relationship).
+- Scene 3: Key quantitative relationship, graph, or formula in Unicode (e.g., F = ma, a² + b² = c², T = 2π√(L/g)).
+- Optional Scene 4: Comparison, real-world summary, or takeaway.
+
+STRICT OUTPUT RULES:
+- Output ONLY valid JSON matching the exact schema below (no markdown fences, no commentary).
+- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors, and step-by-step animations keeping all visuals inside `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, with zero LaTeX.
+- Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
+- `recommended_primitives` should list Manim objects to use (e.g., ["Axes", "Dot", "Arrow", "DashedLine", "Text"]).
+
+Schema:
+{
+  "topic": "string",
+  "target_grade": "string",
+  "scenes": [
+    {
+      "scene_number": 1,
+      "scene_title": "string",
+      "visual_instructions": "string",
+      "caption_summary": "string",
+      "recommended_primitives": ["string"]
+    }
+  ]
+}
+"""
+
+
+class LLMConfig(BaseModel):
+    provider: str
+    base_url: str
+    api_key: str
+    model: str
+
+
+def resolve_llm_config(
+    provider: str | None = None,
+    model: str | None = None,
+) -> LLMConfig:
+    """Resolve OpenAI-compatible base URL, API key, and model from args and env vars."""
+    explicit_base_url = os.getenv("OPENAI_BASE_URL", "").strip()
+    explicit_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    explicit_model = os.getenv("LLM_MODEL", "").strip()
+
+    if provider is None and explicit_base_url:
+        if not explicit_api_key:
+            raise SystemExit(
+                "OPENAI_BASE_URL is set, but OPENAI_API_KEY is missing. "
+                "Copy .env.example to .env and configure your API key."
+            )
+        resolved_model = model or explicit_model or PROVIDER_PRESETS["groq"]["default_model"]
+        return LLMConfig(
+            provider="custom",
+            base_url=explicit_base_url,
+            api_key=explicit_api_key,
+            model=resolved_model,
+        )
+
+    chosen_provider = (provider or os.getenv("LLM_PROVIDER", "groq")).strip().lower()
+    if chosen_provider not in PROVIDER_PRESETS:
+        raise SystemExit(
+            f"Unsupported provider '{chosen_provider}'. Choose 'groq' or 'gemini'."
+        )
+
+    preset = PROVIDER_PRESETS[chosen_provider]
+    api_key = os.getenv(preset["key_env"], "").strip() or explicit_api_key
+    if not api_key or api_key.startswith("your_"):
+        raise SystemExit(
+            f"No API key found for provider '{chosen_provider}'. "
+            f"Copy .env.example to .env and set {preset['key_env']} (or OPENAI_API_KEY)."
+        )
+
+    resolved_model = model or explicit_model or preset["default_model"]
+    return LLMConfig(
+        provider=chosen_provider,
+        base_url=preset["base_url"],
+        api_key=api_key,
+        model=resolved_model,
+    )
+
+
+def strip_code_fences(raw_text: str) -> str:
+    """Remove accidental reasoning tags and markdown code fences from generated code."""
+    text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    fence_match = re.match(
+        r"^```(?:python|py)?\s*\n(.*?)\n?```\s*$",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if fence_match:
+        return fence_match.group(1).strip() + "\n"
+
+    text = re.sub(r"^```(?:python|py)?\s*\n?", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\n?```\s*$", "", text)
+    return text.strip() + "\n"
+
+
+def strip_json_fences(raw_text: str) -> str:
+    """Remove accidental reasoning tags and markdown JSON fences."""
+    text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    fence_match = re.match(
+        r"^```(?:json)?\s*\n(.*?)\n?```\s*$",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    text = re.sub(r"^```(?:json)?\s*\n?", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\n?```\s*$", "", text)
+    return text.strip()
+
+
+def build_scene_prompt(
+    lesson_topic: str,
+    scene: SceneSpec,
+    total_scenes: int,
+    previous_summary: str | None = None,
+) -> str:
+    """Build a focused Stage B codegen prompt from a Stage A SceneSpec."""
+    primitives = ", ".join(scene.recommended_primitives) if scene.recommended_primitives else "Text, Dot, Arrow"
+    parts = [
+        f"Lesson Topic: {lesson_topic}",
+        f"Scene {scene.scene_number} of {total_scenes}: {scene.scene_title}",
+        f"Visual Instructions: {scene.visual_instructions}",
+        f"Key Caption / Takeaway to display cleanly at the bottom: {scene.caption_summary}",
+        f"Recommended Manim primitives: {primitives}",
+    ]
+    if previous_summary:
+        parts.append(f"Context from previous scene: {previous_summary}")
+    parts.append(
+        "Keep this scene self-contained, 6-10 seconds long, visually uncluttered, "
+        "and end by fading out the scene cleanly."
+    )
+    return "\n".join(parts)
+
+
+def format_curriculum_context(chunks: list[Any]) -> str:
+    """Format retrieved OpenStax curriculum chunks for Stage A storyboard grounding."""
+    if not chunks:
+        return ""
+    lines = ["Reference Textbook Curriculum Context (use for grade-appropriate accuracy):"]
+    for idx, chunk in enumerate(chunks, start=1):
+        lines.append(
+            f"[{idx}] {chunk.source_title} — {chunk.section_heading} "
+            f"(subject={chunk.subject}, grade={chunk.grade}):\n{chunk.content.strip()}"
+        )
+    return "\n\n".join(lines)
+
+
+def format_template_context(templates: list[Any]) -> str:
+    """Format retrieved verified Manim templates for Stage B layout and API reuse."""
+    if not templates:
+        return ""
+    lines = [
+        "Verified Zero-LaTeX Manim Reference Templates "
+        "(reuse these clean layout, FadeOut caption, and API patterns):"
+    ]
+    for tpl in templates:
+        lines.append(
+            f"### Template: {tpl.name} ({tpl.category})\n"
+            f"Description: {tpl.description}\n"
+            f"```python\n{tpl.code.strip()}\n```"
+        )
+    return "\n\n".join(lines)
+
+
+class ManimAgent:
+    """LLM wrapper for storyboarding, generating, and self-healing Manim scripts."""
+
+    def __init__(self, config: LLMConfig, client: Any | None = None) -> None:
+        self.config = config
+        self.client = client or OpenAI(base_url=config.base_url, api_key=config.api_key)
+
+    def _complete(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.2,
+        max_retries: int = 4,
+        response_format: dict[str, Any] | None = None,
+        strip_code: bool = True,
+    ) -> str:
+        last_exc: Exception | None = None
+        active_response_format = response_format
+
+        for attempt in range(max_retries):
+            try:
+                kwargs: dict[str, Any] = {
+                    "model": self.config.model,
+                    "temperature": temperature,
+                    "messages": messages,
+                }
+                if active_response_format is not None:
+                    kwargs["response_format"] = active_response_format
+
+                response = self.client.chat.completions.create(**kwargs)
+                content = response.choices[0].message.content or ""
+                return strip_code_fences(content) if strip_code else strip_json_fences(content)
+            except BadRequestError:
+                if active_response_format is not None:
+                    active_response_format = None
+                    continue
+                raise
+            except (RateLimitError, APITimeoutError) as exc:
+                last_exc = exc
+            except APIStatusError as exc:
+                if exc.status_code < 500:
+                    raise
+                last_exc = exc
+
+            if attempt < max_retries - 1:
+                delay = min(30.0, (2 ** attempt) + random.uniform(0.2, 0.8))
+                time.sleep(delay)
+
+        assert last_exc is not None
+        raise last_exc
+
+    def plan_lesson(
+        self,
+        topic: str,
+        subject: str = "physics",
+        grade: str = "9",
+        extra_context: str | None = None,
+        max_attempts: int = 2,
+    ) -> LessonPlan:
+        """Stage A: Generate a validated 3-4 scene Pydantic LessonPlan JSON."""
+        user_prompt = (
+            f"Topic: {topic}\n"
+            f"Subject: {subject}\n"
+            f"Target Grade: {grade}\n\n"
+            "Split this topic into 3 to 4 sequential visual scenes. "
+            "Output ONLY valid JSON matching the schema."
+        )
+        if extra_context:
+            user_prompt = f"{extra_context.strip()}\n\n{user_prompt}"
+
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": STORYBOARD_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        last_err: Exception | None = None
+        for attempt in range(max_attempts):
+            raw_json = self._complete(
+                messages=messages,
+                temperature=0.2,
+                response_format={"type": "json_object"},
+                strip_code=False,
+            )
+            try:
+                return LessonPlan.model_validate_json(raw_json)
+            except (ValidationError, ValueError) as exc:
+                last_err = exc
+                if attempt < max_attempts - 1:
+                    messages = [
+                        {"role": "system", "content": STORYBOARD_SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Fix this JSON so it satisfies the LessonPlan schema "
+                                f"(must have 3-4 scenes).\n"
+                                f"Validation error:\n{exc}\n\n"
+                                f"Invalid JSON:\n{raw_json}"
+                            ),
+                        },
+                    ]
+
+        assert last_err is not None
+        raise ValueError(f"Failed to generate valid LessonPlan JSON: {last_err}") from last_err
+
+    def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
+        """Generate initial Manim Scene code for a math/science topic."""
+        user_prompt = (
+            f"Create a clear, step-by-step silent Manim animation explaining: {topic}\n\n"
+            "Include:\n"
+            "- A concise top title using Text()\n"
+            "- Labeled axes or clean geometric visuals centered within safe bounds\n"
+            "- Highlighted key features with coordinates/values (Dots, Arrows, DashedLines, Text labels)\n"
+            "- 2 to 3 sequential bottom captions (each <= 65 chars, FadeOut previous before next) with self.wait(2) pauses\n\n"
+            "Remember: output ONLY raw Python code for `class GeneratedScene(Scene):`."
+        )
+        if extra_context:
+            user_prompt = f"{extra_context.strip()}\n\n{user_prompt}"
+
+        return self._complete(
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+        )
+
+    def repair_scene_code(
+        self,
+        topic: str,
+        broken_code: str,
+        error_feedback: str,
+    ) -> str:
+        """Patch a broken Manim Scene script using compressed validator or stderr feedback."""
+        user_prompt = (
+            f"Topic: {topic}\n\n"
+            f"Error / Traceback:\n{error_feedback.strip()}\n\n"
+            f"Broken Python script:\n{broken_code.strip()}\n\n"
+            "Fix the error and output ONLY the complete corrected Python script."
+        )
+        return self._complete(
+            messages=[
+                {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.1,
+        )

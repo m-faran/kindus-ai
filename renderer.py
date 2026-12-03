@@ -1,0 +1,281 @@
+"""Phase 2: Self-healing Manim render harness with AST pre-validation."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+from agent import ManimAgent, resolve_llm_config
+from validator import validate_manim_code
+
+
+class RenderResult(BaseModel):
+    success: bool
+    topic: str
+    provider: str
+    model: str
+    mp4_path: str | None = None
+    script_path: str | None = None
+    attempts: int
+    duration_seconds: float
+    final_code: str = ""
+    errors: list[str] = Field(default_factory=list)
+
+
+def extract_stderr_tail(stderr: str, stdout: str = "", max_lines: int = 25) -> str:
+    """Return the last `max_lines` lines of stderr (falling back to stdout)."""
+    text = stderr.strip() or stdout.strip()
+    if not text:
+        return "No stderr/stdout output captured."
+    lines = text.splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
+def slugify_topic(topic: str, max_len: int = 40) -> str:
+    """Build a filesystem-safe slug from a topic string."""
+    slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")
+    if not slug:
+        return "scene"
+    return slug[:max_len].strip("_") or "scene"
+
+
+def probe_mp4(mp4_path: Path) -> dict[str, str]:
+    """Run ffprobe to verify video codec, dimensions, and positive duration."""
+    if not mp4_path.exists() or mp4_path.stat().st_size == 0:
+        raise RuntimeError(f"MP4 file missing or empty: {mp4_path}")
+
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,pix_fmt,width,height,duration",
+        "-of",
+        "default=noprint_wrappers=1",
+        str(mp4_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {proc.stderr.strip()}")
+
+    info: dict[str, str] = {}
+    for line in proc.stdout.strip().splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            info[key.strip()] = value.strip()
+
+    try:
+        duration = float(info.get("duration", "0"))
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid duration from ffprobe: {info}") from exc
+
+    if duration <= 0 or not info.get("codec_name"):
+        raise RuntimeError(f"Invalid video stream metadata: {info}")
+    return info
+
+
+def _find_rendered_mp4(media_dir: Path, script_stem: str) -> Path | None:
+    expected = media_dir / "videos" / script_stem / "480p15" / "GeneratedScene.mp4"
+    if expected.exists():
+        return expected
+    matches = sorted(media_dir.glob("**/GeneratedScene.mp4"))
+    return matches[0] if matches else None
+
+
+def render_with_self_healing(
+    topic: str,
+    agent: ManimAgent,
+    output_dir: Path = Path("output"),
+    output_name: str | None = None,
+    max_attempts: int = 3,
+    timeout_seconds: int = 90,
+    extra_context: str | None = None,
+) -> RenderResult:
+    """Generate, AST-validate, and render a Manim script with up to `max_attempts` retries."""
+    start_time = time.monotonic()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    slug = output_name or slugify_topic(topic)
+
+    errors: list[str] = []
+    code = ""
+    last_error = ""
+
+    for attempt in range(1, max_attempts + 1):
+        if attempt == 1:
+            code = agent.generate_scene_code(topic, extra_context=extra_context)
+        else:
+            code = agent.repair_scene_code(topic, code, last_error)
+
+        validation = validate_manim_code(code)
+        if not validation.valid:
+            last_error = "AST validation failed:\n" + "\n".join(
+                f"- {err}" for err in validation.errors
+            )
+            errors.append(f"Attempt {attempt}: {last_error}")
+            continue
+
+        with tempfile.TemporaryDirectory(prefix="kindus_render_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            temp_script = tmp_path / "scene.py"
+            temp_media_dir = tmp_path / "media"
+            temp_script.write_text(code, encoding="utf-8")
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "manim",
+                "-ql",
+                "--fps",
+                "15",
+                "-r",
+                "854,480",
+                "--media_dir",
+                str(temp_media_dir),
+                str(temp_script),
+                "GeneratedScene",
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                last_error = (
+                    f"Manim render timed out after {timeout_seconds}s. "
+                    "Simplify animations or reduce animation count."
+                )
+                errors.append(f"Attempt {attempt}: {last_error}")
+                continue
+
+            if proc.returncode != 0:
+                tail = extract_stderr_tail(proc.stderr, proc.stdout, max_lines=25)
+                last_error = f"Manim failed (exit {proc.returncode}):\n{tail}"
+                errors.append(f"Attempt {attempt}: {last_error}")
+                continue
+
+            rendered_mp4 = _find_rendered_mp4(temp_media_dir, temp_script.stem)
+            if rendered_mp4 is None:
+                last_error = "Manim exited 0, but GeneratedScene.mp4 was not found."
+                errors.append(f"Attempt {attempt}: {last_error}")
+                continue
+
+            final_mp4 = (output_dir / f"{slug}.mp4").resolve()
+            final_script = (output_dir / f"{slug}.py").resolve()
+            shutil.copy2(rendered_mp4, final_mp4)
+            final_script.write_text(code, encoding="utf-8")
+
+            return RenderResult(
+                success=True,
+                topic=topic,
+                provider=agent.config.provider,
+                model=agent.config.model,
+                mp4_path=str(final_mp4),
+                script_path=str(final_script),
+                attempts=attempt,
+                duration_seconds=round(time.monotonic() - start_time, 2),
+                final_code=code,
+                errors=errors,
+            )
+
+    failed_script_path: str | None = None
+    if code:
+        failed_script = (output_dir / f"{slug}_failed.py").resolve()
+        failed_script.write_text(code, encoding="utf-8")
+        failed_script_path = str(failed_script)
+
+    return RenderResult(
+        success=False,
+        topic=topic,
+        provider=agent.config.provider,
+        model=agent.config.model,
+        mp4_path=None,
+        script_path=failed_script_path,
+        attempts=max_attempts,
+        duration_seconds=round(time.monotonic() - start_time, 2),
+        final_code=code,
+        errors=errors,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Phase 2: Generate and render a Manim video with self-healing retries."
+    )
+    parser.add_argument("topic", help="Math or science topic to visualize.")
+    parser.add_argument(
+        "--provider",
+        choices=["groq", "gemini"],
+        default=None,
+        help="LLM provider preset ('groq' or 'gemini').",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model override (e.g., openai/gpt-oss-120b or gemini-3.5-flash-lite).",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=3,
+        help="Maximum generation + repair attempts (default: 3).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="output",
+        help="Directory to store output .mp4 and .py files (default: output).",
+    )
+    return parser
+
+
+def main() -> None:
+    load_dotenv()
+    args = build_parser().parse_args()
+    config = resolve_llm_config(provider=args.provider, model=args.model)
+    agent = ManimAgent(config)
+
+    print(
+        f"Rendering '{args.topic}' via {config.provider} ({config.model}), "
+        f"max_attempts={args.max_attempts}..."
+    )
+    result = render_with_self_healing(
+        topic=args.topic,
+        agent=agent,
+        output_dir=Path(args.output_dir),
+        max_attempts=args.max_attempts,
+    )
+
+    if not result.success:
+        print(
+            f"Render failed after {result.attempts} attempts in {result.duration_seconds}s.",
+            file=sys.stderr,
+        )
+        if result.errors:
+            print(result.errors[-1], file=sys.stderr)
+        raise SystemExit(1)
+
+    assert result.mp4_path is not None
+    info = probe_mp4(Path(result.mp4_path))
+    print(
+        f"Success in {result.attempts} attempt(s) ({result.duration_seconds}s) "
+        f"[{info.get('codec_name')} {info.get('width')}x{info.get('height')} "
+        f"{info.get('duration')}s]"
+    )
+    print(f"MP4_PATH={result.mp4_path}")
+
+
+if __name__ == "__main__":
+    main()
