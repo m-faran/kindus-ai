@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -15,7 +16,10 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from agent import ManimAgent, resolve_llm_config
+from layout_guard import build_instrumented_runner, load_layout_report
+from schemas import StyleGuide
 from validator import validate_manim_code
+from visual_qa import inspect_video_keyframes
 
 
 class RenderResult(BaseModel):
@@ -29,6 +33,9 @@ class RenderResult(BaseModel):
     duration_seconds: float
     final_code: str = ""
     errors: list[str] = Field(default_factory=list)
+    layout_issues: list[str] = Field(default_factory=list)
+    prism_counts: dict[str, int] = Field(default_factory=dict)
+    visual_qa_passed: bool | None = None
 
 
 def extract_stderr_tail(stderr: str, stdout: str = "", max_lines: int = 25) -> str:
@@ -85,12 +92,19 @@ def probe_mp4(mp4_path: Path) -> dict[str, str]:
     return info
 
 
-def _find_rendered_mp4(media_dir: Path, script_stem: str) -> Path | None:
-    expected = media_dir / "videos" / script_stem / "480p15" / "GeneratedScene.mp4"
+def _find_rendered_mp4(
+    media_dir: Path,
+    script_stem: str,
+    scene_class: str = "GeneratedScene",
+) -> Path | None:
+    expected = media_dir / "videos" / script_stem / "480p15" / f"{scene_class}.mp4"
     if expected.exists():
         return expected
-    matches = sorted(media_dir.glob("**/GeneratedScene.mp4"))
-    return matches[0] if matches else None
+    matches = sorted(media_dir.glob(f"**/{scene_class}.mp4"))
+    if matches:
+        return matches[0]
+    fallback = sorted(media_dir.glob("**/*.mp4"))
+    return fallback[0] if fallback else None
 
 
 def render_with_self_healing(
@@ -101,13 +115,23 @@ def render_with_self_healing(
     max_attempts: int = 3,
     timeout_seconds: int = 90,
     extra_context: str | None = None,
+    enable_layout_guard: bool = True,
+    enable_visual_qa: bool | None = None,
+    style_guide: StyleGuide | None = None,
+    scene_badge: str | None = None,
 ) -> RenderResult:
-    """Generate, AST-validate, and render a Manim script with up to `max_attempts` retries."""
+    """Generate, AST-validate, layout-guard, visual-QA, and render with self-healing."""
     start_time = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
     slug = output_name or slugify_topic(topic)
 
+    if enable_visual_qa is None:
+        enable_visual_qa = os.getenv("ENABLE_VISUAL_QA", "true").strip().lower() == "true"
+
     errors: list[str] = []
+    layout_issues: list[str] = []
+    prism_counts: dict[str, int] = {"overlap": 0, "out_of_bounds": 0, "leakage": 0}
+    visual_qa_passed: bool | None = None
     code = ""
     last_error = ""
 
@@ -131,6 +155,26 @@ def render_with_self_healing(
             temp_media_dir = tmp_path / "media"
             temp_script.write_text(code, encoding="utf-8")
 
+            if enable_layout_guard:
+                report_path = tmp_path / "layout_report.json"
+                runner_script = tmp_path / "_runner_scene.py"
+                runner_script.write_text(
+                    build_instrumented_runner(
+                        temp_script,
+                        report_path,
+                        background_color=style_guide.background_color if style_guide else "#0F172A",
+                        font_family=style_guide.font_family if style_guide else "Liberation Sans",
+                        scene_badge=scene_badge,
+                    ),
+                    encoding="utf-8",
+                )
+                target_script = runner_script
+                target_scene = "GuardedGeneratedScene"
+            else:
+                report_path = None
+                target_script = temp_script
+                target_scene = "GeneratedScene"
+
             cmd = [
                 sys.executable,
                 "-m",
@@ -142,8 +186,8 @@ def render_with_self_healing(
                 "854,480",
                 "--media_dir",
                 str(temp_media_dir),
-                str(temp_script),
-                "GeneratedScene",
+                str(target_script),
+                target_scene,
             ]
             try:
                 proc = subprocess.run(
@@ -167,11 +211,35 @@ def render_with_self_healing(
                 errors.append(f"Attempt {attempt}: {last_error}")
                 continue
 
-            rendered_mp4 = _find_rendered_mp4(temp_media_dir, temp_script.stem)
+            rendered_mp4 = _find_rendered_mp4(
+                temp_media_dir, target_script.stem, scene_class=target_scene
+            )
             if rendered_mp4 is None:
-                last_error = "Manim exited 0, but GeneratedScene.mp4 was not found."
+                last_error = "Manim exited 0, but rendered MP4 was not found."
                 errors.append(f"Attempt {attempt}: {last_error}")
                 continue
+
+            if report_path is not None:
+                layout_report = load_layout_report(report_path)
+                layout_issues = layout_report["violations"]
+                prism_counts = layout_report["prism_counts"]
+                if layout_issues and attempt < max_attempts:
+                    last_error = (
+                        "Programmatic layout check failed (bounding-box / overlap / leakage):\n"
+                        + "\n".join(f"- {issue}" for issue in layout_issues)
+                    )
+                    errors.append(f"Attempt {attempt}: {last_error}")
+                    continue
+
+            if enable_visual_qa:
+                qa_res = inspect_video_keyframes(rendered_mp4, topic=topic)
+                visual_qa_passed = qa_res.passed
+                if not qa_res.passed and attempt < max_attempts:
+                    issues_txt = "\n".join(f"- {issue}" for issue in qa_res.issues) or "- Visual layout defect detected."
+                    fix_txt = f"\nSuggested fix: {qa_res.suggested_fix}" if qa_res.suggested_fix else ""
+                    last_error = f"Multimodal Visual QA rejected keyframes:\n{issues_txt}{fix_txt}"
+                    errors.append(f"Attempt {attempt}: {last_error}")
+                    continue
 
             final_mp4 = (output_dir / f"{slug}.mp4").resolve()
             final_script = (output_dir / f"{slug}.py").resolve()
@@ -189,6 +257,9 @@ def render_with_self_healing(
                 duration_seconds=round(time.monotonic() - start_time, 2),
                 final_code=code,
                 errors=errors,
+                layout_issues=layout_issues,
+                prism_counts=prism_counts,
+                visual_qa_passed=visual_qa_passed,
             )
 
     failed_script_path: str | None = None
@@ -208,6 +279,9 @@ def render_with_self_healing(
         duration_seconds=round(time.monotonic() - start_time, 2),
         final_code=code,
         errors=errors,
+        layout_issues=layout_issues,
+        prism_counts=prism_counts,
+        visual_qa_passed=visual_qa_passed,
     )
 
 

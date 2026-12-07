@@ -18,8 +18,8 @@ load_dotenv()
 
 
 class TestCurriculumAndTemplates(unittest.TestCase):
-    def test_all_15_templates_pass_ast_validation(self) -> None:
-        self.assertEqual(len(MANIM_TEMPLATES), 15)
+    def test_all_25_templates_pass_ast_validation(self) -> None:
+        self.assertEqual(len(MANIM_TEMPLATES), 25)
         for tpl in MANIM_TEMPLATES:
             res = validate_manim_code(tpl["code"])
             self.assertTrue(

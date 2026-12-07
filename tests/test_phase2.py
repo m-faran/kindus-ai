@@ -163,6 +163,8 @@ class TestSelfHealingRenderer(unittest.TestCase):
                     agent=agent,
                     output_dir=out_dir,
                     max_attempts=3,
+                    enable_layout_guard=False,
+                    enable_visual_qa=False,
                 )
 
             self.assertTrue(res.success)
@@ -199,6 +201,8 @@ class TestSelfHealingRenderer(unittest.TestCase):
                     agent=agent,
                     output_dir=out_dir,
                     max_attempts=3,
+                    enable_layout_guard=False,
+                    enable_visual_qa=False,
                 )
 
             self.assertTrue(res.success)

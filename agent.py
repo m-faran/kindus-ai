@@ -2,26 +2,39 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import re
 import time
 from typing import Any
 
-from openai import APITimeoutError, APIStatusError, BadRequestError, OpenAI, RateLimitError
+from openai import (
+    APITimeoutError,
+    APIStatusError,
+    BadRequestError,
+    NotFoundError,
+    OpenAI,
+    RateLimitError,
+)
 from pydantic import BaseModel, ValidationError
 
-from schemas import LessonPlan, SceneSpec
+from repair_context import build_repair_context
+from schemas import LessonPlan, SceneSpec, StyleGuide
+
+logger = logging.getLogger(__name__)
 
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "groq": {
         "base_url": "https://api.groq.com/openai/v1",
         "default_model": "openai/gpt-oss-120b",
+        "default_planner_model": "openai/gpt-oss-120b",
         "key_env": "GROQ_API_KEY",
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "default_model": "gemini-3.5-flash-lite",
+        "default_planner_model": "gemini-4-hydrogen",
         "key_env": "GEMINI_API_KEY",
     },
 }
@@ -43,6 +56,7 @@ STRICT RULES (NON-NEGOTIABLE):
    - Use `axes.c2p(x, y)` to place dots, arrows, and dashed projection lines on axes.
    - NEVER add vectors to a Mobject directly (e.g., `dot + RIGHT` raises `NotImplementedError`); always use `dot.get_center() + RIGHT` or `.next_to(dot, RIGHT)`.
    - Use `Rotate(mobject, angle=..., about_point=...)` instead of `mobject.animate.rotate(...)` for swinging/pivoting motion.
+   - Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
 5. FRAME BOUNDARIES & ANTI-OVERLAP LAYOUT:
    - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]`.
    - Use 3 non-overlapping vertical zones:
@@ -59,7 +73,7 @@ REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Py
 Fix the exact error shown in the validation or Manim traceback while strictly preserving:
 1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `Title`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)`. Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`.
 2. SAFE IMPORTS ONLY: Only import from `manim`, `numpy`, `math`, `typing`, or `random`.
-3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`.
+3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`. Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
 4. SAFE FRAME LAYOUT & NO TEXT OVERLAP: Keep all mobjects in `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, bottom captions (`font_size=22`, `to_edge(DOWN, buff=0.3)`, `scale_to_fit_width(11.5)` if wider), ALWAYS `FadeOut` previous caption/step labels before showing new ones, and keep `self.wait(2)` pauses.
 
 Output ONLY the complete, fixed raw Python script (no markdown fences, no commentary).
@@ -77,20 +91,37 @@ Design progression:
 
 STRICT OUTPUT RULES:
 - Output ONLY valid JSON matching the exact schema below (no markdown fences, no commentary).
-- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors, and step-by-step animations keeping all visuals inside `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, with zero LaTeX.
+- Include a cohesive `style_guide` with `"background_color": "#0F172A"`, `"font_family": "Liberation Sans"`, up to 3 accent Manim colors (`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, plus `GRAY_B` muted color), `entity_colors` mapping key concepts/objects to fixed colors across all scenes (e.g., `{"unit_circle": "BLUE", "sine_segment": "RED", "cosine_segment": "GREEN", "angle_arc": "YELLOW"}`), and concise `notation_conventions`.
+- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations keeping all visuals inside `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, with zero LaTeX.
 - Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
+- Each scene's `narration_script` must be 1 to 2 crisp spoken teacher sentences (~15-28 words) written for natural speech (e.g., "sine of two theta equals two sine theta cosine theta"), synchronized with the visual steps.
+- Each scene's `transition_note` must explain how this scene visually connects to the previous/next scene using the same colors and notation.
 - `recommended_primitives` should list Manim objects to use (e.g., ["Axes", "Dot", "Arrow", "DashedLine", "Text"]).
 
 Schema:
 {
   "topic": "string",
   "target_grade": "string",
+  "style_guide": {
+    "primary_color": "BLUE",
+    "secondary_color": "YELLOW",
+    "accent_color": "ORANGE",
+    "muted_color": "GRAY_B",
+    "background_color": "#0F172A",
+    "font_family": "Liberation Sans",
+    "title_font_size": 32,
+    "caption_font_size": 22,
+    "entity_colors": {"entity_name": "COLOR_NAME"},
+    "notation_conventions": ["string"]
+  },
   "scenes": [
     {
       "scene_number": 1,
       "scene_title": "string",
       "visual_instructions": "string",
       "caption_summary": "string",
+      "narration_script": "string",
+      "transition_note": "string",
       "recommended_primitives": ["string"]
     }
   ]
@@ -103,16 +134,20 @@ class LLMConfig(BaseModel):
     base_url: str
     api_key: str
     model: str
+    planner_model: str | None = None
 
 
 def resolve_llm_config(
     provider: str | None = None,
     model: str | None = None,
 ) -> LLMConfig:
-    """Resolve OpenAI-compatible base URL, API key, and model from args and env vars."""
+    """Resolve OpenAI-compatible base URL, API key, and tiered coder/planner models."""
     explicit_base_url = os.getenv("OPENAI_BASE_URL", "").strip()
     explicit_api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    explicit_model = os.getenv("LLM_MODEL", "").strip()
+    explicit_coder_model = (
+        os.getenv("CODER_MODEL", "").strip() or os.getenv("LLM_MODEL", "").strip()
+    )
+    explicit_planner_model = os.getenv("PLANNER_MODEL", "").strip()
 
     if provider is None and explicit_base_url:
         if not explicit_api_key:
@@ -120,12 +155,13 @@ def resolve_llm_config(
                 "OPENAI_BASE_URL is set, but OPENAI_API_KEY is missing. "
                 "Copy .env.example to .env and configure your API key."
             )
-        resolved_model = model or explicit_model or PROVIDER_PRESETS["groq"]["default_model"]
+        resolved_model = model or explicit_coder_model or PROVIDER_PRESETS["groq"]["default_model"]
         return LLMConfig(
             provider="custom",
             base_url=explicit_base_url,
             api_key=explicit_api_key,
             model=resolved_model,
+            planner_model=explicit_planner_model or resolved_model,
         )
 
     chosen_provider = (provider or os.getenv("LLM_PROVIDER", "groq")).strip().lower()
@@ -142,12 +178,19 @@ def resolve_llm_config(
             f"Copy .env.example to .env and set {preset['key_env']} (or OPENAI_API_KEY)."
         )
 
-    resolved_model = model or explicit_model or preset["default_model"]
+    resolved_model = model or explicit_coder_model or preset["default_model"]
+    resolved_planner = (
+        explicit_planner_model
+        or model
+        or preset.get("default_planner_model")
+        or resolved_model
+    )
     return LLMConfig(
         provider=chosen_provider,
         base_url=preset["base_url"],
         api_key=api_key,
         model=resolved_model,
+        planner_model=resolved_planner,
     )
 
 
@@ -188,8 +231,10 @@ def build_scene_prompt(
     scene: SceneSpec,
     total_scenes: int,
     previous_summary: str | None = None,
+    style_guide: StyleGuide | None = None,
+    target_duration_seconds: float | None = None,
 ) -> str:
-    """Build a focused Stage B codegen prompt from a Stage A SceneSpec."""
+    """Build a focused Stage B codegen prompt from a Stage A SceneSpec, StyleGuide, and audio duration."""
     primitives = ", ".join(scene.recommended_primitives) if scene.recommended_primitives else "Text, Dot, Arrow"
     parts = [
         f"Lesson Topic: {lesson_topic}",
@@ -198,12 +243,35 @@ def build_scene_prompt(
         f"Key Caption / Takeaway to display cleanly at the bottom: {scene.caption_summary}",
         f"Recommended Manim primitives: {primitives}",
     ]
+    if scene.narration_script:
+        parts.append(f"Voiceover Narration Script (visuals must illustrate this): {scene.narration_script}")
+    if scene.transition_note:
+        parts.append(f"Continuity Note: {scene.transition_note}")
+    if style_guide is not None:
+        conventions = "; ".join(style_guide.notation_conventions) if style_guide.notation_conventions else "Unicode math symbols"
+        entity_map = ", ".join(f"{k}={v}" for k, v in style_guide.entity_colors.items())
+        parts.append(
+            "Shared Visual Style Contract (match across all scenes): "
+            f"primary={style_guide.primary_color}, secondary={style_guide.secondary_color}, "
+            f"accent={style_guide.accent_color}, muted={style_guide.muted_color}, "
+            f"font={style_guide.font_family!r}, title_font_size={style_guide.title_font_size}, "
+            f"caption_font_size={style_guide.caption_font_size}, "
+            + (f"entity_colors=[{entity_map}], " if entity_map else "")
+            + f"notation=[{conventions}]."
+        )
     if previous_summary:
         parts.append(f"Context from previous scene: {previous_summary}")
-    parts.append(
-        "Keep this scene self-contained, 6-10 seconds long, visually uncluttered, "
-        "and end by fading out the scene cleanly."
-    )
+    if target_duration_seconds is not None:
+        parts.append(
+            f"Target animation duration: pace your animations and self.wait() pauses to total "
+            f"approximately {target_duration_seconds:.1f} seconds so the visuals align smoothly with the voiceover, "
+            "and end by fading out cleanly."
+        )
+    else:
+        parts.append(
+            "Keep this scene self-contained, 6-10 seconds long, visually uncluttered, "
+            "and end by fading out the scene cleanly."
+        )
     return "\n".join(parts)
 
 
@@ -251,14 +319,16 @@ class ManimAgent:
         max_retries: int = 4,
         response_format: dict[str, Any] | None = None,
         strip_code: bool = True,
+        model_override: str | None = None,
     ) -> str:
         last_exc: Exception | None = None
         active_response_format = response_format
+        target_model = model_override or self.config.model
 
         for attempt in range(max_retries):
             try:
                 kwargs: dict[str, Any] = {
-                    "model": self.config.model,
+                    "model": target_model,
                     "temperature": temperature,
                     "messages": messages,
                 }
@@ -295,12 +365,12 @@ class ManimAgent:
         extra_context: str | None = None,
         max_attempts: int = 2,
     ) -> LessonPlan:
-        """Stage A: Generate a validated 3-4 scene Pydantic LessonPlan JSON."""
+        """Stage A: Generate a validated 3-4 scene LessonPlan using tiered planner with fallback."""
         user_prompt = (
             f"Topic: {topic}\n"
             f"Subject: {subject}\n"
             f"Target Grade: {grade}\n\n"
-            "Split this topic into 3 to 4 sequential visual scenes. "
+            "Split this topic into 3 to 4 sequential visual scenes with a shared `style_guide`. "
             "Output ONLY valid JSON matching the schema."
         )
         if extra_context:
@@ -311,14 +381,38 @@ class ManimAgent:
             {"role": "user", "content": user_prompt},
         ]
 
+        preferred_planner = self.config.planner_model or self.config.model
         last_err: Exception | None = None
         for attempt in range(max_attempts):
-            raw_json = self._complete(
-                messages=messages,
-                temperature=0.2,
-                response_format={"type": "json_object"},
-                strip_code=False,
-            )
+            try:
+                raw_json = self._complete(
+                    messages=messages,
+                    temperature=0.2,
+                    max_retries=2 if preferred_planner != self.config.model else 4,
+                    response_format={"type": "json_object"},
+                    strip_code=False,
+                    model_override=preferred_planner,
+                )
+            except (RateLimitError, APITimeoutError, NotFoundError, APIStatusError) as exc:
+                if preferred_planner == self.config.model:
+                    raise
+                if isinstance(exc, APIStatusError) and exc.status_code < 500 and exc.status_code not in (404, 429):
+                    raise
+                logger.warning(
+                    "Planner model '%s' unavailable (%s); falling back to coder model '%s'.",
+                    preferred_planner,
+                    type(exc).__name__,
+                    self.config.model,
+                )
+                preferred_planner = self.config.model
+                raw_json = self._complete(
+                    messages=messages,
+                    temperature=0.2,
+                    response_format={"type": "json_object"},
+                    strip_code=False,
+                    model_override=self.config.model,
+                )
+
             try:
                 return LessonPlan.model_validate_json(raw_json)
             except (ValidationError, ValueError) as exc:
@@ -330,7 +424,7 @@ class ManimAgent:
                             "role": "user",
                             "content": (
                                 f"Fix this JSON so it satisfies the LessonPlan schema "
-                                f"(must have 3-4 scenes).\n"
+                                f"(must have 3-4 scenes and style_guide).\n"
                                 f"Validation error:\n{exc}\n\n"
                                 f"Invalid JSON:\n{raw_json}"
                             ),
@@ -368,12 +462,12 @@ class ManimAgent:
         broken_code: str,
         error_feedback: str,
     ) -> str:
-        """Patch a broken Manim Scene script using compressed validator or stderr feedback."""
+        """Patch a broken Manim Scene script using line-numbered code and live API signatures."""
+        smart_context = build_repair_context(broken_code, error_feedback)
         user_prompt = (
             f"Topic: {topic}\n\n"
-            f"Error / Traceback:\n{error_feedback.strip()}\n\n"
-            f"Broken Python script:\n{broken_code.strip()}\n\n"
-            "Fix the error and output ONLY the complete corrected Python script."
+            f"{smart_context}\n\n"
+            "Fix the error cleanly and output ONLY the complete corrected raw Python script."
         )
         return self._complete(
             messages=[

@@ -161,7 +161,9 @@ class TestFastAPIEndpoints(unittest.TestCase):
                     duration_seconds=0.5,
                 )
 
-            def fake_stitch(scene_paths: list[Path], output_path: Path) -> dict[str, str]:
+            def fake_stitch(
+                scene_paths: list[Path], output_path: Path, has_audio: bool = False
+            ) -> dict[str, str]:
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 output_path.write_bytes(b"stitched-mp4-bytes")
                 return {
@@ -176,6 +178,7 @@ class TestFastAPIEndpoints(unittest.TestCase):
                 patch.object(app_main, "VIDEOS_DIR", videos_dir),
                 patch.object(app_main, "JOBS_WORK_DIR", jobs_dir),
                 patch.object(app_main, "init_db"),
+                patch.object(app_main, "is_tts_available", return_value=False),
                 patch.object(app_main, "save_job", side_effect=fake_save_job),
                 patch.object(app_main, "get_job", side_effect=fake_get_job),
                 patch.object(app_main, "list_jobs", side_effect=fake_list_jobs),

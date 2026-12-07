@@ -1,0 +1,802 @@
+[
+  {
+    "uid": "theorem_000",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "The Pythagorean Theorem",
+    "description": "In a right-angled triangle, the square of the length of the hypotenuse (the side opposite the right angle) is equal to the sum of the squares of the lengths of the other two sides. If a and b are the lengths of the legs and c is the length of the hypotenuse, then  a\u00b2 + b\u00b2 = c\u00b2.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_001",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Properties of Kites",
+    "description": "A kite is a quadrilateral with two pairs of adjacent, congruent sides. In geometry, kites have several unique properties that distinguish them from other quadrilaterals. Here are some of the key properties of kites:\n\n1. Two pairs of adjacent sides are congruent: In a kite, there are two distinct pairs of adjacent sides that have equal length. This means that if one pair of sides has a length of 'a', the other pair will also have a length of 'a', and if the other pair has a length of 'b', the first pair will also have a length of 'b'.\n\n2. Diagonals are perpendicular: The diagonals of a kite intersect at a 90-degree angle, meaning they are perpendicular to each other.\n\n3. One diagonal is bisected: In a kite, one of the diagonals is bisected by the other diagonal, meaning it is divided into two equal parts. This property is true for the diagonal connecting the vertices between the congruent sides.\n\n4. One pair of opposite angles is congruent: In a kite, the angles between the congruent sides (the angles formed by the two pairs of equal sides) are congruent, meaning they have the same degree measure.\n\n5. Area: The area of a kite can be calculated using the lengths of its diagonals. If 'd1' and 'd2' are the lengths of the diagonals, the area of the kite is given by the formula: Area = (1/2) * d1 * d2.\n\n6. Circumscribed circle: A kite can have a circumscribed circle only if it is a rhombus (all sides are congruent) or a square (all sides and angles are congruent).\n\n7. Inscribed circle: A kite can have an inscribed circle only if it is a square (all sides and angles are congruent).\n\nThese properties make kites an interesting and unique type of quadrilateral in geometry.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_002",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Euler's formula",
+    "description": "Euler's formula is a fundamental equation in complex analysis that establishes a deep connection between trigonometry and complex exponentials. It is named after the Swiss mathematician Leonhard Euler. The formula is given by:\n\ne^(ix) = cos(x) + i*sin(x)\n\nwhere e is the base of the natural logarithm (approximately 2.71828), i is the imaginary unit (i^2 = -1), x is a real number, and cos(x) and sin(x) are the trigonometric functions cosine and sine, respectively.\n\nEuler's formula demonstrates that complex exponentials can be expressed in terms of trigonometric functions, and vice versa. This relationship is particularly useful in various fields of mathematics, physics, and engineering, as it simplifies calculations involving complex numbers and trigonometric functions.\n\nOne of the most famous consequences of Euler's formula is Euler's identity, which is obtained by setting x = \u03c0 in the formula:\n\ne^(i\u03c0) + 1 = 0\n\nEuler's identity is considered one of the most beautiful equations in mathematics, as it combines five fundamental constants (e, i, \u03c0, 1, and 0) in a simple and elegant relationship.",
+    "subfield": "Complex Analysis"
+  },
+  {
+    "uid": "theorem_003",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Laws of Exponents",
+    "description": "The laws of exponents simplify the multiplication and division operations.",
+    "subfield": "Algebra"
+  },
+  {
+    "uid": "theorem_004",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "One-to-one function",
+    "description": "a function for which each value of the output is associated with a unique input value",
+    "subfield": "Functions"
+  },
+  {
+    "uid": "theorem_005",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Inverse function",
+    "description": "For any one-to-one function f(x), the inverse is a function f^(-1)(x) such that f^(-1)(f(x))=x for all x in the domain of f; this also implies that f(f^(-1)(x))=x for all x in the domain of f^(-1)",
+    "subfield": "Functions"
+  },
+  {
+    "uid": "theorem_006",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Remainder theorem",
+    "description": "The remainder theorem states that when a polynomial p(x) is divided by a linear polynomial (x - a), then the remainder is equal to p(a).",
+    "subfield": "Algebra"
+  },
+  {
+    "uid": "theorem_007",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Rational Zero Theorem",
+    "description": "The rational root theorem is also known as the rational zero theorem (or) the rational zero test (or) rational test theorem and is used to determine the rational roots of a polynomial function. ",
+    "subfield": "Algebra"
+  },
+  {
+    "uid": "theorem_008",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Product-to-sum formula",
+    "description": "The product-to-sum formulas are a set of formulas from trigonometric formulas.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_009",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Heron's formula",
+    "description": "Heron's formula is a formula that is used to find the area of a triangle when the lengths of all three sides are known.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_010",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "De Moivre's Theorem",
+    "description": "Formula used to find the nth power or nth roots of a complex number; states that, for a positive integer n, z^n is found by raising the modulus to the nth power and multiplying the angles by n",
+    "subfield": "Complex Analysis"
+  },
+  {
+    "uid": "theorem_011",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Cramer's Rule",
+    "description": "a method for solving systems of equations that have the same number of equations as variables using determinants",
+    "subfield": "Algebra"
+  },
+  {
+    "uid": "theorem_012",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Angle of rotation",
+    "description": "An angle of rotation is the measure of the amount that a figure is rotated about a fixed point called a point of rotation.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_013",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Similar Triangles Theorem",
+    "description": "Two triangles are similar if their corresponding angles are equal and their corresponding sides are proportional.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_014",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Congruent Triangles Theorem",
+    "description": "Two triangles are congruent if they satisfy any of these criteria: SSS (Side-Side-Side), SAS (Side-Angle-Side), ASA (Angle-Side-Angle), AAS (Angle-Angle-Side), or HL (Hypotenuse-Leg) for right triangles.",
+    "subfield": "Geometry"
+  },
+  {
+    "uid": "theorem_015",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Geometric Sequence",
+    "description": "For a geometric sequence with the first term a, common ratio r, and n terms, the sum is: S_n = a * (1 - r^n) / (1 - r) for r != 1",
+    "subfield": "Sequences and Series"
+  },
+  {
+    "uid": "theorem_016",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Arithmetic Sequence",
+    "description": "For an arithmetic sequence with the first term a, common difference d, and n terms, the sum is: S_n = (n/2) * (2a + (n-1)d)",
+    "subfield": "Sequences and Series"
+  },
+  {
+    "uid": "theorem_017",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Permutation",
+    "description": "The term permutation refers to a mathematical calculation of the number of ways a particular set can be arranged.",
+    "subfield": "Combinatorics"
+  },
+  {
+    "uid": "theorem_018",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Directrix",
+    "description": "a line perpendicular to the axis of symmetry of a parabola; a line such that the ratio of the distance between the points on the conic and the focus to the distance to the directrix is constant.",
+    "subfield": "Conic Sections"
+  },
+  {
+    "uid": "theorem_019",
+    "subject": "math",
+    "difficulty": "Easy",
+    "theorem": "Eccentricity",
+    "description": "the eccentricity of a conic section is a non-negative real number that uniquely characterizes its shape.",
+    "subfield": "Conic Sections"
+  },
+  {
+    "uid": "theorem_020",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Ohm's Law",
+    "description": "The voltage (V) across a conductor is directly proportional to the current (I) flowing through it, given the resistance (R) remains constant. The formula is V = IR.  This law holds for many materials, particularly metals, and components like resistors.",
+    "subfield": "Electricity and Circuits"
+  },
+  {
+    "uid": "theorem_021",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Newton's First Law of Motion",
+    "description": "a body at rest remains at rest, or, if in motion, remains in motion at a constant velocity unless acted on by a net external force; also known as the law of inertia",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_022",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Newton's Second Law of Motion",
+    "description": "The net force (F_net) acting on an object is equal to the mass (m) of the object multiplied by its acceleration (a). F_net = ma. This law is fundamental to understanding the relationship between force and motion.",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_023",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Hooke's law",
+    "description": "In physics, Hooke's law is an empirical law which states that the force needed to extend or compress a spring by some distance scales linearly with respect to that distance.",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_024",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Gravitational Force",
+    "description": "In physics, gravity is a fundamental interaction primarily observed as mutual attraction between all things that have mass.",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_025",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Centrifugal force",
+    "description": "Centrifugal force is a fictitious force in Newtonian mechanics that appears to act on all objects when viewed in a rotating frame of reference. It appears to be directed radially away from the axis of rotation of the frame.",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_026",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Kinetic energy",
+    "description": "In physics, the kinetic energy of an object is the form of energy that it possesses due to its motion. In classical mechanics, the kinetic energy of a non-rotating object of mass m traveling at a speed v is.",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_027",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Torque",
+    "description": "Torque is a measure of the force that can cause an object to rotate about an axis. Just as force is what causes an object to accelerate in linear kinematics, torque is what causes an object to acquire angular acceleration. Torque is a vector quantity.",
+    "subfield": "Classical Mechanics"
+  },
+  {
+    "uid": "theorem_028",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Right-hand rule",
+    "description": "The right hand rule is a hand mnemonic used in physics to identify the direction of axes or parameters that point in three dimensions.",
+    "subfield": "Electromagnetism"
+  },
+  {
+    "uid": "theorem_029",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Snell's Law",
+    "description": "Relates the angles of incidence and refraction of light when passing between two different media. It states that n\u2081sin(\u03b8\u2081) = n\u2082sin(\u03b8\u2082), where n\u2081 and n\u2082 are the refractive indices of the two media, and \u03b8\u2081 and \u03b8\u2082 are the angles of incidence and refraction, respectively.",
+    "subfield": "Optics"
+  },
+  {
+    "uid": "theorem_030",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "The Ideal Gas Law",
+    "description": "Relates the pressure (P), volume (V), temperature (T), and the number of moles (n) of an ideal gas: PV = nRT, where R is the ideal gas constant. It serves as a good approximation for the behavior of real gases under certain conditions.",
+    "subfield": "Thermodynamics"
+  },
+  {
+    "uid": "theorem_031",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Pascal's Principle",
+    "description": "Pascal's law is a principle in fluid mechanics given by Blaise Pascal that states that a pressure change at any point in a confined incompressible fluid is transmitted throughout the fluid such that the same change occurs everywhere.",
+    "subfield": "Fluid Mechanics"
+  },
+  {
+    "uid": "theorem_032",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Avogadro's number",
+    "description": "The concept of the mole can be used to convert between mass and number of particles.",
+    "subfield": "Thermodynamics"
+  },
+  {
+    "uid": "theorem_033",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Dalton's law of partial pressures",
+    "description": "Dalton's law of partial pressures states that the total pressure of a mixture of gases is the sum of the partial pressures of its components.",
+    "subfield": "Thermodynamics"
+  },
+  {
+    "uid": "theorem_034",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "PV diagram",
+    "description": "a graph of pressure vs. volume",
+    "subfield": "Thermodynamics"
+  },
+  {
+    "uid": "theorem_035",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Color wavelengths",
+    "description": "The wavelength of a color is the range of nanometers (nm) at which it appears in the visible light spectrum.",
+    "subfield": "Optics"
+  },
+  {
+    "uid": "theorem_036",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Ultrasound",
+    "description": "Ultrasound refers to sound waves with frequencies higher than the audible range for humans.",
+    "subfield": "Waves and Sound"
+  },
+  {
+    "uid": "theorem_037",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Coulomb's law",
+    "description": "Coulomb's inverse-square law, or simply Coulomb's law, is an experimental law of physics that calculates the amount of force between two electrically charged particles at rest. This electric force is conventionally called the electrostatic force or Coulomb force.",
+    "subfield": "Electromagnetism"
+  },
+  {
+    "uid": "theorem_038",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Kirchhoff's voltage law",
+    "description": "The sum of all the voltages around a loop is equal to zero.",
+    "subfield": "Electricity and Circuits"
+  },
+  {
+    "uid": "theorem_039",
+    "subject": "physics",
+    "difficulty": "Easy",
+    "theorem": "Th\u00e9venin's theorem",
+    "description": "Th\u00e9venin's theorem states that any linear circuit containing several voltage sources and resistors can be simplified to a Th\u00e9venin-equivalent circuit with a single voltage source and resistance connected in series with a load.",
+    "subfield": "Electricity and Circuits"
+  },
+  {
+    "uid": "theorem_040",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "The Pigeonhole Principle",
+    "description": "If you have more pigeons than pigeonholes, then at least one pigeonhole must contain more than one pigeon.  More formally, if *n* items are put into *m* containers, with *n > m*, then at least one container must contain more than one item.",
+    "subfield": "Discrete Mathematics"
+  },
+  {
+    "uid": "theorem_041",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "De Morgan's Laws",
+    "description": "De Morgan's Laws provide a way to simplify or transform logical statements involving AND, OR, and NOT.  Specifically:  1) NOT (A AND B) is equivalent to (NOT A) OR (NOT B).  2) NOT (A OR B) is equivalent to (NOT A) AND (NOT B).",
+    "subfield": "Boolean Algebra"
+  },
+  {
+    "uid": "theorem_042",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "The Time Complexity of Linear Search",
+    "description": "In the worst-case scenario, searching for an element in an unsorted array using linear search requires O(n) time, where 'n' is the number of elements in the array. This is because the algorithm may need to examine every element in the array to find or conclude the non-existence of the target.",
+    "subfield": "Algorithm Analysis"
+  },
+  {
+    "uid": "theorem_043",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "The Properties of a Binary Tree",
+    "description": "For a complete or full binary tree: 1) The maximum number of nodes at level *l* is 2^l (where the root is at level 0). 2)  The total number of nodes in a complete binary tree of *h* depth is 2^(h+1) - 1.",
+    "subfield": "Data Structures"
+  },
+  {
+    "uid": "theorem_044",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "The Triangle Inequality Theorem",
+    "description": "The triangle inequality states that for any three points A, B, and C in a metric space (e.g., the Euclidean plane), the sum of the lengths of any two sides of a triangle must be greater than or equal to the length of the third side. |AB| + |BC| >= |AC|",
+    "subfield": "Computational Geometry"
+  },
+  {
+    "uid": "theorem_045",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Hamming distance",
+    "description": "In information theory, the Hamming distance between two strings or vectors of equal length is the number of positions at which the corresponding symbols are different.",
+    "subfield": "Information Theory"
+  },
+  {
+    "uid": "theorem_046",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Big O notation",
+    "description": "most common type of asymptotic notation in computer science used to measure worst case complexity",
+    "subfield": "Algorithm Analysis"
+  },
+  {
+    "uid": "theorem_047",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Deadlock",
+    "description": "A deadlock is a situation where two or more processes are blocked waiting for each other to release resources, resulting in a circular wait condition.",
+    "subfield": "Operating Systems"
+  },
+  {
+    "uid": "theorem_048",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Bubble Sort",
+    "description": "Bubble sort is a simple sorting algorithm that repeatedly steps through the list, compares adjacent elements and swaps them if they are in the wrong order.",
+    "subfield": "Algorithms"
+  },
+  {
+    "uid": "theorem_049",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Karnaugh Map",
+    "description": "A Karnaugh map (K-map) is a graphical method for simplifying Boolean algebra expressions.",
+    "subfield": "Digital Logic Design"
+  },
+  {
+    "uid": "theorem_050",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Hash table",
+    "description": "A hash table uses a hash function to compute an index, also called a hash code, into an array of buckets or slots, from which the desired value can be found.",
+    "subfield": "Data Structures"
+  },
+  {
+    "uid": "theorem_051",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Linked list",
+    "description": "data structure that does not necessarily store elements next to each other and instead works by maintaining, for each element, a link to the next element in the list",
+    "subfield": "Data Structures"
+  },
+  {
+    "uid": "theorem_052",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Chain Code",
+    "description": "A chain code is a lossless compression based image segmentation method for binary images based upon tracing image contours. The basic principle of chain coding, like other contour codings, is to separately encode each connected component, or blob in the image.",
+    "subfield": "Image Processing"
+  },
+  {
+    "uid": "theorem_053",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Signal-to-noise ratio",
+    "description": "The signal-to-noise ratio (SNR) is a measure of the ratio between the power of a signal and the power of background noise.",
+    "subfield": "Signal Processing"
+  },
+  {
+    "uid": "theorem_054",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Run-length encoding",
+    "description": "Run-length encoding (RLE) is a form of data compression that encodes consecutive data elements by a single data value and count, rather than by the original data values.",
+    "subfield": "Data Compression"
+  },
+  {
+    "uid": "theorem_055",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Elbow method",
+    "description": "The elbow method is a graphical method for finding the optimal K value in a k-means clustering algorithm.",
+    "subfield": "Machine Learning"
+  },
+  {
+    "uid": "theorem_056",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Huffman coding",
+    "description": "In computer science and information theory, a Huffman code is a particular type of optimal prefix code that is commonly used for lossless data compression.",
+    "subfield": "Data Compression"
+  },
+  {
+    "uid": "theorem_057",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "Paging",
+    "description": "Paging is a memory management technique used in operating systems to manage virtual memory. It involves dividing the virtual address space into fixed-size blocks called pages, and storing these pages in a secondary storage device called a paging file.",
+    "subfield": "Operating Systems"
+  },
+  {
+    "uid": "theorem_058",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "OSI model",
+    "description": "The Open Systems Interconnection (OSI) model is a conceptual framework that describes how data is sent over a network.",
+    "subfield": "Computer Networks"
+  },
+  {
+    "uid": "theorem_059",
+    "subject": "comp_sci",
+    "difficulty": "Easy",
+    "theorem": "IEEE Convertion",
+    "description": "The IEEE-754 standard describes floating-point formats, a way to represent real numbers in hardware.",
+    "subfield": "Computer Architecture"
+  },
+  {
+    "uid": "theorem_060",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "The Aufbau Principle",
+    "description": "Electrons fill atomic orbitals in order of increasing energy levels. This means the lowest energy orbitals are filled first, followed by higher energy orbitals. This helps in predicting electronic configuration and understanding the properties of elements.",
+    "subfield": "Atomic Structure"
+  },
+  {
+    "uid": "theorem_061",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "The Law of Conservation of Mass",
+    "description": "In a closed system, the total mass of the reactants is equal to the total mass of the products. This implies that matter is neither created nor destroyed during a chemical reaction, only transformed. This principle is fundamental for understanding stoichiometry.",
+    "subfield": "Chemical Reactions and Stoichiometry"
+  },
+  {
+    "uid": "theorem_062",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "The Octet Rule",
+    "description": "Atoms tend to gain, lose, or share electrons in order to achieve a full outer shell of eight electrons (or two in the case of hydrogen and some other exceptions). This explains the bonding behaviour of most main group elements, guiding the formations of compounds.",
+    "subfield": "Chemical Bonding"
+  },
+  {
+    "uid": "theorem_063",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Alkali metals",
+    "description": "The alkali metals consist of the chemical elements lithium (Li), sodium (Na), potassium (K), rubidium (Rb), caesium (Cs), and francium (Fr).",
+    "subfield": "Periodic Table and Elements"
+  },
+  {
+    "uid": "theorem_064",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Distillation",
+    "description": "In chemistry, Distillation is among the most useful methods available to chemists for separating the parts of a liquid. A process that relies on a cycle of heating, vaporization, condensing and cooling. A liquid of a lower boiling point will vaporize before a liquid of higher boiling point.",
+    "subfield": "Separation Techniques"
+  },
+  {
+    "uid": "theorem_065",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Crystallization",
+    "description": "In chemistry, Crystallization, or crystallisation, is the process of atoms or molecules arranging into a well-defined, rigid crystal lattice in order to minimize their energetic state. The smallest entity of a crystal lattice is called a unit cell, which can accept atoms or molecules to grow a macroscopic crystal.",
+    "subfield": "Solid State Chemistry"
+  },
+  {
+    "uid": "theorem_066",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Titration",
+    "description": "Titration is a common laboratory method of quantitative chemical analysis to determine the concentration of an identified analyte. A reagent, termed the titrant or titrator, is prepared as a standard solution of known concentration and volume.",
+    "subfield": "Analytical Chemistry"
+  },
+  {
+    "uid": "theorem_067",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Ionic Compound",
+    "description": "An ionic compound is a chemical compound composed of ions. Ionic compounds are formed by the electrostatic attraction between positively charged cations and negatively charged anions.",
+    "subfield": "Chemical Bonding"
+  },
+  {
+    "uid": "theorem_068",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Noble gas",
+    "description": "The noble gases are so named because they rarely react with other elements. Helium, neon, argon, krypton, xenon and radon atoms all have a full outer valence shell of electrons, which makes them quite unreactive.",
+    "subfield": "Periodic Table and Elements"
+  },
+  {
+    "uid": "theorem_069",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Transition Metal",
+    "description": "Transition metal, any of various chemical elements that have valence electrons\u2014i.e., electrons that can participate in the formation of chemical bonds\u2014in two shells instead of only one.",
+    "subfield": "Periodic Table and Elements"
+  },
+  {
+    "uid": "theorem_070",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Balance Chemical Equation",
+    "description": "A balanced equation is an equation for a chemical reaction in which the number of atoms for each element in the reaction and the total charge are the same for both the reactants and the products.",
+    "subfield": "Chemical Reactions and Stoichiometry"
+  },
+  {
+    "uid": "theorem_071",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Combustion analysis",
+    "description": "Combustion analysis is a method used in both organic chemistry and analytical chemistry to determine the elemental composition (more precisely empirical formula) of a pure organic compound by combusting the sample under conditions where the resulting combustion products can be quantitatively analyzed.",
+    "subfield": "Analytical Chemistry"
+  },
+  {
+    "uid": "theorem_072",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Oxidation",
+    "description": "In chemistry, the oxidation state, or oxidation number, is the hypothetical charge of an atom if all of its bonds to other atoms were fully ionic. It describes the degree of oxidation of an atom in a chemical compound. Conceptually, the oxidation state may be positive, negative or zero.",
+    "subfield": "Redox Chemistry"
+  },
+  {
+    "uid": "theorem_073",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "First law of thermodynamics",
+    "description": "The first law of thermodynamics is a formulation of the law of conservation of energy in the context of thermodynamic processes. The law distinguishes two principal forms of energy transfer, heat and thermodynamic work, that modify a thermodynamic system containing a constant amount of matter.",
+    "subfield": "Thermodynamics"
+  },
+  {
+    "uid": "theorem_074",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Hess's Law",
+    "description": "The enthalpy change of a reaction is independent of the path taken from reactants to products. This allows the calculation of enthalpy changes for reactions that cannot be easily measured directly by using a series of reactions with known enthalpy changes. The overall enthalpy change is the sum of enthalpy changes of individual steps.",
+    "subfield": "Thermodynamics"
+  },
+  {
+    "uid": "theorem_075",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "The Ideal Gas Law",
+    "description": "The product of the pressure and volume of an ideal gas is proportional to the product of the amount of gas and its absolute temperature: PV = nRT. This law describes the behavior of ideal gases and helps predict their volume, pressure, temperature, or amount under given conditions.",
+    "subfield": "Gas Laws"
+  },
+  {
+    "uid": "theorem_076",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Charles's Law",
+    "description": "Charles's law (also known as the law of volumes) is an experimental gas law that describes how gases tend to expand when heated.",
+    "subfield": "Gas Laws"
+  },
+  {
+    "uid": "theorem_077",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Gay-Lussac's Law",
+    "description": "Gay-Lussac's law usually refers to Joseph-Louis Gay-Lussac's law of combining volumes of gases, discovered in 1808 and published in 1809.",
+    "subfield": "Gas Laws"
+  },
+  {
+    "uid": "theorem_078",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "pH Scale Definition",
+    "description": "pH is a measure of the hydrogen ion concentration in a solution.",
+    "subfield": "Acid-Base Chemistry"
+  },
+  {
+    "uid": "theorem_079",
+    "subject": "chemistry",
+    "difficulty": "Easy",
+    "theorem": "Van't Hoff Equation",
+    "description": "The Van 't Hoff equation has been widely utilized to explore the changes in state functions in a thermodynamic system. ",
+    "subfield": "Chemical Kinetics"
+  },
+  {
+    "uid": "theorem_080",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Factor Theorem",
+    "description": "A polynomial f(x) has a factor (x - a) if and only if f(a) = 0. This theorem helps in finding roots and factors of polynomials.",
+    "subfield": "Algebra"
+  },
+  {
+    "uid": "theorem_081",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Law of Sines",
+    "description": "In any triangle, the ratio of the length of a side to the sine of its opposite angle is constant. If a, b, and c are the side lengths, and A, B, and C are the opposite angles, then a/sin(A) = b/sin(B) = c/sin(C).",
+    "subfield": "Trigonometry"
+  },
+  {
+    "uid": "theorem_082",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Binomial Theorem",
+    "description": "For any non-negative integer n and real numbers a and b, (a + b)^n = \u03a3(k=0 to n) [n choose k] a^(n-k) b^k, where [n choose k] is the binomial coefficient, also written as nCk. It gives a formula for expanding powers of binomials.",
+    "subfield": "Algebra"
+  },
+  {
+    "uid": "theorem_083",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Intermediate Value Theorem",
+    "description": "If f(x) is a continuous function on a closed interval [a, b] and k is any number between f(a) and f(b), then there exists at least one number c in the interval [a, b] such that f(c) = k. This theorem helps to find roots and demonstrate the behavior of continuous functions.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_084",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Cosine Rule",
+    "description": "In any triangle, the square of the length of one side is equal to the sum of the squares of the lengths of the other two sides minus twice the product of the lengths of those two sides multiplied by the cosine of the angle between them. For a triangle with side lengths a, b, c, and opposite angles A, B, C:  a\u00b2 = b\u00b2 + c\u00b2 - 2bc*cos(A). Similar formulas are valid for b\u00b2 and c\u00b2.",
+    "subfield": "Trigonometry"
+  },
+  {
+    "uid": "theorem_085",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Divergence Test",
+    "description": "If lim (n\u2192\u221e) a\u2099 \u2260 0 or doesn't exist, then the series \u2211a\u2099 diverges. It is a simple test to identify divergent series but will not be able to determine if the series is convergent.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_086",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Squeeze Theorem (or Sandwich Theorem)",
+    "description": "If g(x) \u2264 f(x) \u2264 h(x) for all x near a (except possibly at a), and if lim(x\u2192a) g(x) = L and lim(x\u2192a) h(x) = L, then lim(x\u2192a) f(x) = L. Useful for evaluating limits when direct calculation is difficult, by bounding a function between two simpler functions.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_087",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "The Chain Rule",
+    "description": "The chain rule is a formula for finding the derivative of a composite function. It states that the derivative of a function composed of two functions is the product of the derivative of the outer function and the derivative of the inner function.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_088",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Product Rule",
+    "description": "The product rule is a formula for finding the derivative of a product of two functions. It states that the derivative of a product of two functions is the sum of the product of the first function and the derivative of the second function, and the product of the second function and the derivative of the first function.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_089",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Quotient Rule",
+    "description": "The quotient rule is a formula for finding the derivative of a quotient of two functions. It states that the derivative of a quotient of two functions is the quotient of the derivative of the numerator and the denominator, minus the product of the numerator and the derivative of the denominator, all divided by the square of the denominator.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_090",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Power Rule",
+    "description": "The power rule is a formula for finding the derivative of a power of a function. It states that the derivative of a power of a function is the product of the power and the derivative of the function.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_091",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Integration by Substitution",
+    "description": "Integration by substitution is a technique used to simplify the integration of a function by substituting a new variable for the original variable.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_092",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Disk & Washer Method",
+    "description": "The washer method formula is used to find the volume of two functions that are rotated around the x-axis.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_093",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Extreme value theorem",
+    "description": "if \ud835\udc53 is a continuous function over a finite, closed interval, then \ud835\udc53 has an absolute maximum and an absolute minimum",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_094",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Fermat's theorem",
+    "description": "if \ud835\udc53 has a local extremum at \ud835\udc50, then \ud835\udc50 is a critical point of \ud835\udc53",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_095",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Mean Value Theorem",
+    "description": "Mean Value Theorem states that if a function f is continuous on the closed interval [a,b] and differentiable on the open interval (a,b), then there exists a point c in the interval (a,b) such that f'(c) is equal to the function's average rate of change over [a,b].",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_096",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Newton-Raphson method",
+    "description": "The Newton-Raphson method, also known as the Newton's method, is a widely used iterative numerical technique for finding the approximate roots of a real-valued function. It is named after Sir Isaac Newton and Joseph Raphson, who independently developed the method in the 17th century.\n\nThe method is based on the idea of linear approximation, where a function is approximated by its tangent line at a given point. The intersection of this tangent line with the x-axis provides a better approximation of the root than the initial point. This process is then repeated iteratively until the desired level of accuracy is achieved.\n\nGiven a function f(x) and an initial guess x0 for the root, the Newton-Raphson method can be described by the following iterative formula:\n\nx1 = x0 - f(x0) / f'(x0)\n\nHere, f'(x0) is the derivative of the function f(x) evaluated at the point x0. The new approximation x1 is then used as the starting point for the next iteration, and the process is repeated until the difference between successive approximations is smaller than a predefined tolerance level or a maximum number of iterations is reached.\n\nThe Newton-Raphson method converges rapidly when the initial guess is close to the actual root and the function is well-behaved. However, the method may fail to converge or converge to a wrong root if the initial guess is not close enough to the actual root, or if the function has multiple roots, or if the derivative of the function is zero or nearly zero at the root.\n\nDespite these limitations, the Newton-Raphson method is widely used in various fields of science and engineering due to its simplicity and fast convergence properties when applied to well-behaved functions.",
+    "subfield": "Numerical Analysis"
+  },
+  {
+    "uid": "theorem_097",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Rolle's theorem",
+    "description": "Rolle's theorem or Rolle's lemma essentially states that any real-valued differentiable function that attains equal values at two distinct points must have at least one point, somewhere between them, at which the slope of the tangent line is zero.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_098",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Second derivative test",
+    "description": "The second partial derivatives test classifies the point as a local maximum or local minimum.",
+    "subfield": "Calculus"
+  },
+  {
+    "uid": "theorem_099",
+    "subject": "math",
+    "difficulty": "Medium",
+    "theorem": "Pappus's Theorem",
+    "description": "Pappus's centroid theorem is either of two related theorems dealing with the surface areas and volumes of surfaces and solids of revolution.",
+    "subfield": "Geometry"
+  }
+]

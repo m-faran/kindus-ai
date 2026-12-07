@@ -12,6 +12,8 @@ dependencies = [
     "uvicorn>=0.30.0",
     "psycopg[binary]>=3.2.0",
     "pgvector>=0.3.6",
+    "kokoro-onnx>=0.4.0",
+    "soundfile>=0.12.1",
 ]
 
 [tool.uv]

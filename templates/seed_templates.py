@@ -556,4 +556,323 @@ class GeneratedScene(Scene):
         self.play(FadeOut(VGroup(title, circle, radius_line, cos_line, sin_line, cos_lbl, sin_lbl, caption)))
 """,
     },
+    {
+        "name": "bohr_atom_electron_shells",
+        "category": "chemistry",
+        "description": (
+            "Bohr atomic model showing nucleus with protons/neutrons and concentric "
+            "quantized electron shells with valence electrons."
+        ),
+        "code": """from manim import *
+import numpy as np
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Atomic Structure: Bohr Electron Shells", font_size=32).to_edge(UP, buff=0.3)
+        center = UP * 0.1
+        nucleus = Dot(center, radius=0.28, color=ORANGE)
+        nuc_lbl = Text("Nucleus", font_size=18, color=ORANGE).next_to(nucleus, DOWN, buff=0.12)
+        shell1 = Circle(radius=0.95, color=GRAY_B)
+        shell2 = Circle(radius=1.75, color=BLUE)
+
+        electrons = VGroup(
+            Dot(center + 0.95 * RIGHT, color=BLUE_B, radius=0.08),
+            Dot(center + 0.95 * LEFT, color=BLUE_B, radius=0.08),
+            *[
+                Dot(center + 1.75 * np.array([np.cos(a), np.sin(a), 0]), color=YELLOW, radius=0.09)
+                for a in [0, PI / 2, PI, 3 * PI / 2]
+            ],
+        )
+        caption = Text("Outer valence electrons govern chemical bonding.", font_size=22).to_edge(DOWN, buff=0.3)
+        self.play(FadeIn(title), FadeIn(nucleus), Write(nuc_lbl), Create(shell1), Create(shell2), FadeIn(caption))
+        self.play(FadeIn(electrons))
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, nucleus, nuc_lbl, shell1, shell2, electrons, caption)))
+""",
+    },
+    {
+        "name": "ionic_vs_covalent_bonding",
+        "category": "chemistry",
+        "description": (
+            "Side-by-side comparison of ionic electron transfer (Na+ Cl-) vs covalent "
+            "shared electron pair between atoms."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Ionic vs. Covalent Bonding", font_size=32).to_edge(UP, buff=0.3)
+        na = Circle(radius=0.55, color=BLUE).move_to([-4.0, 0.2, 0])
+        cl = Circle(radius=0.55, color=GREEN).move_to([-1.8, 0.2, 0])
+        na_lbl = Text("Na⁺", font_size=22).move_to(na.get_center())
+        cl_lbl = Text("Cl⁻", font_size=22).move_to(cl.get_center())
+        e_transfer = Dot([-3.45, 0.2, 0], color=YELLOW, radius=0.08)
+
+        h1 = Circle(radius=0.55, color=BLUE).move_to([1.8, 0.2, 0])
+        h2 = Circle(radius=0.55, color=BLUE).move_to([2.65, 0.2, 0])
+        shared_pair = VGroup(Dot([2.22, 0.35, 0], color=YELLOW, radius=0.07), Dot([2.22, 0.05, 0], color=YELLOW, radius=0.07))
+        cov_lbl = Text("Shared Pair (Covalent)", font_size=20).next_to(VGroup(h1, h2), DOWN, buff=0.3)
+        ion_lbl = Text("Transfer (Ionic)", font_size=20).next_to(VGroup(na, cl), DOWN, buff=0.3)
+        caption = Text("Ionic bonds transfer electrons; covalent bonds share pairs.", font_size=22).to_edge(DOWN, buff=0.3)
+
+        self.play(FadeIn(title), Create(VGroup(na, cl, h1, h2)), Write(VGroup(na_lbl, cl_lbl, ion_lbl, cov_lbl)), FadeIn(caption))
+        self.play(e_transfer.animate.move_to([-2.35, 0.2, 0]), FadeIn(shared_pair), run_time=2)
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, na, cl, na_lbl, cl_lbl, e_transfer, h1, h2, shared_pair, ion_lbl, cov_lbl, caption)))
+""",
+    },
+    {
+        "name": "balanced_chemical_reaction",
+        "category": "chemistry",
+        "description": (
+            "Conservation of mass in balanced reaction 2H2 + O2 -> 2H2O showing reactant "
+            "and product molecules with equal atom counts."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Balanced Reaction: 2H₂ + O₂ → 2H₂O", font_size=32).to_edge(UP, buff=0.3)
+        reactants = Text("Reactants: 4 H, 2 O", font_size=24, color=BLUE).move_to([-2.8, 0.5, 0])
+        arrow = Arrow([-0.7, 0.5, 0], [0.7, 0.5, 0], color=YELLOW)
+        products = Text("Products: 4 H, 2 O", font_size=24, color=GREEN).move_to([2.8, 0.5, 0])
+        box_r = SurroundingRectangle(reactants, color=BLUE, buff=0.2)
+        box_p = SurroundingRectangle(products, color=GREEN, buff=0.2)
+        caption = Text("Balanced equations conserve the exact count of every atom.", font_size=22).to_edge(DOWN, buff=0.3)
+
+        self.play(FadeIn(title), Write(reactants), Create(box_r), GrowArrow(arrow), FadeIn(caption))
+        self.play(Write(products), Create(box_p))
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, reactants, box_r, arrow, products, box_p, caption)))
+""",
+    },
+    {
+        "name": "ph_scale_spectrum",
+        "category": "chemistry",
+        "description": (
+            "Acid-base pH scale bar from 0 to 14 highlighting acidic (pH < 7), "
+            "neutral (pH = 7), and basic (pH > 7) regions."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("The pH Scale (0 to 14)", font_size=32).to_edge(UP, buff=0.3)
+        acid = Rectangle(width=3.2, height=0.7, color=RED, fill_opacity=0.6).move_to([-3.2, 0.2, 0])
+        neutral = Rectangle(width=1.2, height=0.7, color=GREEN, fill_opacity=0.6).move_to([0.0, 0.2, 0])
+        base = Rectangle(width=3.2, height=0.7, color=BLUE, fill_opacity=0.6).move_to([3.2, 0.2, 0])
+
+        lbl_a = Text("Acid (pH < 7)", font_size=20).next_to(acid, UP, buff=0.2)
+        lbl_n = Text("Neutral (7)", font_size=20).next_to(neutral, UP, buff=0.2)
+        lbl_b = Text("Base (pH > 7)", font_size=20).next_to(base, UP, buff=0.2)
+        caption = Text("Acids release H⁺ (pH < 7); bases accept H⁺ (pH > 7).", font_size=22).to_edge(DOWN, buff=0.3)
+
+        self.play(FadeIn(title), Create(VGroup(acid, neutral, base)), Write(VGroup(lbl_a, lbl_n, lbl_b)), FadeIn(caption))
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, acid, neutral, base, lbl_a, lbl_n, lbl_b, caption)))
+""",
+    },
+    {
+        "name": "cell_membrane_diffusion",
+        "category": "biology",
+        "description": (
+            "Semi-permeable cell membrane showing particles diffusing from high "
+            "concentration outside to lower concentration inside."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Diffusion Across a Cell Membrane", font_size=32).to_edge(UP, buff=0.3)
+        membrane = DashedLine([0, -1.8, 0], [0, 1.8, 0], color=YELLOW, stroke_width=5)
+        high_lbl = Text("High [Solute]", font_size=22, color=BLUE).move_to([-2.8, 1.5, 0])
+        low_lbl = Text("Low [Solute]", font_size=22, color=GREEN).move_to([2.8, 1.5, 0])
+        particles = VGroup(*[Dot([-2.5 + 0.4 * (i % 3), -0.8 + 0.6 * (i // 3), 0], color=BLUE_B) for i in range(6)])
+        caption = Text("Molecules move down their concentration gradient passively.", font_size=22).to_edge(DOWN, buff=0.3)
+
+        self.play(FadeIn(title), Create(membrane), Write(high_lbl), Write(low_lbl), FadeIn(particles), FadeIn(caption))
+        self.play(particles[0].animate.shift(RIGHT * 4.5), particles[1].animate.shift(RIGHT * 4.2), run_time=2.5)
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, membrane, high_lbl, low_lbl, particles, caption)))
+""",
+    },
+    {
+        "name": "mitosis_stages_flow",
+        "category": "biology",
+        "description": (
+            "Mitosis cell division pipeline showing chromosome alignment in metaphase "
+            "and sister chromatid separation into two identical daughter cells."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Mitosis: Cell Division Stages", font_size=32).to_edge(UP, buff=0.3)
+        parent = Circle(radius=1.35, color=BLUE).move_to(UP * 0.1)
+        chrom1 = Line([-0.15, 0.5, 0], [-0.15, -0.3, 0], color=YELLOW, stroke_width=6)
+        chrom2 = Line([0.15, 0.5, 0], [0.15, -0.3, 0], color=ORANGE, stroke_width=6)
+        caption1 = Text("Metaphase: chromosomes align at the cell equator.", font_size=22).to_edge(DOWN, buff=0.3)
+
+        self.play(FadeIn(title), Create(parent), Create(chrom1), Create(chrom2), FadeIn(caption1))
+        self.wait(1.5)
+
+        caption2 = Text("Anaphase & Telophase: two identical nuclei form.", font_size=22).to_edge(DOWN, buff=0.3)
+        left_cell = Circle(radius=0.95, color=BLUE).move_to([-2.0, 0.1, 0])
+        right_cell = Circle(radius=0.95, color=BLUE).move_to([2.0, 0.1, 0])
+        self.play(
+            FadeOut(caption1),
+            FadeIn(caption2),
+            Transform(parent, VGroup(left_cell, right_cell)),
+            chrom1.animate.move_to([-2.0, 0.1, 0]),
+            chrom2.animate.move_to([2.0, 0.1, 0]),
+            run_time=2.2,
+        )
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, parent, chrom1, chrom2, caption2)))
+""",
+    },
+    {
+        "name": "dna_base_pairing_helix",
+        "category": "biology",
+        "description": (
+            "DNA complementary base pairing diagram showing A-T and C-G rungs "
+            "connecting two sugar-phosphate backbone rails."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("DNA Complementary Base Pairing", font_size=32).to_edge(UP, buff=0.3)
+        rail_l = Line([-1.6, -1.6, 0], [-1.6, 1.8, 0], color=BLUE, stroke_width=6)
+        rail_r = Line([1.6, -1.6, 0], [1.6, 1.8, 0], color=BLUE, stroke_width=6)
+        pairs = [("A", "T", YELLOW), ("C", "G", GREEN), ("G", "C", GREEN), ("T", "A", YELLOW)]
+        rungs = VGroup()
+        for idx, (b1, b2, col) in enumerate(pairs):
+            y = 1.2 - idx * 0.8
+            rung = Line([-1.6, y, 0], [1.6, y, 0], color=col, stroke_width=4)
+            t_l = Text(b1, font_size=22, color=col).next_to([-1.6, y, 0], RIGHT, buff=0.25)
+            t_r = Text(b2, font_size=22, color=col).next_to([1.6, y, 0], LEFT, buff=0.25)
+            rungs.add(rung, t_l, t_r)
+
+        caption = Text("Adenine pairs with Thymine (A–T); Cytosine with Guanine (C–G).", font_size=22).to_edge(DOWN, buff=0.3)
+        self.play(FadeIn(title), Create(rail_l), Create(rail_r), FadeIn(caption))
+        self.play(Create(rungs), run_time=2.0)
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, rail_l, rail_r, rungs, caption)))
+""",
+    },
+    {
+        "name": "riemann_sum_integral_area",
+        "category": "calculus",
+        "description": (
+            "Definite integral area under y = 0.25x² approximated by Riemann sum rectangles "
+            "increasing from coarse to fine partitions."
+        ),
+        "code": """from manim import *
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Riemann Sums → Definite Integral", font_size=32).to_edge(UP, buff=0.3)
+        axes = Axes(
+            x_range=[0, 4.5, 1],
+            y_range=[0, 5, 1],
+            x_length=6.0,
+            y_length=3.6,
+            axis_config={"include_numbers": False},
+        ).shift(UP * 0.1)
+        curve = axes.plot(lambda x: 0.25 * x**2, x_range=[0, 4.2], color=BLUE)
+        rects_coarse = axes.get_riemann_rectangles(curve, x_range=[0.5, 4.0], dx=0.7, color=ORANGE, fill_opacity=0.45)
+        rects_fine = axes.get_riemann_rectangles(curve, x_range=[0.5, 4.0], dx=0.175, color=GREEN, fill_opacity=0.45)
+        caption = Text("As Δx → 0, Riemann rectangles converge to exact area.", font_size=22).to_edge(DOWN, buff=0.3)
+
+        self.play(FadeIn(title), Create(axes), Create(curve), FadeIn(caption))
+        self.play(Create(rects_coarse))
+        self.wait(1)
+        self.play(Transform(rects_coarse, rects_fine), run_time=2)
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, axes, curve, rects_coarse, caption)))
+""",
+    },
+    {
+        "name": "double_angle_trig_unit_circle",
+        "category": "trigonometry",
+        "description": (
+            "Double-angle trigonometry on the unit circle comparing angle θ against 2θ "
+            "and illustrating sin(2θ) = 2 sin(θ) cos(θ) and cos(2θ) = cos²(θ) − sin²(θ)."
+        ),
+        "code": """from manim import *
+import numpy as np
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Double Angle: θ vs. 2θ on Unit Circle", font_size=32).to_edge(UP, buff=0.3)
+        center = LEFT * 2.2 + UP * 0.1
+        r = 1.75
+        circle = Circle(radius=r, color=BLUE_B).move_to(center)
+        base_line = Line(center, center + RIGHT * r, color=GRAY_B)
+
+        th = PI / 6
+        p1 = center + r * np.array([np.cos(th), np.sin(th), 0])
+        p2 = center + r * np.array([np.cos(2 * th), np.sin(2 * th), 0])
+        ray1 = Line(center, p1, color=YELLOW)
+        ray2 = Line(center, p2, color=ORANGE)
+        dot1 = Dot(p1, color=YELLOW, radius=0.08)
+        dot2 = Dot(p2, color=ORANGE, radius=0.08)
+        lbl1 = Text("θ", font_size=20, color=YELLOW).next_to(dot1, RIGHT, buff=0.15)
+        lbl2 = Text("2θ", font_size=20, color=ORANGE).next_to(dot2, UP + RIGHT, buff=0.12)
+
+        formulas = VGroup(
+            Text("sin(2θ) = 2 sin(θ) cos(θ)", font_size=24, color=YELLOW),
+            Text("cos(2θ) = cos²(θ) − sin²(θ)", font_size=24, color=ORANGE),
+        ).arrange(DOWN, aligned_edge=LEFT, buff=0.35).move_to([2.8, 0.2, 0])
+
+        caption = Text("Doubling θ scales coordinates nonlinearly, not simply 2×.", font_size=22).to_edge(DOWN, buff=0.3)
+        self.play(FadeIn(title), Create(circle), Create(base_line), FadeIn(caption))
+        self.play(Create(ray1), FadeIn(dot1), Write(lbl1))
+        self.play(Create(ray2), FadeIn(dot2), Write(lbl2), Write(formulas))
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, circle, base_line, ray1, ray2, dot1, dot2, lbl1, lbl2, formulas, caption)))
+""",
+    },
+    {
+        "name": "electric_field_charges",
+        "category": "electromagnetism",
+        "description": (
+            "Electric field vectors radiating outward from a positive charge +q "
+            "and pointing inward toward a negative charge -q."
+        ),
+        "code": """from manim import *
+import numpy as np
+
+
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Electric Field Around +q and −q", font_size=32).to_edge(UP, buff=0.3)
+        pos_c = Circle(radius=0.35, color=RED, fill_opacity=0.6).move_to([-2.4, 0.2, 0])
+        neg_c = Circle(radius=0.35, color=BLUE, fill_opacity=0.6).move_to([2.4, 0.2, 0])
+        pos_lbl = Text("+q", font_size=22).move_to(pos_c.get_center())
+        neg_lbl = Text("−q", font_size=22).move_to(neg_c.get_center())
+
+        arrows = VGroup()
+        for a in [0, PI / 2, PI, 3 * PI / 2]:
+            d = np.array([np.cos(a), np.sin(a), 0])
+            arrows.add(Arrow(pos_c.get_center() + 0.45 * d, pos_c.get_center() + 1.2 * d, buff=0, color=YELLOW))
+            arrows.add(Arrow(neg_c.get_center() + 1.2 * d, neg_c.get_center() + 0.45 * d, buff=0, color=YELLOW))
+
+        caption = Text("E-field points away from +q and toward −q: E = F / q.", font_size=22).to_edge(DOWN, buff=0.3)
+        self.play(FadeIn(title), FadeIn(VGroup(pos_c, neg_c, pos_lbl, neg_lbl)), FadeIn(caption))
+        self.play(GrowArrow(arrows[0]), *[GrowArrow(ar) for ar in arrows[1:]], run_time=2)
+        self.wait(2)
+        self.play(FadeOut(VGroup(title, pos_c, neg_c, pos_lbl, neg_lbl, arrows, caption)))
+""",
+    },
 ]

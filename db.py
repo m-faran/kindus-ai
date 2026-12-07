@@ -11,7 +11,7 @@ from pgvector.psycopg import register_vector
 from pydantic import BaseModel
 
 from embeddings import EMBEDDING_DIM
-from schemas import LessonStatusResponse, SceneProgress
+from schemas import LessonStatusResponse, SceneProgress, StyleGuide
 
 DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@localhost:5432/kindus"
 
@@ -98,9 +98,11 @@ def init_db() -> None:
         grade TEXT NOT NULL,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
+        planner_model TEXT,
         status TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL,
+        style_guide JSONB,
         scenes JSONB NOT NULL DEFAULT '[]'::jsonb,
         retrieved_sources JSONB NOT NULL DEFAULT '[]'::jsonb,
         used_templates JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -109,6 +111,9 @@ def init_db() -> None:
         duration_seconds DOUBLE PRECISION,
         error TEXT
     );
+
+    ALTER TABLE jobs ADD COLUMN IF NOT EXISTS planner_model TEXT;
+    ALTER TABLE jobs ADD COLUMN IF NOT EXISTS style_guide JSONB;
     """
     with psycopg.connect(get_database_url()) as conn:
         with conn.cursor() as cur:
@@ -341,14 +346,16 @@ def save_job(job: LessonStatusResponse) -> None:
     """Persist or update a lesson job in PostgreSQL."""
     sql = """
     INSERT INTO jobs (
-        job_id, topic, subject, grade, provider, model, status,
-        created_at, updated_at, scenes, retrieved_sources, used_templates,
+        job_id, topic, subject, grade, provider, model, planner_model, status,
+        created_at, updated_at, style_guide, scenes, retrieved_sources, used_templates,
         video_url, video_path, duration_seconds, error
     )
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
     ON CONFLICT (job_id) DO UPDATE SET
+        planner_model = EXCLUDED.planner_model,
         status = EXCLUDED.status,
         updated_at = EXCLUDED.updated_at,
+        style_guide = EXCLUDED.style_guide,
         scenes = EXCLUDED.scenes,
         retrieved_sources = EXCLUDED.retrieved_sources,
         used_templates = EXCLUDED.used_templates,
@@ -357,6 +364,9 @@ def save_job(job: LessonStatusResponse) -> None:
         duration_seconds = EXCLUDED.duration_seconds,
         error = EXCLUDED.error;
     """
+    style_json = (
+        json.dumps(job.style_guide.model_dump()) if job.style_guide is not None else None
+    )
     params = (
         job.job_id,
         job.topic,
@@ -364,9 +374,11 @@ def save_job(job: LessonStatusResponse) -> None:
         job.grade,
         job.provider,
         job.model,
+        job.planner_model,
         job.status,
         job.created_at,
         job.updated_at,
+        style_json,
         json.dumps([s.model_dump() for s in job.scenes]),
         json.dumps(job.retrieved_sources),
         json.dumps(job.used_templates),
@@ -382,9 +394,17 @@ def save_job(job: LessonStatusResponse) -> None:
 
 
 def _row_to_job(row: tuple[Any, ...]) -> LessonStatusResponse:
-    scenes_data = row[9] if isinstance(row[9], list) else json.loads(row[9] or "[]")
-    sources_data = row[10] if isinstance(row[10], list) else json.loads(row[10] or "[]")
-    templates_data = row[11] if isinstance(row[11], list) else json.loads(row[11] or "[]")
+    style_raw = row[10]
+    if isinstance(style_raw, dict):
+        style_guide = StyleGuide.model_validate(style_raw)
+    elif isinstance(style_raw, str) and style_raw.strip():
+        style_guide = StyleGuide.model_validate_json(style_raw)
+    else:
+        style_guide = None
+
+    scenes_data = row[11] if isinstance(row[11], list) else json.loads(row[11] or "[]")
+    sources_data = row[12] if isinstance(row[12], list) else json.loads(row[12] or "[]")
+    templates_data = row[13] if isinstance(row[13], list) else json.loads(row[13] or "[]")
     return LessonStatusResponse(
         job_id=row[0],
         topic=row[1],
@@ -392,23 +412,25 @@ def _row_to_job(row: tuple[Any, ...]) -> LessonStatusResponse:
         grade=row[3],
         provider=row[4],
         model=row[5],
-        status=row[6],
-        created_at=row[7].isoformat() if hasattr(row[7], "isoformat") else str(row[7]),
-        updated_at=row[8].isoformat() if hasattr(row[8], "isoformat") else str(row[8]),
+        planner_model=row[6],
+        status=row[7],
+        created_at=row[8].isoformat() if hasattr(row[8], "isoformat") else str(row[8]),
+        updated_at=row[9].isoformat() if hasattr(row[9], "isoformat") else str(row[9]),
+        style_guide=style_guide,
         scenes=[SceneProgress.model_validate(s) for s in scenes_data],
         retrieved_sources=list(sources_data),
         used_templates=list(templates_data),
-        video_url=row[12],
-        video_path=row[13],
-        duration_seconds=row[14],
-        error=row[15],
+        video_url=row[14],
+        video_path=row[15],
+        duration_seconds=row[16],
+        error=row[17],
     )
 
 
 def get_job(job_id: str) -> LessonStatusResponse | None:
     sql = """
-    SELECT job_id, topic, subject, grade, provider, model, status,
-           created_at, updated_at, scenes, retrieved_sources, used_templates,
+    SELECT job_id, topic, subject, grade, provider, model, planner_model, status,
+           created_at, updated_at, style_guide, scenes, retrieved_sources, used_templates,
            video_url, video_path, duration_seconds, error
     FROM jobs
     WHERE job_id = %s;
@@ -422,8 +444,8 @@ def get_job(job_id: str) -> LessonStatusResponse | None:
 
 def list_jobs(limit: int = 50) -> list[LessonStatusResponse]:
     sql = """
-    SELECT job_id, topic, subject, grade, provider, model, status,
-           created_at, updated_at, scenes, retrieved_sources, used_templates,
+    SELECT job_id, topic, subject, grade, provider, model, planner_model, status,
+           created_at, updated_at, style_guide, scenes, retrieved_sources, used_templates,
            video_url, video_path, duration_seconds, error
     FROM jobs
     ORDER BY created_at DESC

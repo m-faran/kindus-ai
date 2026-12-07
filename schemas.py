@@ -12,12 +12,28 @@ class SceneSpec(BaseModel):
     scene_title: str = Field(min_length=2, max_length=100)
     visual_instructions: str = Field(min_length=15)
     caption_summary: str = Field(min_length=5, max_length=160)
+    narration_script: str = Field(default="", max_length=450)
+    transition_note: str = Field(default="", max_length=250)
     recommended_primitives: list[str] = Field(default_factory=list)
+
+
+class StyleGuide(BaseModel):
+    primary_color: str = "BLUE"
+    secondary_color: str = "YELLOW"
+    accent_color: str = "ORANGE"
+    muted_color: str = "GRAY_B"
+    background_color: str = "#0F172A"
+    font_family: str = "Liberation Sans"
+    title_font_size: int = 32
+    caption_font_size: int = 22
+    entity_colors: dict[str, str] = Field(default_factory=dict)
+    notation_conventions: list[str] = Field(default_factory=list)
 
 
 class LessonPlan(BaseModel):
     topic: str = Field(min_length=2)
     target_grade: str = "high school"
+    style_guide: StyleGuide = Field(default_factory=StyleGuide)
     scenes: list[SceneSpec] = Field(min_length=3, max_length=4)
 
 
@@ -27,12 +43,15 @@ class LessonRequest(BaseModel):
     grade: str = Field(default="9", max_length=30)
     provider: Literal["groq", "gemini"] | None = None
     model: str | None = None
+    enable_tts: bool | None = None
+    voice: str | None = None
 
 
 class SceneProgress(BaseModel):
     scene_number: int
     scene_title: str
     caption_summary: str
+    narration_script: str | None = None
     status: Literal["pending", "rendering", "completed", "failed"] = "pending"
     attempts: int = 0
     duration_seconds: float | None = None
@@ -46,9 +65,11 @@ class LessonStatusResponse(BaseModel):
     grade: str
     provider: str
     model: str
+    planner_model: str | None = None
     status: str
     created_at: str
     updated_at: str
+    style_guide: StyleGuide | None = None
     scenes: list[SceneProgress] = Field(default_factory=list)
     retrieved_sources: list[str] = Field(default_factory=list)
     used_templates: list[str] = Field(default_factory=list)

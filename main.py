@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import uuid
 from contextlib import asynccontextmanager
@@ -33,7 +34,8 @@ from db import (
 from embeddings import embed_text
 from renderer import render_with_self_healing
 from schemas import LessonRequest, LessonStatusResponse, SceneProgress
-from video_stitcher import stitch_videos
+from tts import is_tts_available, synthesize_scene_audio
+from video_stitcher import mux_scene_audio, stitch_videos
 
 load_dotenv()
 
@@ -141,15 +143,24 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
             await asyncio.to_thread(
                 _update_job,
                 job,
+                style_guide=plan.style_guide,
                 scenes=[
                     SceneProgress(
                         scene_number=s.scene_number,
                         scene_title=s.scene_title,
                         caption_summary=s.caption_summary,
+                        narration_script=s.narration_script or s.caption_summary,
                     )
                     for s in plan.scenes
                 ],
             )
+
+            tts_requested = (
+                request.enable_tts
+                if request.enable_tts is not None
+                else os.getenv("ENABLE_TTS", "true").strip().lower() == "true"
+            )
+            tts_enabled = tts_requested and is_tts_available()
 
             scene_mp4s: list[Path] = []
             prev_summary: str | None = None
@@ -161,6 +172,18 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                 await asyncio.to_thread(
                     _update_job, job, status=f"rendering_scene_{idx + 1}_of_{total_scenes}"
                 )
+
+                wav_path: Path | None = None
+                audio_dur: float | None = None
+                if tts_enabled:
+                    wav_path = job_work_dir / f"scene_{scene.scene_number:02d}.wav"
+                    spoken_text = scene.narration_script or scene.caption_summary
+                    audio_dur = await asyncio.to_thread(
+                        synthesize_scene_audio,
+                        spoken_text,
+                        wav_path,
+                        request.voice,
+                    )
 
                 template_query = (
                     f"{request.topic}. {scene.scene_title}: {scene.visual_instructions}"
@@ -180,6 +203,8 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                     scene=scene,
                     total_scenes=total_scenes,
                     previous_summary=prev_summary,
+                    style_guide=plan.style_guide,
+                    target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
                 )
                 result = await asyncio.to_thread(
                     render_with_self_healing,
@@ -189,6 +214,8 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                     output_name=f"scene_{scene.scene_number:02d}",
                     max_attempts=3,
                     extra_context=template_ctx or None,
+                    style_guide=plan.style_guide,
+                    scene_badge=f"{idx + 1} / {total_scenes}",
                 )
                 job.scenes[idx].attempts = result.attempts
                 job.scenes[idx].duration_seconds = result.duration_seconds
@@ -201,13 +228,21 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                         f"Scene {scene.scene_number} ({scene.scene_title}) failed: {err_msg}"
                     )
 
+                clip_path = Path(result.mp4_path)
+                if wav_path is not None and wav_path.exists():
+                    muxed_mp4 = job_work_dir / f"scene_{scene.scene_number:02d}_av.mp4"
+                    await asyncio.to_thread(mux_scene_audio, clip_path, wav_path, muxed_mp4)
+                    clip_path = muxed_mp4
+
                 job.scenes[idx].status = "completed"
-                scene_mp4s.append(Path(result.mp4_path))
+                scene_mp4s.append(clip_path)
                 prev_summary = f"{scene.scene_title}: {scene.caption_summary}"
                 await asyncio.to_thread(_update_job, job)
 
             await asyncio.to_thread(_update_job, job, status="stitching")
-            info = await asyncio.to_thread(stitch_videos, scene_mp4s, final_mp4_path)
+            info = await asyncio.to_thread(
+                stitch_videos, scene_mp4s, final_mp4_path, has_audio=tts_enabled
+            )
             await asyncio.to_thread(
                 _update_job,
                 job,
@@ -246,6 +281,7 @@ def create_lesson(
         grade=request.grade,
         provider=config.provider,
         model=config.model,
+        planner_model=config.planner_model,
         status="queued",
         created_at=now,
         updated_at=now,
