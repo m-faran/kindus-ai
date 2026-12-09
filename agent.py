@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -226,6 +227,18 @@ def strip_json_fences(raw_text: str) -> str:
     text = re.sub(r"^```(?:json)?\s*\n?", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\n?```\s*$", "", text)
     return text.strip()
+
+
+def parse_first_json_object(raw_text: str) -> dict[str, Any]:
+    """Extract and parse the first complete JSON object, ignoring stray trailing characters."""
+    cleaned = strip_json_fences(raw_text)
+    start = cleaned.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found in model response.")
+    obj, _ = json.JSONDecoder().raw_decode(cleaned, start)
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected JSON object from model, got {type(obj).__name__}.")
+    return obj
 
 
 def build_scene_prompt(

@@ -5,15 +5,23 @@ from __future__ import annotations
 import base64
 import json
 import os
+import random
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
+from openai import (
+    APITimeoutError,
+    APIStatusError,
+    BadRequestError,
+    OpenAI,
+    RateLimitError,
+)
 from pydantic import BaseModel, Field
 
-from agent import strip_json_fences
+from agent import parse_first_json_object
 from visual_qa import DEFAULT_VISION_MODEL, VISION_BASE_URL, extract_contact_sheet
 
 _MANIMGL_CONFLICT_PATTERNS: list[tuple[str, str]] = [
@@ -54,6 +62,26 @@ class CurriculumAlignmentScore(BaseModel):
     grade_appropriateness: float = 0.0
     visual_pedagogy: float = 0.0
     overall: float = 0.0
+    grounded_concepts: list[str] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+
+
+class _TEBJudgePayload(BaseModel):
+    accuracy: float
+    depth: float
+    logical_flow: float
+    visual_relevance: float
+    element_layout: float
+    eduvis_clarity: float
+    eduvis_scaffolding: float
+    strengths: list[str] = Field(default_factory=list)
+    weaknesses: list[str] = Field(default_factory=list)
+
+
+class _CurriculumJudgePayload(BaseModel):
+    curriculum_alignment: float
+    grade_appropriateness: float
+    visual_pedagogy: float
     grounded_concepts: list[str] = Field(default_factory=list)
     gaps: list[str] = Field(default_factory=list)
 
@@ -106,8 +134,10 @@ def _call_vision_json(
     prompt: str,
     model: str | None = None,
     client: Any | None = None,
+    schema_model: type[BaseModel] | None = None,
+    max_retries: int = 3,
 ) -> dict[str, Any]:
-    """Extract a 2x2 contact sheet from MP4 and evaluate it with Gemini Vision JSON output."""
+    """Extract a 2x2 contact sheet from MP4 and evaluate it with Vision JSON + retries."""
     api_key = (
         os.getenv("GEMINI_API_KEY", "").strip()
         or os.getenv("OPENAI_API_KEY", "").strip()
@@ -120,31 +150,65 @@ def _call_vision_json(
         extract_contact_sheet(mp4_path, sheet)
         b64_png = base64.b64encode(sheet.read_bytes()).decode("ascii")
 
-    vision_client = client or OpenAI(base_url=VISION_BASE_URL, api_key=api_key, timeout=40)
+    vision_client = client or OpenAI(
+        base_url=VISION_BASE_URL,
+        api_key=api_key,
+        timeout=40,
+        max_retries=1,
+    )
     vision_model = model or os.getenv("VISION_QA_MODEL", "").strip() or DEFAULT_VISION_MODEL
 
-    resp = vision_client.chat.completions.create(
-        model=vision_model,
-        temperature=0.0,
-        response_format={"type": "json_object"},
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{b64_png}"},
-                    },
-                ],
-            }
-        ],
+    response_format: dict[str, Any] = (
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_model.__name__,
+                "schema": schema_model.model_json_schema(),
+            },
+        }
+        if schema_model is not None
+        else {"type": "json_object"}
     )
-    raw = strip_json_fences(resp.choices[0].message.content or "{}")
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object from Vision judge, got: {type(data)}")
-    return data
+
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            resp = vision_client.chat.completions.create(
+                model=vision_model,
+                temperature=0.0,
+                response_format=response_format,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{b64_png}"},
+                            },
+                        ],
+                    }
+                ],
+            )
+            return parse_first_json_object(resp.choices[0].message.content or "")
+        except BadRequestError as exc:
+            if response_format.get("type") == "json_schema":
+                response_format = {"type": "json_object"}
+                last_exc = exc
+                continue
+            raise
+        except (json.JSONDecodeError, ValueError, RateLimitError, APITimeoutError) as exc:
+            last_exc = exc
+        except APIStatusError as exc:
+            if exc.status_code < 500:
+                raise
+            last_exc = exc
+
+        if attempt < max_retries - 1:
+            time.sleep(min(8.0, (2 ** attempt) + random.uniform(0.2, 0.6)))
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def evaluate_manibench_alignment(
@@ -168,7 +232,13 @@ def evaluate_manibench_alignment(
         "Output ONLY valid JSON:\n"
         '{"alignment_score": 0.0, "matched_events": ["..."], "missing_events": ["..."], "rationale": "..."}'
     )
-    data = _call_vision_json(mp4_path, prompt, model=model, client=client)
+    data = _call_vision_json(
+        mp4_path,
+        prompt,
+        model=model,
+        client=client,
+        schema_model=ManiBenchAlignmentScore,
+    )
     return ManiBenchAlignmentScore(
         alignment_score=_clamp_score(data.get("alignment_score", 0.0), 0.0, 5.0),
         matched_events=[str(x) for x in data.get("matched_events", []) if str(x).strip()],
@@ -204,7 +274,13 @@ def evaluate_teb_video(
         '{"accuracy": 4, "depth": 4, "logical_flow": 4, "visual_relevance": 4, "element_layout": 4, '
         '"eduvis_clarity": 4, "eduvis_scaffolding": 4, "strengths": ["..."], "weaknesses": ["..."]}'
     )
-    data = _call_vision_json(mp4_path, prompt, model=model, client=client)
+    data = _call_vision_json(
+        mp4_path,
+        prompt,
+        model=model,
+        client=client,
+        schema_model=_TEBJudgePayload,
+    )
     accuracy = _clamp_score(data.get("accuracy", 1), 1.0, 5.0)
     depth = _clamp_score(data.get("depth", 1), 1.0, 5.0)
     logical_flow = _clamp_score(data.get("logical_flow", 1), 1.0, 5.0)
@@ -259,7 +335,13 @@ def evaluate_curriculum_alignment(
         '{"curriculum_alignment": 4, "grade_appropriateness": 4, "visual_pedagogy": 4, '
         '"grounded_concepts": ["..."], "gaps": ["..."]}'
     )
-    data = _call_vision_json(mp4_path, prompt, model=model, client=client)
+    data = _call_vision_json(
+        mp4_path,
+        prompt,
+        model=model,
+        client=client,
+        schema_model=_CurriculumJudgePayload,
+    )
     curriculum_alignment = _clamp_score(data.get("curriculum_alignment", 1), 1.0, 5.0)
     grade_appropriateness = _clamp_score(data.get("grade_appropriateness", 1), 1.0, 5.0)
     visual_pedagogy = _clamp_score(data.get("visual_pedagogy", 1), 1.0, 5.0)

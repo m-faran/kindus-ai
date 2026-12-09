@@ -10,15 +10,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from openai import BadRequestError
+
 import db
 from agent import (
     REPAIR_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     LLMConfig,
     build_scene_prompt,
+    parse_first_json_object,
 )
 from benchmark import write_benchmark_markdown
 from judge import (
+    ManiBenchAlignmentScore,
+    _call_vision_json,
     compute_manibench_coverage,
     detect_version_conflicts,
     evaluate_curriculum_alignment,
@@ -415,6 +420,137 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertIn("TheoremExplainBench (TEB)", txt)
             self.assertIn("Grade 9–12 Curriculum RAG Retrieval Benchmark", txt)
             self.assertIn("Grade 9–12 Curriculum RAG-ON vs. RAG-OFF Video Ablation", txt)
+
+    def test_parse_first_json_object_ignores_trailing_extra_data(self) -> None:
+        raw = '```json\n{"accuracy": 5, "nested": {"ok": true}}\n```\n}\nExtra commentary trailing'
+        parsed = parse_first_json_object(raw)
+        self.assertEqual(parsed, {"accuracy": 5, "nested": {"ok": True}})
+
+        direct = '{"a": 1} extra trailing text'
+        self.assertEqual(parse_first_json_object(direct), {"a": 1})
+
+    def test_call_vision_json_fallback_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mp4 = tmp_path / "dummy.mp4"
+            mp4.write_bytes(b"fake-mp4")
+
+            def _fake_sheet(_mp4: Path, out_png: Path) -> Path:
+                out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+                return out_png
+
+            fake_resp = MagicMock()
+            fake_resp.status_code = 400
+            fake_resp.headers = {}
+            bad_req = BadRequestError(
+                "json_schema unsupported",
+                response=fake_resp,
+                body=None,
+            )
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = [
+                bad_req,
+                MagicMock(choices=[MagicMock(message=MagicMock(content="not json at all"))]),
+                MagicMock(
+                    choices=[
+                        MagicMock(
+                            message=MagicMock(
+                                content='{"alignment_score": 4.5, "matched_events": [], "missing_events": [], "rationale": "ok"} trailing'
+                            )
+                        )
+                    ]
+                ),
+            ]
+            with patch("judge.extract_contact_sheet", side_effect=_fake_sheet):
+                data = _call_vision_json(
+                    mp4,
+                    "Grade prompt",
+                    client=mock_client,
+                    schema_model=ManiBenchAlignmentScore,
+                    max_retries=3,
+                )
+
+            self.assertEqual(data["alignment_score"], 4.5)
+            self.assertEqual(mock_client.chat.completions.create.call_count, 3)
+            first_fmt = mock_client.chat.completions.create.call_args_list[0].kwargs["response_format"]
+            second_fmt = mock_client.chat.completions.create.call_args_list[1].kwargs["response_format"]
+            self.assertEqual(first_fmt["type"], "json_schema")
+            self.assertEqual(second_fmt["type"], "json_object")
+
+    def test_markdown_shows_judged_count_and_judge_error_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_md = Path(tmp) / "TEB_JUDGE_ERR.md"
+            teb = {
+                "count": 2,
+                "judged_count": 1,
+                "provider": "gemini",
+                "planner_model": "gemini-3.5-flash-lite",
+                "coder_model": "gemini-3.5-flash-lite",
+                "lesson_success_rate": 1.0,
+                "avg_teb_overall": 5.0,
+                "avg_eduvis_overall": 5.0,
+                "avg_axes": {
+                    "accuracy": 5.0,
+                    "depth": 5.0,
+                    "logical_flow": 5.0,
+                    "visual_relevance": 5.0,
+                    "element_layout": 5.0,
+                    "eduvis_clarity": 5.0,
+                    "eduvis_scaffolding": 5.0,
+                },
+                "prism_totals": {"overlap": 0, "out_of_bounds": 0, "leakage": 0},
+                "results": [
+                    {
+                        "uid": "t1",
+                        "subject": "math",
+                        "theorem": "Clean",
+                        "scenes_passed": 4,
+                        "scenes_total": 4,
+                        "video_duration_seconds": 30.0,
+                        "judge_failed": False,
+                        "retrieved_chunks": [],
+                        "mp4_path": "t1.mp4",
+                        "scores": {
+                            "accuracy": 5.0,
+                            "depth": 5.0,
+                            "logical_flow": 5.0,
+                            "visual_relevance": 5.0,
+                            "element_layout": 5.0,
+                            "eduvis_clarity": 5.0,
+                            "eduvis_scaffolding": 5.0,
+                            "teb_overall": 5.0,
+                            "eduvis_overall": 5.0,
+                        },
+                    },
+                    {
+                        "uid": "t2",
+                        "subject": "math",
+                        "theorem": "Broken Judge",
+                        "scenes_passed": 4,
+                        "scenes_total": 4,
+                        "video_duration_seconds": 30.0,
+                        "judge_failed": True,
+                        "retrieved_chunks": [],
+                        "mp4_path": "t2.mp4",
+                        "scores": {
+                            "accuracy": 0.0,
+                            "depth": 0.0,
+                            "logical_flow": 0.0,
+                            "visual_relevance": 0.0,
+                            "element_layout": 0.0,
+                            "eduvis_clarity": 0.0,
+                            "eduvis_scaffolding": 0.0,
+                            "teb_overall": 0.0,
+                            "eduvis_overall": 0.0,
+                            "weaknesses": ["Judge error: bad json"],
+                        },
+                    },
+                ],
+            }
+            write_benchmark_markdown(None, teb, report_path=out_md)
+            txt = out_md.read_text(encoding="utf-8")
+            self.assertIn("Judged: 1/2", txt)
+            self.assertIn("Judge Error", txt)
 
 
 if __name__ == "__main__":

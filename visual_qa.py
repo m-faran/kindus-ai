@@ -13,7 +13,7 @@ from typing import Any
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
-from agent import strip_json_fences
+from agent import parse_first_json_object
 
 VISION_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 DEFAULT_VISION_MODEL = "gemini-3.5-flash-lite"
@@ -158,8 +158,7 @@ def inspect_video_keyframes(
                     }
                 ],
             )
-            raw = strip_json_fences(resp.choices[0].message.content or "{}")
-            data = json.loads(raw)
+            data = parse_first_json_object(resp.choices[0].message.content or "{}")
             return VisualQAResult(
                 passed=bool(data.get("passed", True)),
                 issues=[str(i) for i in data.get("issues", []) if str(i).strip()],

@@ -443,6 +443,7 @@ def run_manibench(
             "leakage": int(render_res.prism_counts.get("leakage", 0)),
         }
 
+        judge_failed = False
         if render_res.success and render_res.mp4_path:
             try:
                 alignment = evaluate_manibench_alignment(
@@ -452,6 +453,7 @@ def run_manibench(
                     required_events=required_events,
                 )
             except Exception as exc:  # noqa: BLE001
+                judge_failed = True
                 alignment = ManiBenchAlignmentScore(rationale=f"Judge error: {exc}")
         else:
             alignment = ManiBenchAlignmentScore(rationale="Render failed; skipped Vision alignment.")
@@ -474,21 +476,25 @@ def run_manibench(
                 "layout_issues_remaining": len(render_res.layout_issues),
                 "visual_qa_passed": render_res.visual_qa_passed,
                 "used_fallback": render_res.used_fallback,
+                "judge_failed": judge_failed,
                 "alignment": alignment.model_dump(),
                 "errors": render_res.errors[-2:],
             }
         )
 
     n = max(len(results), 1)
+    align_rows = [r for r in results if not r.get("judge_failed")]
+    an = max(len(align_rows), 1)
     summary = {
         "count": len(results),
+        "judged_count": sum(1 for r in results if r["success"] and not r.get("judge_failed")),
         "provider": cfg.provider,
         "coder_model": cfg.model,
         "pass_at_1_rate": round(sum(1 for r in results if r["pass_at_1"]) / n, 3),
         "exec_success_rate": round(sum(1 for r in results if r["success"]) / n, 3),
         "version_conflict_rate": round(sum(1 for r in results if r["has_version_conflict"]) / n, 3),
         "avg_coverage_score": round(sum(r["coverage"]["coverage_score"] for r in results) / n, 3),
-        "avg_alignment_score": round(sum(r["alignment"]["alignment_score"] for r in results) / n, 3),
+        "avg_alignment_score": round(sum(r["alignment"]["alignment_score"] for r in align_rows) / an, 3),
         "prism_totals": {
             "overlap": sum(r["prism_counts"]["overlap"] for r in results),
             "out_of_bounds": sum(r["prism_counts"]["out_of_bounds"] for r in results),
@@ -667,6 +673,7 @@ def run_teb(
             enable_tts=enable_tts,
         )
 
+        judge_failed = False
         if render_info["success"] and render_info["mp4_path"]:
             try:
                 scores = evaluate_teb_video(
@@ -676,6 +683,7 @@ def run_teb(
                     description=description,
                 )
             except Exception as exc:  # noqa: BLE001
+                judge_failed = True
                 scores = TEBScore(weaknesses=[f"Judge error: {exc}"])
         else:
             scores = TEBScore(weaknesses=[render_info.get("error", "All scenes failed to render.")])
@@ -687,15 +695,19 @@ def run_teb(
                 "subject": subject,
                 "difficulty": difficulty,
                 "retrieved_chunks": retrieved_chunks,
+                "judge_failed": judge_failed,
                 **render_info,
                 "scores": scores.model_dump(),
             }
         )
 
-    passed_scores = [r["scores"] for r in results if r["success"]]
+    passed_scores = [
+        r["scores"] for r in results if r["success"] and not r.get("judge_failed")
+    ]
     sn = max(len(passed_scores), 1)
     summary = {
         "count": len(results),
+        "judged_count": len(passed_scores),
         "provider": planner_cfg.provider,
         "planner_model": planner_cfg.model,
         "coder_model": coder_cfg.model,
@@ -839,6 +851,8 @@ def _evaluate_ablation_arm(
         enable_tts=enable_tts,
     )
 
+    curr_judge_failed = False
+    teb_judge_failed = False
     if render_info["success"] and render_info["mp4_path"]:
         mp4 = Path(render_info["mp4_path"])
         try:
@@ -851,6 +865,7 @@ def _evaluate_ablation_arm(
                 reference_excerpt=reference_excerpt,
             )
         except Exception as exc:  # noqa: BLE001
+            curr_judge_failed = True
             curr_scores = CurriculumAlignmentScore(gaps=[f"Judge error: {exc}"])
         try:
             teb_scores = evaluate_teb_video(
@@ -860,6 +875,7 @@ def _evaluate_ablation_arm(
                 description=description,
             )
         except Exception as exc:  # noqa: BLE001
+            teb_judge_failed = True
             teb_scores = TEBScore(weaknesses=[f"Judge error: {exc}"])
     else:
         curr_scores = CurriculumAlignmentScore(gaps=["Render failed."])
@@ -868,6 +884,8 @@ def _evaluate_ablation_arm(
     return {
         "use_rag": use_rag,
         "retrieved_chunks": retrieved_chunks,
+        "curr_judge_failed": curr_judge_failed,
+        "teb_judge_failed": teb_judge_failed,
         **render_info,
         "curriculum_scores": curr_scores.model_dump(),
         "teb_scores": teb_scores.model_dump(),
@@ -979,22 +997,25 @@ def run_rag_ablation(
         )
 
     def _avg_arm(key: str) -> dict[str, float]:
-        n = max(len(pairs), 1)
+        curr_rows = [p[key] for p in pairs if not p[key].get("curr_judge_failed")]
+        teb_rows = [p[key] for p in pairs if not p[key].get("teb_judge_failed")]
+        cn = max(len(curr_rows), 1)
+        tn = max(len(teb_rows), 1)
         return {
             "curriculum_overall": round(
-                sum(p[key]["curriculum_scores"]["overall"] for p in pairs) / n, 2
+                sum(arm["curriculum_scores"]["overall"] for arm in curr_rows) / cn, 2
             ),
             "curriculum_alignment": round(
-                sum(p[key]["curriculum_scores"]["curriculum_alignment"] for p in pairs) / n, 2
+                sum(arm["curriculum_scores"]["curriculum_alignment"] for arm in curr_rows) / cn, 2
             ),
             "grade_appropriateness": round(
-                sum(p[key]["curriculum_scores"]["grade_appropriateness"] for p in pairs) / n, 2
+                sum(arm["curriculum_scores"]["grade_appropriateness"] for arm in curr_rows) / cn, 2
             ),
             "visual_pedagogy": round(
-                sum(p[key]["curriculum_scores"]["visual_pedagogy"] for p in pairs) / n, 2
+                sum(arm["curriculum_scores"]["visual_pedagogy"] for arm in curr_rows) / cn, 2
             ),
             "teb_overall": round(
-                sum(p[key]["teb_scores"]["teb_overall"] for p in pairs) / n, 2
+                sum(arm["teb_scores"]["teb_overall"] for arm in teb_rows) / tn, 2
             ),
         }
 
@@ -1069,11 +1090,13 @@ def write_benchmark_markdown(
     if teb_summary is not None:
         axes = teb_summary["avg_axes"]
         pt = teb_summary["prism_totals"]
+        judged = teb_summary.get("judged_count", teb_summary["count"])
         lines.extend(
             [
                 "## 2. TheoremExplainBench (TEB) & EduVisBench End-to-End Evaluation",
                 "",
-                f"- **Theorems Evaluated:** {teb_summary['count']} | **Planner:** `{teb_summary['planner_model']}` | **Coder:** `{teb_summary['coder_model']}`",
+                f"- **Theorems Evaluated:** {teb_summary['count']} (Judged: {judged}/{teb_summary['count']}) | "
+                f"**Planner:** `{teb_summary['planner_model']}` | **Coder:** `{teb_summary['coder_model']}`",
                 f"- **End-to-End Lesson Success Rate:** {teb_summary['lesson_success_rate'] * 100:.1f}%",
                 f"- **TEB Overall Score (1-5):** **{teb_summary['avg_teb_overall']:.2f} / 5.00**",
                 f"- **EduVisBench Overall Score (1-5):** **{teb_summary['avg_eduvis_overall']:.2f} / 5.00**",
@@ -1093,11 +1116,18 @@ def write_benchmark_markdown(
             s = r["scores"]
             vid_cell = f"`{r['mp4_path']}`" if r.get("mp4_path") else "FAILED"
             chunk_ids = ", ".join(str(c["id"]) for c in r.get("retrieved_chunks", [])) or "-"
+            teb_cell = "Judge Error" if r.get("judge_failed") else f"{s['teb_overall']:.2f}"
+            edu_cell = "Judge Error" if r.get("judge_failed") else f"{s['eduvis_overall']:.2f}"
+            axes_cell = (
+                "Judge Error"
+                if r.get("judge_failed")
+                else f"{s['accuracy']:.1f}/{s['depth']:.1f}/{s['logical_flow']:.1f}/{s['visual_relevance']:.1f}/{s['element_layout']:.1f}"
+            )
             lines.append(
                 f"| `{r['uid']}` | {r['subject']} | {r['theorem']} | "
                 f"{r['scenes_passed']}/{r['scenes_total']} | {r.get('video_duration_seconds', 0)}s | "
-                f"{s['teb_overall']:.2f} | {s['eduvis_overall']:.2f} | "
-                f"{s['accuracy']:.1f}/{s['depth']:.1f}/{s['logical_flow']:.1f}/{s['visual_relevance']:.1f}/{s['element_layout']:.1f} | "
+                f"{teb_cell} | {edu_cell} | "
+                f"{axes_cell} | "
                 f"`{chunk_ids}` | {vid_cell} |"
             )
         lines.extend(["", "### Diagnostic Highlights (Strengths & Weaknesses)", ""])
