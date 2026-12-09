@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -36,6 +37,7 @@ class RenderResult(BaseModel):
     layout_issues: list[str] = Field(default_factory=list)
     prism_counts: dict[str, int] = Field(default_factory=dict)
     visual_qa_passed: bool | None = None
+    used_fallback: bool = False
 
 
 def extract_stderr_tail(stderr: str, stdout: str = "", max_lines: int = 25) -> str:
@@ -134,118 +136,194 @@ def render_with_self_healing(
     visual_qa_passed: bool | None = None
     code = ""
     last_error = ""
+    best_candidate: dict[str, Any] | None = None
 
-    for attempt in range(1, max_attempts + 1):
-        if attempt == 1:
-            code = agent.generate_scene_code(topic, extra_context=extra_context)
-        else:
-            code = agent.repair_scene_code(topic, code, last_error)
+    with tempfile.TemporaryDirectory(prefix="kindus_best_") as best_dir:
+        best_mp4_path = Path(best_dir) / "best.mp4"
 
-        validation = validate_manim_code(code)
-        if not validation.valid:
-            last_error = "AST validation failed:\n" + "\n".join(
-                f"- {err}" for err in validation.errors
-            )
-            errors.append(f"Attempt {attempt}: {last_error}")
-            continue
+        def _record_candidate(rank: tuple[int, int, int], mp4_src: Path, attempt_num: int) -> None:
+            nonlocal best_candidate
+            if best_candidate is None or rank < best_candidate["rank"]:
+                shutil.copy2(mp4_src, best_mp4_path)
+                best_candidate = {
+                    "rank": rank,
+                    "mp4_path": best_mp4_path,
+                    "code": code,
+                    "attempts": attempt_num,
+                    "layout_issues": list(layout_issues),
+                    "prism_counts": dict(prism_counts),
+                    "visual_qa_passed": visual_qa_passed,
+                }
 
-        with tempfile.TemporaryDirectory(prefix="kindus_render_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            temp_script = tmp_path / "scene.py"
-            temp_media_dir = tmp_path / "media"
-            temp_script.write_text(code, encoding="utf-8")
-
-            if enable_layout_guard:
-                report_path = tmp_path / "layout_report.json"
-                runner_script = tmp_path / "_runner_scene.py"
-                runner_script.write_text(
-                    build_instrumented_runner(
-                        temp_script,
-                        report_path,
-                        background_color=style_guide.background_color if style_guide else "#0F172A",
-                        font_family=style_guide.font_family if style_guide else "Liberation Sans",
-                        scene_badge=scene_badge,
-                    ),
-                    encoding="utf-8",
-                )
-                target_script = runner_script
-                target_scene = "GuardedGeneratedScene"
+        for attempt in range(1, max_attempts + 1):
+            if attempt == 1:
+                code = agent.generate_scene_code(topic, extra_context=extra_context)
             else:
-                report_path = None
-                target_script = temp_script
-                target_scene = "GeneratedScene"
+                code = agent.repair_scene_code(topic, code, last_error)
 
-            cmd = [
-                sys.executable,
-                "-m",
-                "manim",
-                "-ql",
-                "--fps",
-                "15",
-                "-r",
-                "854,480",
-                "--media_dir",
-                str(temp_media_dir),
-                str(target_script),
-                target_scene,
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                last_error = (
-                    f"Manim render timed out after {timeout_seconds}s. "
-                    "Simplify animations or reduce animation count."
+            validation = validate_manim_code(code)
+            if not validation.valid:
+                last_error = "AST validation failed:\n" + "\n".join(
+                    f"- {err}" for err in validation.errors
                 )
                 errors.append(f"Attempt {attempt}: {last_error}")
                 continue
 
-            if proc.returncode != 0:
-                tail = extract_stderr_tail(proc.stderr, proc.stdout, max_lines=25)
-                last_error = f"Manim failed (exit {proc.returncode}):\n{tail}"
-                errors.append(f"Attempt {attempt}: {last_error}")
-                continue
+            with tempfile.TemporaryDirectory(prefix="kindus_render_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                temp_script = tmp_path / "scene.py"
+                temp_media_dir = tmp_path / "media"
+                temp_script.write_text(code, encoding="utf-8")
 
-            rendered_mp4 = _find_rendered_mp4(
-                temp_media_dir, target_script.stem, scene_class=target_scene
-            )
-            if rendered_mp4 is None:
-                last_error = "Manim exited 0, but rendered MP4 was not found."
-                errors.append(f"Attempt {attempt}: {last_error}")
-                continue
+                if enable_layout_guard:
+                    report_path = tmp_path / "layout_report.json"
+                    runner_script = tmp_path / "_runner_scene.py"
+                    runner_script.write_text(
+                        build_instrumented_runner(
+                            temp_script,
+                            report_path,
+                            background_color=style_guide.background_color if style_guide else "#0F172A",
+                            font_family=style_guide.font_family if style_guide else "Liberation Sans",
+                            scene_badge=scene_badge,
+                        ),
+                        encoding="utf-8",
+                    )
+                    target_script = runner_script
+                    target_scene = "GuardedGeneratedScene"
+                else:
+                    report_path = None
+                    target_script = temp_script
+                    target_scene = "GeneratedScene"
 
-            if report_path is not None:
-                layout_report = load_layout_report(report_path)
-                layout_issues = layout_report["violations"]
-                prism_counts = layout_report["prism_counts"]
-                if layout_issues and attempt < max_attempts:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "manim",
+                    "-ql",
+                    "--fps",
+                    "15",
+                    "-r",
+                    "854,480",
+                    "--media_dir",
+                    str(temp_media_dir),
+                    str(target_script),
+                    target_scene,
+                ]
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
                     last_error = (
-                        "Programmatic layout check failed (bounding-box / overlap / leakage):\n"
-                        + "\n".join(f"- {issue}" for issue in layout_issues)
+                        f"Manim render timed out after {timeout_seconds}s. "
+                        "Simplify animations or reduce animation count."
                     )
                     errors.append(f"Attempt {attempt}: {last_error}")
                     continue
 
-            if enable_visual_qa:
-                qa_res = inspect_video_keyframes(rendered_mp4, topic=topic)
-                visual_qa_passed = qa_res.passed
-                if not qa_res.passed and attempt < max_attempts:
-                    issues_txt = "\n".join(f"- {issue}" for issue in qa_res.issues) or "- Visual layout defect detected."
-                    fix_txt = f"\nSuggested fix: {qa_res.suggested_fix}" if qa_res.suggested_fix else ""
-                    last_error = f"Multimodal Visual QA rejected keyframes:\n{issues_txt}{fix_txt}"
+                if proc.returncode != 0:
+                    tail = extract_stderr_tail(proc.stderr, proc.stdout, max_lines=25)
+                    last_error = f"Manim failed (exit {proc.returncode}):\n{tail}"
                     errors.append(f"Attempt {attempt}: {last_error}")
                     continue
 
+                rendered_mp4 = _find_rendered_mp4(
+                    temp_media_dir, target_script.stem, scene_class=target_scene
+                )
+                if rendered_mp4 is None:
+                    last_error = "Manim exited 0, but rendered MP4 was not found."
+                    errors.append(f"Attempt {attempt}: {last_error}")
+                    continue
+
+                layout_issues = []
+                prism_counts = {"overlap": 0, "out_of_bounds": 0, "leakage": 0}
+                if report_path is not None:
+                    layout_report = load_layout_report(report_path)
+                    layout_issues = layout_report["violations"]
+                    prism_counts = layout_report["prism_counts"]
+                    if layout_issues and attempt < max_attempts:
+                        visual_qa_passed = None
+                        _record_candidate(
+                            (1, len(layout_issues), sum(prism_counts.values())),
+                            rendered_mp4,
+                            attempt,
+                        )
+                        last_error = (
+                            "Programmatic layout check failed (bounding-box / overlap / leakage):\n"
+                            + "\n".join(f"- {issue}" for issue in layout_issues)
+                        )
+                        errors.append(f"Attempt {attempt}: {last_error}")
+                        continue
+
+                if enable_visual_qa:
+                    qa_res = inspect_video_keyframes(rendered_mp4, topic=topic)
+                    visual_qa_passed = qa_res.passed
+                    vqa_pen = 0 if qa_res.passed else 1
+                    candidate_rank = (vqa_pen, len(layout_issues), sum(prism_counts.values()))
+                    if not qa_res.passed and attempt < max_attempts:
+                        _record_candidate(candidate_rank, rendered_mp4, attempt)
+                        issues_txt = "\n".join(f"- {issue}" for issue in qa_res.issues) or "- Visual layout defect detected."
+                        fix_txt = f"\nSuggested fix: {qa_res.suggested_fix}" if qa_res.suggested_fix else ""
+                        last_error = f"Multimodal Visual QA rejected keyframes:\n{issues_txt}{fix_txt}"
+                        errors.append(f"Attempt {attempt}: {last_error}")
+                        continue
+                else:
+                    visual_qa_passed = None
+                    candidate_rank = (0, len(layout_issues), sum(prism_counts.values()))
+
+                if best_candidate is not None and best_candidate["rank"] < candidate_rank:
+                    final_mp4 = (output_dir / f"{slug}.mp4").resolve()
+                    final_script = (output_dir / f"{slug}.py").resolve()
+                    shutil.copy2(best_candidate["mp4_path"], final_mp4)
+                    final_script.write_text(best_candidate["code"], encoding="utf-8")
+                    return RenderResult(
+                        success=True,
+                        topic=topic,
+                        provider=agent.config.provider,
+                        model=agent.config.model,
+                        mp4_path=str(final_mp4),
+                        script_path=str(final_script),
+                        attempts=attempt,
+                        duration_seconds=round(time.monotonic() - start_time, 2),
+                        final_code=best_candidate["code"],
+                        errors=errors,
+                        layout_issues=best_candidate["layout_issues"],
+                        prism_counts=best_candidate["prism_counts"],
+                        visual_qa_passed=best_candidate["visual_qa_passed"],
+                        used_fallback=True,
+                    )
+
+                final_mp4 = (output_dir / f"{slug}.mp4").resolve()
+                final_script = (output_dir / f"{slug}.py").resolve()
+                shutil.copy2(rendered_mp4, final_mp4)
+                final_script.write_text(code, encoding="utf-8")
+
+                return RenderResult(
+                    success=True,
+                    topic=topic,
+                    provider=agent.config.provider,
+                    model=agent.config.model,
+                    mp4_path=str(final_mp4),
+                    script_path=str(final_script),
+                    attempts=attempt,
+                    duration_seconds=round(time.monotonic() - start_time, 2),
+                    final_code=code,
+                    errors=errors,
+                    layout_issues=layout_issues,
+                    prism_counts=prism_counts,
+                    visual_qa_passed=visual_qa_passed,
+                    used_fallback=False,
+                )
+
+        if best_candidate is not None:
             final_mp4 = (output_dir / f"{slug}.mp4").resolve()
             final_script = (output_dir / f"{slug}.py").resolve()
-            shutil.copy2(rendered_mp4, final_mp4)
-            final_script.write_text(code, encoding="utf-8")
-
+            shutil.copy2(best_candidate["mp4_path"], final_mp4)
+            final_script.write_text(best_candidate["code"], encoding="utf-8")
             return RenderResult(
                 success=True,
                 topic=topic,
@@ -253,13 +331,14 @@ def render_with_self_healing(
                 model=agent.config.model,
                 mp4_path=str(final_mp4),
                 script_path=str(final_script),
-                attempts=attempt,
+                attempts=max_attempts,
                 duration_seconds=round(time.monotonic() - start_time, 2),
-                final_code=code,
+                final_code=best_candidate["code"],
                 errors=errors,
-                layout_issues=layout_issues,
-                prism_counts=prism_counts,
-                visual_qa_passed=visual_qa_passed,
+                layout_issues=best_candidate["layout_issues"],
+                prism_counts=best_candidate["prism_counts"],
+                visual_qa_passed=best_candidate["visual_qa_passed"],
+                used_fallback=True,
             )
 
     failed_script_path: str | None = None
@@ -282,6 +361,7 @@ def render_with_self_healing(
         layout_issues=layout_issues,
         prism_counts=prism_counts,
         visual_qa_passed=visual_qa_passed,
+        used_fallback=False,
     )
 
 

@@ -57,24 +57,26 @@ STRICT RULES (NON-NEGOTIABLE):
    - NEVER add vectors to a Mobject directly (e.g., `dot + RIGHT` raises `NotImplementedError`); always use `dot.get_center() + RIGHT` or `.next_to(dot, RIGHT)`.
    - Use `Rotate(mobject, angle=..., about_point=...)` instead of `mobject.animate.rotate(...)` for swinging/pivoting motion.
    - Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
-5. FRAME BOUNDARIES & ANTI-OVERLAP LAYOUT:
-   - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]`.
-   - Use 3 non-overlapping vertical zones:
-     * Top Title Zone (`y` in `[2.9, 3.5]`): short title via `Text(..., font_size=32).to_edge(UP, buff=0.3)`.
-     * Center Visual Zone (`y` in `[-2.2, 2.5]`): keep `Axes(x_length=6.2, y_length=3.8)` or diagrams compact and centered (`shift(UP * 0.1)`).
-     * Bottom Caption Zone (`y` in `[-3.5, -2.8]`): concise single-line captions (<= 65 chars) via `Text(..., font_size=22).to_edge(DOWN, buff=0.3)`. If `cap.width > 11.5`, call `cap.scale_to_fit_width(11.5)`.
-   - STRICT ANTI-OVERLAP CAPTION DISCIPLINE: Track a single `current_caption = None` variable. NEVER display a new caption without first fading out `current_caption` (e.g., `self.play(FadeOut(current_caption), FadeIn(new_cap))`), and NEVER stack two captions or labels at the same coordinates.
-   - Use `FadeOut` or `Transform` to clear earlier step labels and visuals before drawing new labels in the same space.
+5. FRAME BOUNDARIES & 3-ZONE SAFE-CANVAS CONTRACT:
+   - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]` (a 0.4-unit safety cushion inside the outer screen limits).
+   - Use 3 strictly non-overlapping vertical zones:
+     * Top Title Zone (`y` in `[2.9, 3.4]`): short title with `font_size <= 30` (e.g., `Text(..., font_size=28).to_edge(UP, buff=0.35)`).
+     * Center Visual Zone (`y` in `[-2.2, 2.5]`): compact, centered diagrams/axes (`Axes(x_length=6.0, y_length=3.6)` shifted near `ORIGIN` or `UP * 0.1`).
+     * Bottom Caption Zone (`y` in `[-3.4, -2.8]`): concise single-line captions (<= 65 chars) via `Text(..., font_size=22).to_edge(DOWN, buff=0.3)`.
+   - SCALE TO FIT WIDTH: On every wide equation, formula, or caption `mob`, explicitly call `mob.scale_to_fit_width(min(mob.width, 11.8))` so nothing ever exceeds `x in [-6.2, 6.2]`.
+   - STRICT ANTI-OVERLAP CAPTION DISCIPLINE: Track a single `current_caption = None` variable. ALWAYS `FadeOut(current_caption)` before displaying a new caption (`self.play(FadeOut(current_caption), FadeIn(new_cap))`), and NEVER stack two captions or labels at the same coordinates.
+   - NO EMPTY OPENING CARDS OR BLANK ENDING FRAMES: In Scene 1 (and standalone scenes), draw the primary geometric/physical diagram immediately alongside the title (never a text-only title slide). Keep the culminating diagram and final caption visible during the final `self.wait(2)` — NEVER call `FadeOut(*self.mobjects)` right before the end of `construct()`.
    - Include `self.wait(2)` pauses after captions and key visual steps so viewers can read.
 """
 
 REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Python script.
 
-Fix the exact error shown in the validation or Manim traceback while strictly preserving:
+Fix ONLY the exact error shown in the validation or Manim traceback while strictly preserving:
 1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `Title`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)`. Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`.
 2. SAFE IMPORTS ONLY: Only import from `manim`, `numpy`, `math`, `typing`, or `random`.
 3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`. Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
-4. SAFE FRAME LAYOUT & NO TEXT OVERLAP: Keep all mobjects in `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, bottom captions (`font_size=22`, `to_edge(DOWN, buff=0.3)`, `scale_to_fit_width(11.5)` if wider), ALWAYS `FadeOut` previous caption/step labels before showing new ones, and keep `self.wait(2)` pauses.
+4. 3-ZONE SAFE FRAME & NO TEXT OVERLAP: Reserve Top Title `y ∈ [2.9, 3.4]` (`font_size <= 30`), Diagram `y ∈ [-2.2, 2.5]`, Bottom Caption `y ∈ [-3.4, -2.8]` (`font_size=22`, `to_edge(DOWN, buff=0.3)`), keep all `x ∈ [-6.2, 6.2]` using `.scale_to_fit_width(min(mob.width, 11.8))` on wide text, ALWAYS `FadeOut` old captions before adding new ones, keep diagrams visible on opening/final frames (NEVER `FadeOut(*self.mobjects)` before final `self.wait`), and keep `self.wait(2)` pauses.
+5. PRESERVE ALL VISUALS: Fix layout/API errors by adjusting positions, font sizes, scale, or `FadeOut` timing. NEVER delete requested diagrams, axes, grids, vectors, equations, or mathematical steps to bypass a layout check.
 
 Output ONLY the complete, fixed raw Python script (no markdown fences, no commentary).
 """
@@ -84,15 +86,15 @@ STORYBOARD_SYSTEM_PROMPT = """You are an expert STEM curriculum designer and Man
 Split the requested math or science topic into 3 to 4 sequential, visually intuitive silent animation scenes suitable for Manim Community (Cairo/Pango only, ZERO LaTeX).
 
 Design progression:
-- Scene 1: Visual setup and core intuition (introduce axes, diagram, or physical setup).
+- Scene 1: Immediate visual setup and core intuition — draw the primary geometric/physical diagram right alongside the title (NEVER a text-only title card).
 - Scene 2: Core animated mechanism (show movement, transformation, oscillation, or geometric relationship).
 - Scene 3: Key quantitative relationship, graph, or formula in Unicode (e.g., F = ma, a² + b² = c², T = 2π√(L/g)).
-- Optional Scene 4: Comparison, real-world summary, or takeaway.
+- Optional Scene 4: Comparison, real-world summary, or takeaway — keep the culminating diagram and final takeaway visible on the ending frame.
 
 STRICT OUTPUT RULES:
 - Output ONLY valid JSON matching the exact schema below (no markdown fences, no commentary).
-- Include a cohesive `style_guide` with `"background_color": "#0F172A"`, `"font_family": "Liberation Sans"`, up to 3 accent Manim colors (`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, plus `GRAY_B` muted color), `entity_colors` mapping key concepts/objects to fixed colors across all scenes (e.g., `{"unit_circle": "BLUE", "sine_segment": "RED", "cosine_segment": "GREEN", "angle_arc": "YELLOW"}`), and concise `notation_conventions`.
-- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations keeping all visuals inside `x ∈ [-6.2, 6.2]`, `y ∈ [-3.4, 3.4]`, with zero LaTeX.
+- Include a cohesive `style_guide` with `"background_color": "#0F172A"`, `"font_family": "Liberation Sans"`, `"title_font_size": 28` (`<= 30`), `"caption_font_size": 22`, up to 3 accent Manim colors (`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, plus `GRAY_B` muted color), `entity_colors` mapping key concepts/objects to fixed colors across all scenes (e.g., `{"unit_circle": "BLUE", "sine_segment": "RED", "cosine_segment": "GREEN", "angle_arc": "YELLOW"}`), and concise `notation_conventions`.
+- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations following the 3-zone canvas (Title `y ∈ [2.9, 3.4]`, Diagram `y ∈ [-2.2, 2.5]`, Caption `y ∈ [-3.4, -2.8]`) inside `x ∈ [-6.2, 6.2]`, with zero LaTeX and no blank ending frames.
 - Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
 - Each scene's `narration_script` must be 1 to 2 crisp spoken teacher sentences (~15-28 words) written for natural speech (e.g., "sine of two theta equals two sine theta cosine theta"), synchronized with the visual steps.
 - Each scene's `transition_note` must explain how this scene visually connects to the previous/next scene using the same colors and notation.
@@ -109,7 +111,7 @@ Schema:
     "muted_color": "GRAY_B",
     "background_color": "#0F172A",
     "font_family": "Liberation Sans",
-    "title_font_size": 32,
+    "title_font_size": 28,
     "caption_font_size": 22,
     "entity_colors": {"entity_name": "COLOR_NAME"},
     "notation_conventions": ["string"]
@@ -265,12 +267,14 @@ def build_scene_prompt(
         parts.append(
             f"Target animation duration: pace your animations and self.wait() pauses to total "
             f"approximately {target_duration_seconds:.1f} seconds so the visuals align smoothly with the voiceover, "
-            "and end by fading out cleanly."
+            "and keep the culminating visual diagram and final takeaway caption visible during the final self.wait() "
+            "(NEVER call FadeOut(*self.mobjects) at the end of the scene)."
         )
     else:
         parts.append(
             "Keep this scene self-contained, 6-10 seconds long, visually uncluttered, "
-            "and end by fading out the scene cleanly."
+            "and keep the culminating visual diagram and final takeaway caption visible during the final self.wait() "
+            "(NEVER call FadeOut(*self.mobjects) at the end of the scene)."
         )
     return "\n".join(parts)
 
@@ -310,7 +314,12 @@ class ManimAgent:
 
     def __init__(self, config: LLMConfig, client: Any | None = None) -> None:
         self.config = config
-        self.client = client or OpenAI(base_url=config.base_url, api_key=config.api_key)
+        self.client = client or OpenAI(
+            base_url=config.base_url,
+            api_key=config.api_key,
+            timeout=45.0,
+            max_retries=1,
+        )
 
     def _complete(
         self,
@@ -467,7 +476,8 @@ class ManimAgent:
         user_prompt = (
             f"Topic: {topic}\n\n"
             f"{smart_context}\n\n"
-            "Fix the error cleanly and output ONLY the complete corrected raw Python script."
+            "Fix ONLY the reported error while preserving all existing diagrams, axes, grids, vectors, "
+            "and mathematical steps, and output ONLY the complete corrected raw Python script."
         )
         return self._complete(
             messages=[

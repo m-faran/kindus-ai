@@ -10,14 +10,25 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import db
+from agent import (
+    REPAIR_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    LLMConfig,
+    build_scene_prompt,
+)
 from benchmark import write_benchmark_markdown
 from judge import (
     compute_manibench_coverage,
     detect_version_conflicts,
+    evaluate_curriculum_alignment,
     evaluate_manibench_alignment,
     evaluate_teb_video,
 )
 from layout_guard import build_instrumented_runner, load_layout_report
+from renderer import probe_mp4, render_with_self_healing
+from schemas import SceneSpec
+from visual_qa import VisualQAResult
 
 LEAKING_SCENE = """from manim import *
 
@@ -215,6 +226,195 @@ class BenchmarkSuiteTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("ManiBench", text)
             self.assertIn("p1", text)
+
+    def test_normalize_subject_aliases(self) -> None:
+        self.assertEqual(db.normalize_subject("algebra"), "math")
+        self.assertEqual(db.normalize_subject("Geometry"), "math")
+        self.assertEqual(db.normalize_subject("trigonometry"), "math")
+        self.assertEqual(db.normalize_subject("Calculus"), "math")
+        self.assertEqual(db.normalize_subject("mechanics"), "physics")
+        self.assertEqual(db.normalize_subject("electricity"), "physics")
+        self.assertEqual(db.normalize_subject("biology"), "biology")
+        self.assertEqual(db.normalize_subject("chem"), "chemistry")
+        self.assertIsNone(db.normalize_subject(None))
+        self.assertIsNone(db.normalize_subject("   "))
+
+    def test_prompt_contracts_and_no_ending_fadeout(self) -> None:
+        self.assertIn("scale_to_fit_width", SYSTEM_PROMPT)
+        self.assertIn("[-6.2, 6.2]", SYSTEM_PROMPT)
+        self.assertIn("PRESERVE ALL VISUALS", REPAIR_SYSTEM_PROMPT)
+
+        scene = SceneSpec(
+            scene_number=1,
+            scene_title="Parabola Setup",
+            visual_instructions="Draw parabola axes and mark vertex point clearly.",
+            caption_summary="Vertex lies on axis of symmetry.",
+        )
+        prompt = build_scene_prompt("Quadratics", scene, 3, target_duration_seconds=8.0)
+        self.assertNotIn("fading out", prompt.lower())
+        self.assertIn("NEVER call FadeOut(*self.mobjects)", prompt)
+
+    def test_renderer_keeps_best_rendered_fallback(self) -> None:
+        class _FakeAgent:
+            def __init__(self) -> None:
+                self.config = LLMConfig(
+                    provider="gemini",
+                    base_url="https://example.invalid/v1",
+                    api_key="test",
+                    model="gemini-3.5-flash-lite",
+                )
+
+            def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
+                return CONTAINED_SCENE
+
+            def repair_scene_code(self, topic: str, broken_code: str, error_feedback: str) -> str:
+                return "def broken(:"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            with patch(
+                "renderer.inspect_video_keyframes",
+                return_value=VisualQAResult(passed=False, issues=["Minor margin note"], suggested_fix="Shift left"),
+            ):
+                res = render_with_self_healing(
+                    topic="Fallback test",
+                    agent=_FakeAgent(),
+                    output_dir=out_dir,
+                    output_name="fallback_clip",
+                    max_attempts=2,
+                    enable_layout_guard=True,
+                    enable_visual_qa=True,
+                )
+
+            self.assertTrue(res.success)
+            self.assertTrue(res.used_fallback)
+            self.assertIsNotNone(res.mp4_path)
+            mp4 = Path(res.mp4_path)
+            self.assertTrue(mp4.exists())
+            meta = probe_mp4(mp4)
+            self.assertGreater(float(meta["duration"]), 0.0)
+
+    def test_curriculum_judge_and_four_section_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mp4 = tmp_path / "dummy.mp4"
+            mp4.write_bytes(b"fake-mp4")
+
+            def _fake_sheet(_mp4: Path, out_png: Path) -> Path:
+                out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+                return out_png
+
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.return_value = MagicMock(
+                choices=[
+                    MagicMock(
+                        message=MagicMock(
+                            content=json.dumps(
+                                {
+                                    "curriculum_alignment": 5,
+                                    "grade_appropriateness": 4,
+                                    "visual_pedagogy": 5,
+                                    "grounded_concepts": ["Vertex formula"],
+                                    "gaps": [],
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+            with patch("judge.extract_contact_sheet", side_effect=_fake_sheet):
+                score = evaluate_curriculum_alignment(
+                    mp4,
+                    topic="Parabola Vertex",
+                    grade="9",
+                    subject="math",
+                    expected_concepts=["Vertex formula"],
+                    reference_excerpt="Vertex at x = -b/(2a).",
+                    client=mock_client,
+                )
+            self.assertEqual(score.overall, 4.67)
+
+            out_md = tmp_path / "ALL_SECTIONS.md"
+            mani = {
+                "count": 1,
+                "provider": "gemini",
+                "coder_model": "gemini-3.5-flash-lite",
+                "pass_at_1_rate": 1.0,
+                "exec_success_rate": 1.0,
+                "version_conflict_rate": 0.0,
+                "avg_coverage_score": 1.0,
+                "avg_alignment_score": 4.5,
+                "prism_totals": {"overlap": 0, "out_of_bounds": 0, "leakage": 0},
+                "results": [],
+            }
+            teb = {
+                "count": 1,
+                "provider": "gemini",
+                "planner_model": "gemini-4-hydrogen",
+                "coder_model": "gemini-3.5-flash-lite",
+                "lesson_success_rate": 1.0,
+                "avg_teb_overall": 4.4,
+                "avg_eduvis_overall": 4.3,
+                "avg_axes": {
+                    "accuracy": 5.0,
+                    "depth": 4.0,
+                    "logical_flow": 4.0,
+                    "visual_relevance": 5.0,
+                    "element_layout": 4.0,
+                    "eduvis_clarity": 4.0,
+                    "eduvis_scaffolding": 5.0,
+                },
+                "prism_totals": {"overlap": 0, "out_of_bounds": 0, "leakage": 0},
+                "results": [],
+            }
+            rag_ret = {
+                "top_k": 3,
+                "count": 2,
+                "hit_at_1": 1.0,
+                "recall_at_3": 1.0,
+                "mrr": 1.0,
+                "by_grade": {"9": {"count": 2, "hit_at_1": 1.0, "recall_at_3": 1.0, "mrr": 1.0}},
+                "results": [],
+            }
+            rag_abl = {
+                "count": 1,
+                "planner_model": "gemini-4-hydrogen",
+                "coder_model": "gemini-3.5-flash-lite",
+                "rag_on_avg": {
+                    "curriculum_overall": 4.67,
+                    "curriculum_alignment": 5.0,
+                    "grade_appropriateness": 4.5,
+                    "visual_pedagogy": 4.5,
+                    "teb_overall": 4.6,
+                },
+                "rag_off_avg": {
+                    "curriculum_overall": 4.0,
+                    "curriculum_alignment": 4.0,
+                    "grade_appropriateness": 4.0,
+                    "visual_pedagogy": 4.0,
+                    "teb_overall": 4.0,
+                },
+                "avg_delta": {
+                    "curriculum_overall": 0.67,
+                    "curriculum_alignment": 1.0,
+                    "grade_appropriateness": 0.5,
+                    "visual_pedagogy": 0.5,
+                    "teb_overall": 0.6,
+                },
+                "results": [],
+            }
+            write_benchmark_markdown(
+                mani,
+                teb,
+                report_path=out_md,
+                rag_retrieval_summary=rag_ret,
+                rag_ablation_summary=rag_abl,
+            )
+            txt = out_md.read_text(encoding="utf-8")
+            self.assertIn("ManiBench & PRISM", txt)
+            self.assertIn("TheoremExplainBench (TEB)", txt)
+            self.assertIn("Grade 9–12 Curriculum RAG Retrieval Benchmark", txt)
+            self.assertIn("Grade 9–12 Curriculum RAG-ON vs. RAG-OFF Video Ablation", txt)
 
 
 if __name__ == "__main__":

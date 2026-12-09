@@ -255,6 +255,54 @@ def _query_curriculum_once(
     ]
 
 
+SUBJECT_ALIASES: dict[str, str] = {
+    "math": "math",
+    "mathematics": "math",
+    "algebra": "math",
+    "algebra 1": "math",
+    "algebra 2": "math",
+    "algebra2": "math",
+    "geometry": "math",
+    "trigonometry": "math",
+    "trig": "math",
+    "precalculus": "math",
+    "precalc": "math",
+    "calculus": "math",
+    "statistics": "math",
+    "linear algebra": "math",
+    "physics": "physics",
+    "mechanics": "physics",
+    "electricity": "physics",
+    "electromagnetism": "physics",
+    "thermodynamics": "physics",
+    "waves": "physics",
+    "relativity": "physics",
+    "quantum": "physics",
+    "optics": "physics",
+    "chemistry": "chemistry",
+    "chem": "chemistry",
+    "organic chemistry": "chemistry",
+    "atoms": "chemistry",
+    "bonding": "chemistry",
+    "biology": "biology",
+    "bio": "biology",
+    "genetics": "biology",
+    "cells": "biology",
+    "cell biology": "biology",
+    "life science": "biology",
+}
+
+
+def normalize_subject(subject: str | None) -> str | None:
+    """Map sub-topics and aliases (e.g., algebra, mechanics) to canonical curriculum subjects."""
+    if subject is None:
+        return None
+    cleaned = subject.strip().lower().replace("_", " ").replace("-", " ")
+    if not cleaned:
+        return None
+    return SUBJECT_ALIASES.get(cleaned, cleaned)
+
+
 def search_curriculum(
     query: str,
     query_embedding: list[float],
@@ -264,10 +312,11 @@ def search_curriculum(
     rrf_k: int = 60,
 ) -> list[CurriculumChunk]:
     """Hybrid pgvector + tsvector RRF search over curriculum_chunks with metadata fallback."""
-    filter_chain: list[tuple[str | None, str | None]] = [(subject, grade)]
+    normalized_subject = normalize_subject(subject)
+    filter_chain: list[tuple[str | None, str | None]] = [(normalized_subject, grade)]
     if grade is not None:
-        filter_chain.append((subject, None))
-    if subject is not None or grade is not None:
+        filter_chain.append((normalized_subject, None))
+    if normalized_subject is not None or grade is not None:
         filter_chain.append((None, None))
 
     with get_connection() as conn:

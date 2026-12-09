@@ -49,6 +49,15 @@ class TEBScore(BaseModel):
     weaknesses: list[str] = Field(default_factory=list)
 
 
+class CurriculumAlignmentScore(BaseModel):
+    curriculum_alignment: float = 0.0
+    grade_appropriateness: float = 0.0
+    visual_pedagogy: float = 0.0
+    overall: float = 0.0
+    grounded_concepts: list[str] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+
+
 def detect_version_conflicts(code: str) -> list[str]:
     """Detect legacy ManimGL vs Manim Community Edition API hallucinations in generated code."""
     conflicts: list[str] = []
@@ -218,4 +227,52 @@ def evaluate_teb_video(
         eduvis_overall=eduvis_overall,
         strengths=[str(x) for x in data.get("strengths", []) if str(x).strip()],
         weaknesses=[str(x) for x in data.get("weaknesses", []) if str(x).strip()],
+    )
+
+
+def evaluate_curriculum_alignment(
+    mp4_path: Path,
+    topic: str,
+    grade: str,
+    subject: str,
+    expected_concepts: list[str],
+    reference_excerpt: str,
+    model: str | None = None,
+    client: Any | None = None,
+) -> CurriculumAlignmentScore:
+    """Grade curriculum faithfulness and Grade 9-12 appropriateness against OpenStax text."""
+    concepts_block = "\n".join(f"- {c}" for c in expected_concepts) or "- Core textbook definitions"
+    prompt = (
+        "You are an expert high school STEM curriculum evaluator grading a 2x2 keyframe contact sheet "
+        "(20%, 45%, 70%, 90% of a multi-scene explainer video).\n"
+        f"Target Grade: Grade {grade}\n"
+        f"Subject: {subject}\n"
+        f"Topic: {topic}\n\n"
+        f"Reference OpenStax Curriculum Excerpt:\n{reference_excerpt[:1000]}\n\n"
+        f"Expected Curriculum Concepts:\n{concepts_block}\n\n"
+        "Score EACH dimension strictly from 1 (very poor) to 5 (excellent):\n"
+        "- curriculum_alignment: Fidelity to the exact textbook formulas, terminology, and key concepts.\n"
+        "- grade_appropriateness: Clarity, prerequisite pacing, and notation fit for Grade "
+        f"{grade} students (neither too trivial nor jumping ahead to unmotivated college formalism).\n"
+        "- visual_pedagogy: Clear visual intuition, diagram-text pairing, and uncluttered layout.\n\n"
+        "Output ONLY valid JSON:\n"
+        '{"curriculum_alignment": 4, "grade_appropriateness": 4, "visual_pedagogy": 4, '
+        '"grounded_concepts": ["..."], "gaps": ["..."]}'
+    )
+    data = _call_vision_json(mp4_path, prompt, model=model, client=client)
+    curriculum_alignment = _clamp_score(data.get("curriculum_alignment", 1), 1.0, 5.0)
+    grade_appropriateness = _clamp_score(data.get("grade_appropriateness", 1), 1.0, 5.0)
+    visual_pedagogy = _clamp_score(data.get("visual_pedagogy", 1), 1.0, 5.0)
+    overall = round(
+        (curriculum_alignment + grade_appropriateness + visual_pedagogy) / 3.0, 2
+    )
+    return CurriculumAlignmentScore(
+        curriculum_alignment=curriculum_alignment,
+        grade_appropriateness=grade_appropriateness,
+        visual_pedagogy=visual_pedagogy,
+        overall=overall,
+        grounded_concepts=[
+            str(x) for x in data.get("grounded_concepts", []) if str(x).strip()
+        ],
+        gaps=[str(x) for x in data.get("gaps", []) if str(x).strip()],
     )
