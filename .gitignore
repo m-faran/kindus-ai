@@ -12,3 +12,6 @@ node_modules/
 *_scene.py 
 
 scratch/
+data/openstax_raw/
+data/curriculum/openstax/
+*.dump

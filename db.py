@@ -57,12 +57,15 @@ def init_db() -> None:
         content TEXT NOT NULL,
         subject TEXT NOT NULL,
         grade TEXT NOT NULL,
+        content_hash TEXT,
         tsv tsvector GENERATED ALWAYS AS (
             to_tsvector('english', coalesce(section_heading, '') || ' ' || coalesce(content, ''))
         ) STORED,
         embedding vector({EMBEDDING_DIM}) NOT NULL,
         UNIQUE (source_title, section_heading, grade)
     );
+
+    ALTER TABLE curriculum_chunks ADD COLUMN IF NOT EXISTS content_hash TEXT;
 
     CREATE INDEX IF NOT EXISTS idx_curriculum_tsv
         ON curriculum_chunks USING GIN (tsv);
@@ -121,16 +124,29 @@ def init_db() -> None:
         conn.commit()
 
 
+def get_existing_curriculum_hashes() -> dict[tuple[str, str, str], str]:
+    """Return {(source_title, section_heading, grade): content_hash} for incremental ingest."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT source_title, section_heading, grade, COALESCE(content_hash, '') "
+                "FROM curriculum_chunks;"
+            )
+            rows = cur.fetchall()
+    return {(str(r[0]), str(r[1]), str(r[2])): str(r[3]) for r in rows}
+
+
 def upsert_curriculum_chunks(chunks: list[dict[str, Any]]) -> int:
     """Upsert embedded curriculum chunks into PostgreSQL."""
     if not chunks:
         return 0
     sql = """
-    INSERT INTO curriculum_chunks (source_title, section_heading, content, subject, grade, embedding)
-    VALUES (%s, %s, %s, %s, %s, %s::vector)
+    INSERT INTO curriculum_chunks (source_title, section_heading, content, subject, grade, content_hash, embedding)
+    VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
     ON CONFLICT (source_title, section_heading, grade) DO UPDATE SET
         content = EXCLUDED.content,
         subject = EXCLUDED.subject,
+        content_hash = EXCLUDED.content_hash,
         embedding = EXCLUDED.embedding;
     """
     with get_connection() as conn:
@@ -144,6 +160,7 @@ def upsert_curriculum_chunks(chunks: list[dict[str, Any]]) -> int:
                         item["content"],
                         item["subject"],
                         item["grade"],
+                        item.get("content_hash"),
                         item["embedding"],
                     ),
                 )
@@ -190,7 +207,7 @@ def _query_curriculum_once(
     top_k: int,
     rrf_k: int,
 ) -> list[CurriculumChunk]:
-    candidate_limit = max(top_k * 4, 15)
+    candidate_limit = max(top_k * 10, 40)
     sql = """
     WITH filtered AS (
         SELECT id, source_title, section_heading, content, subject, grade, tsv, embedding

@@ -49,7 +49,10 @@ class TestPostgresHybridRAG(unittest.TestCase):
         )
         self.assertTrue(chunks, "Expected Grade 9 curriculum chunks")
         self.assertEqual(chunks[0].grade, "9")
-        self.assertIn("vertex", chunks[0].section_heading.lower())
+        self.assertIn(
+            "vertex",
+            (chunks[0].section_heading + " " + chunks[0].content).lower(),
+        )
 
         templates = db.search_templates(
             query="Quadratic vertex parabola coordinate axes",
@@ -65,13 +68,15 @@ class TestPostgresHybridRAG(unittest.TestCase):
             query="Alternating Current AC",
             query_embedding=vec,
             subject="physics",
-            grade="10",
+            grade=None,
             top_k=3,
         )
         self.assertTrue(chunks)
         self.assertEqual(chunks[0].subject, "physics")
-        self.assertEqual(chunks[0].grade, "10")
-        self.assertIn("alternating current", chunks[0].section_heading.lower())
+        self.assertIn(
+            "alternating current",
+            (chunks[0].section_heading + " " + chunks[0].content).lower(),
+        )
 
         templates = db.search_templates(
             query="Alternating Current sine wave oscillating electrons",

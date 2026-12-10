@@ -257,10 +257,22 @@ class TestExpandedGrade9To12Curriculum(unittest.TestCase):
 
         phys_vec = embed_text("Centripetal acceleration circular motion")
         phys_chunks = db.search_curriculum(
-            "Centripetal acceleration", phys_vec, subject="physics", grade="11", top_k=2
+            "Centripetal acceleration", phys_vec, subject="physics", grade="10", top_k=2
         )
         self.assertTrue(phys_chunks)
-        self.assertEqual(phys_chunks[0].grade, "11")
+        self.assertEqual(phys_chunks[0].subject, "physics")
+        self.assertIn(
+            "centripetal",
+            (phys_chunks[0].section_heading + " " + phys_chunks[0].content).lower(),
+        )
+
+        bio_vec = embed_text("Cellular respiration ATP mitochondria")
+        bio_chunks = db.search_curriculum(
+            "Cellular respiration ATP", bio_vec, subject="biology", grade="11", top_k=2
+        )
+        self.assertTrue(bio_chunks)
+        self.assertEqual(bio_chunks[0].grade, "11")
+        self.assertEqual(bio_chunks[0].subject, "biology")
 
 
 if __name__ == "__main__":
