@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ from openai import OpenAI
 from pydantic import BaseModel, Field
 
 from agent import parse_first_json_object
+
+logger = logging.getLogger(__name__)
 
 VISION_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 DEFAULT_VISION_MODEL = "gemini-3.5-flash-lite"
@@ -49,7 +52,7 @@ def _get_video_duration(mp4_path: Path) -> float:
 
 
 def extract_contact_sheet(mp4_path: Path, output_png: Path) -> Path:
-    """Extract 4 keyframes (20%, 45%, 70%, 90%) and stitch into a 2x2 854x480 PNG."""
+    """Extract 4 keyframes (20%, 45%, 70%, 90%) and stitch into a 2x2 1280x720 PNG."""
     if not mp4_path.exists():
         raise FileNotFoundError(f"MP4 not found for contact sheet: {mp4_path}")
 
@@ -72,7 +75,7 @@ def extract_contact_sheet(mp4_path: Path, output_png: Path) -> Path:
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=427:240",
+                "scale=640:360",
                 str(frame),
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
@@ -134,9 +137,11 @@ def inspect_video_keyframes(
                 f"You are inspecting a 2x2 keyframe contact sheet (at 20%, 45%, 70%, 90% of the video) "
                 f"for an educational Manim animation on: {topic}\n\n"
                 "Check ONLY for real visual defects:\n"
-                "1. Overlapping text or labels colliding on top of each other.\n"
-                "2. Text or key diagram labels clipped/cut off at the frame edges.\n"
-                "3. 2 or more panels completely blank/empty black.\n\n"
+                "1. Overlapping text or labels colliding with each other OR with shapes, circles, arrows, lines, or axes.\n"
+                "2. Text occluded/hidden behind filled shapes, or double-exposed mid-transition overlapping captions.\n"
+                "3. Text or key diagram labels clipped/cut off at the frame edges.\n"
+                "4. Obvious scientific symbol/formula typos (e.g., wrong particle symbol on a nucleus or broken flat notation).\n"
+                "5. 2 or more panels completely blank/empty black.\n\n"
                 "Ignore minor stylistic preferences. Output ONLY valid JSON:\n"
                 '{"passed": true/false, "issues": ["short issue if any"], "suggested_fix": "concrete Manim layout fix if failed"}'
             )
@@ -165,5 +170,15 @@ def inspect_video_keyframes(
                 suggested_fix=str(data.get("suggested_fix", "")),
                 contact_sheet_path=str(sheet) if contact_sheet_path else None,
             )
-    except Exception:  # noqa: BLE001
-        return VisualQAResult(passed=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Visual QA failed (failing closed): %s", exc)
+        return VisualQAResult(
+            passed=False,
+            issues=[f"Visual QA execution error: {exc}"],
+            suggested_fix="",
+            contact_sheet_path=(
+                str(contact_sheet_path)
+                if contact_sheet_path and contact_sheet_path.exists()
+                else None
+            ),
+        )

@@ -27,7 +27,27 @@ def build_instrumented_runner(
     return f'''import importlib.util
 import json
 from pathlib import Path
-from manim import GRAY_B, Rectangle, RoundedRectangle, Square, SurroundingRectangle, Text, UR
+from manim import (
+    Arc,
+    Arrow,
+    Circle,
+    DashedLine,
+    Dot,
+    DoubleArrow,
+    Ellipse,
+    GRAY_B,
+    Line,
+    MarkupText,
+    Polygon,
+    Rectangle,
+    RoundedRectangle,
+    Square,
+    SurroundingRectangle,
+    Text,
+    UR,
+    Vector,
+    VMobject,
+)
 
 _SPEC = importlib.util.spec_from_file_location("kindus_user_scene", {script_literal})
 _MOD = importlib.util.module_from_spec(_SPEC)
@@ -44,25 +64,62 @@ _SCENE_BADGE = {badge_literal}
 
 
 _CONTAINER_TYPES = (Rectangle, Square, RoundedRectangle, SurroundingRectangle)
+_TEXT_TYPES = (Text, MarkupText)
+_LINE_TYPES = (Arrow, DoubleArrow, Vector, Line, DashedLine)
+_SHAPE_RIM_TYPES = (Circle, Ellipse, Dot, Arc, Polygon)
 
 
-def _collect_text_mobjects(mob, out):
+def _segment_intersects_rect(p0, p1, rx0, ry0, rx1, ry1):
+    dx = float(p1[0]) - float(p0[0])
+    dy = float(p1[1]) - float(p0[1])
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, float(p0[0]) - rx0),
+        (dx, rx1 - float(p0[0])),
+        (-dy, float(p0[1]) - ry0),
+        (dy, ry1 - float(p0[1])),
+    ):
+        if abs(p) < 1e-9:
+            if q < 0:
+                return False
+        else:
+            r = q / p
+            if p < 0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _collect_scene_items(mob, text_out, geom_out, counter):
     if getattr(mob, "_kindus_harness_badge", False):
         return
-    if isinstance(mob, Text):
-        out.append(mob)
+    if isinstance(mob, _TEXT_TYPES):
+        idx = counter[0]
+        counter[0] += 1
+        text_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
         return
-    for sub in getattr(mob, "submobjects", []):
-        _collect_text_mobjects(sub, out)
-
-
-def _collect_container_mobjects(mob, out):
-    if getattr(mob, "_kindus_harness_badge", False) or isinstance(mob, Text):
+    if isinstance(mob, _LINE_TYPES) and not isinstance(mob, DashedLine):
+        idx = counter[0]
+        counter[0] += 1
+        geom_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
         return
-    if isinstance(mob, _CONTAINER_TYPES):
-        out.append(mob)
+    if isinstance(mob, _CONTAINER_TYPES) or isinstance(mob, _SHAPE_RIM_TYPES):
+        idx = counter[0]
+        counter[0] += 1
+        geom_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
+    elif isinstance(mob, VMobject) and not getattr(mob, "submobjects", []):
+        idx = counter[0]
+        counter[0] += 1
+        geom_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
     for sub in getattr(mob, "submobjects", []):
-        _collect_container_mobjects(sub, out)
+        _collect_scene_items(sub, text_out, geom_out, counter)
 
 
 class GuardedGeneratedScene(_UserScene):
@@ -75,9 +132,11 @@ class GuardedGeneratedScene(_UserScene):
             except Exception:
                 pass
         super().setup()
+        self._kindus_badge_mob = None
         if _SCENE_BADGE:
             badge = Text(_SCENE_BADGE, font_size=16, color=GRAY_B).to_corner(UR, buff=0.25)
             badge._kindus_harness_badge = True
+            self._kindus_badge_mob = badge
             self.add_foreground_mobject(badge)
 
     def _ensure_layout_state(self):
@@ -86,38 +145,63 @@ class GuardedGeneratedScene(_UserScene):
         if not hasattr(self, "_layout_violations"):
             self._layout_violations = []
         if not hasattr(self, "_prism_counts"):
-            self._prism_counts = {{"overlap": 0, "out_of_bounds": 0, "leakage": 0}}
+            self._prism_counts = {{
+                "overlap": 0,
+                "out_of_bounds": 0,
+                "leakage": 0,
+                "occlusion": 0,
+                "shape_overlap": 0,
+            }}
 
     def _check_layout(self, label):
         self._ensure_layout_state()
         self._layout_checkpoints += 1
-        texts = []
-        containers = []
+        text_items = []
+        geom_items = []
+        counter = [0]
         for mob in self.mobjects:
-            _collect_text_mobjects(mob, texts)
-            _collect_container_mobjects(mob, containers)
+            _collect_scene_items(mob, text_items, geom_items, counter)
 
         container_boxes = []
-        for c in containers:
+        visible_geoms = []
+        for g_order, g_z, g in geom_items:
             try:
-                c_fill = float(c.get_fill_opacity())
-                c_stroke = float(c.get_stroke_opacity())
+                g_fill = float(g.get_fill_opacity())
+                g_stroke = float(g.get_stroke_opacity())
             except Exception:
-                c_fill, c_stroke = 1.0, 1.0
-            if c_fill <= 0.05 and c_stroke <= 0.05:
+                g_fill, g_stroke = 1.0, 1.0
+            if g_fill <= 0.05 and g_stroke <= 0.05:
                 continue
-            cx0 = float(c.get_left()[0])
-            cx1 = float(c.get_right()[0])
-            cy0 = float(c.get_bottom()[1])
-            cy1 = float(c.get_top()[1])
-            cw = cx1 - cx0
-            ch = cy1 - cy0
-            if cw <= 0.05 or ch <= 0.05 or (cw >= 12.5 and ch >= 7.0):
+            try:
+                gx0 = float(g.get_left()[0])
+                gx1 = float(g.get_right()[0])
+                gy0 = float(g.get_bottom()[1])
+                gy1 = float(g.get_top()[1])
+            except Exception:
                 continue
-            container_boxes.append((cx0, cy0, cx1, cy1))
+            gw = gx1 - gx0
+            gh = gy1 - gy0
+            if (gw <= 0.01 and gh <= 0.01) or (gw >= 12.5 and gh >= 7.0):
+                continue
+            if isinstance(g, _CONTAINER_TYPES) and gw > 0.05 and gh > 0.05:
+                container_boxes.append((gx0, gy0, gx1, cy1 := gy1))
+            visible_geoms.append((g_order, g_z, g, g_fill, gx0, gy0, gx1, gy1, gw, gh))
+
+        badge_box = None
+        if getattr(self, "_kindus_badge_mob", None) is not None:
+            try:
+                b = self._kindus_badge_mob
+                badge_box = (
+                    float(b.get_left()[0]),
+                    float(b.get_bottom()[1]),
+                    float(b.get_right()[0]),
+                    float(b.get_top()[1]),
+                )
+            except Exception:
+                badge_box = None
 
         boxes = []
-        for t in texts:
+        for t_order, t_z, t in text_items:
             try:
                 fill_op = float(t.get_fill_opacity())
                 stroke_op = float(t.get_stroke_opacity())
@@ -134,11 +218,12 @@ class GuardedGeneratedScene(_UserScene):
             h = y1 - y0
             if w <= 0.01 or h <= 0.01:
                 continue
+            area = w * h
 
             snippet = repr(getattr(t, "original_text", "") or getattr(t, "text", "") or "Text")
             if len(snippet) > 42:
                 snippet = snippet[:39] + "..."
-            boxes.append((snippet, x0, y0, x1, y1, w * h))
+            boxes.append((snippet, x0, y0, x1, y1, area))
 
             if x0 < -SAFE_X or x1 > SAFE_X or y0 < -SAFE_Y or y1 > SAFE_Y:
                 self._prism_counts["out_of_bounds"] += 1
@@ -147,6 +232,17 @@ class GuardedGeneratedScene(_UserScene):
                     f"x=[{{x0:.2f}}, {{x1:.2f}}], y=[{{y0:.2f}}, {{y1:.2f}}] "
                     f"(must stay inside [-{{SAFE_X}}, {{SAFE_X}}] x [-{{SAFE_Y}}, {{SAFE_Y}}])."
                 )
+
+            if badge_box is not None:
+                bx0, by0, bx1, by1 = badge_box
+                bdx = min(x1, bx1) - max(x0, bx0)
+                bdy = min(y1, by1) - max(y0, by0)
+                if bdx > 0.05 and bdy > 0.05:
+                    self._prism_counts["overlap"] += 1
+                    self._layout_violations.append(
+                        f"Overlapping Text {{snippet}} at {{label}}: collides with top-right scene badge "
+                        f"(keep text away from UR corner)."
+                    )
 
             cx = (x0 + x1) / 2.0
             cy = (y0 + y1) / 2.0
@@ -159,6 +255,47 @@ class GuardedGeneratedScene(_UserScene):
                             f"(scale down text or widen box)."
                         )
                         break
+
+            for g_order, g_z, g, g_fill, gx0, gy0, gx1, gy1, gw, gh in visible_geoms:
+                dx = min(x1, gx1) - max(x0, gx0)
+                dy = min(y1, gy1) - max(y0, gy0)
+                if g_fill >= 0.45 and ((g_z > t_z) or (g_z == t_z and g_order > t_order)):
+                    if dx > 0.05 and dy > 0.05 and ((dx * dy) / area) >= 0.35:
+                        self._prism_counts["occlusion"] += 1
+                        self._layout_violations.append(
+                            f"Occluded Text {{snippet}} at {{label}}: covered by filled {{type(g).__name__}} "
+                            f"drawn on top (draw Text after shapes or set_z_index(10))."
+                        )
+                        continue
+
+                if isinstance(g, _LINE_TYPES):
+                    try:
+                        p0 = g.get_start()
+                        p1 = g.get_end()
+                    except Exception:
+                        continue
+                    if _segment_intersects_rect(p0, p1, x0 - 0.04, y0 - 0.04, x1 + 0.04, y1 + 0.04):
+                        self._prism_counts["shape_overlap"] += 1
+                        self._layout_violations.append(
+                            f"Geometry collision at {{label}}: {{type(g).__name__}} intersects Text {{snippet}} "
+                            f"(reposition arrow/line outside title/caption/label zone)."
+                        )
+                elif isinstance(g, _SHAPE_RIM_TYPES):
+                    if dx > 0.05 and dy > 0.05:
+                        inside_cleanly = (
+                            x0 >= (gx0 - 0.02)
+                            and x1 <= (gx1 + 0.02)
+                            and y0 >= (gy0 - 0.02)
+                            and y1 <= (gy1 + 0.02)
+                        )
+                        if not inside_cleanly:
+                            is_small_dot = gw < 0.6 and gh < 0.6
+                            if (is_small_dot and dx > 0.04 and dy > 0.04) or ((dx * dy) / area > 0.08):
+                                self._prism_counts["shape_overlap"] += 1
+                                self._layout_violations.append(
+                                    f"Geometry collision at {{label}}: Text {{snippet}} collides with {{type(g).__name__}} border "
+                                    f"(increase buff or move label cleanly outside/inside)."
+                                )
 
         for i in range(len(boxes)):
             s1, ax0, ay0, ax1, ay1, area1 = boxes[i]
@@ -198,7 +335,13 @@ def load_layout_report(report_path: Path) -> dict[str, Any]:
     default = {
         "checkpoints": 0,
         "violations": [],
-        "prism_counts": {"overlap": 0, "out_of_bounds": 0, "leakage": 0},
+        "prism_counts": {
+            "overlap": 0,
+            "out_of_bounds": 0,
+            "leakage": 0,
+            "occlusion": 0,
+            "shape_overlap": 0,
+        },
     }
     if not report_path.exists():
         return default
@@ -213,6 +356,8 @@ def load_layout_report(report_path: Path) -> dict[str, Any]:
         "overlap": int(raw_counts.get("overlap", 0)),
         "out_of_bounds": int(raw_counts.get("out_of_bounds", 0)),
         "leakage": int(raw_counts.get("leakage", 0)),
+        "occlusion": int(raw_counts.get("occlusion", 0)),
+        "shape_overlap": int(raw_counts.get("shape_overlap", 0)),
     }
     return {
         "checkpoints": int(data.get("checkpoints", 0)),

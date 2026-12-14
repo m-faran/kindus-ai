@@ -183,7 +183,7 @@ def render_with_self_healing(
                             temp_script,
                             report_path,
                             background_color=style_guide.background_color if style_guide else "#0F172A",
-                            font_family=style_guide.font_family if style_guide else "Liberation Sans",
+                            font_family=style_guide.font_family if style_guide else "DejaVu Sans",
                             scene_badge=scene_badge,
                         ),
                         encoding="utf-8",
@@ -240,7 +240,13 @@ def render_with_self_healing(
                     continue
 
                 layout_issues = []
-                prism_counts = {"overlap": 0, "out_of_bounds": 0, "leakage": 0}
+                prism_counts = {
+                    "overlap": 0,
+                    "out_of_bounds": 0,
+                    "leakage": 0,
+                    "occlusion": 0,
+                    "shape_overlap": 0,
+                }
                 if report_path is not None:
                     layout_report = load_layout_report(report_path)
                     layout_issues = layout_report["violations"]
@@ -316,7 +322,7 @@ def render_with_self_healing(
                     layout_issues=layout_issues,
                     prism_counts=prism_counts,
                     visual_qa_passed=visual_qa_passed,
-                    used_fallback=False,
+                    used_fallback=bool(layout_issues or (visual_qa_passed is False)),
                 )
 
         if best_candidate is not None:

@@ -23,8 +23,8 @@ class StyleGuide(BaseModel):
     accent_color: str = "ORANGE"
     muted_color: str = "GRAY_B"
     background_color: str = "#0F172A"
-    font_family: str = "Liberation Sans"
-    title_font_size: int = 32
+    font_family: str = "DejaVu Sans"
+    title_font_size: int = 28
     caption_font_size: int = 22
     entity_colors: dict[str, str] = Field(default_factory=dict)
     notation_conventions: list[str] = Field(default_factory=list)
@@ -56,6 +56,9 @@ class SceneProgress(BaseModel):
     attempts: int = 0
     duration_seconds: float | None = None
     error: str | None = None
+    visual_qa_passed: bool | None = None
+    layout_issues: list[str] = Field(default_factory=list)
+    used_fallback: bool = False
 
 
 class LessonStatusResponse(BaseModel):

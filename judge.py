@@ -16,6 +16,7 @@ from openai import (
     APITimeoutError,
     APIStatusError,
     BadRequestError,
+    NotFoundError,
     OpenAI,
     RateLimitError,
 )
@@ -23,6 +24,32 @@ from pydantic import BaseModel, Field
 
 from agent import parse_first_json_object
 from visual_qa import DEFAULT_VISION_MODEL, VISION_BASE_URL, extract_contact_sheet
+
+DEFAULT_JUDGE_MODEL = "gemini-2.5-pro"
+
+
+def resolve_judge_config(model: str | None = None) -> dict[str, Any]:
+    """Resolve judge model/endpoint config and report whether it is cross-family."""
+    base_url = os.getenv("JUDGE_BASE_URL", "").strip() or VISION_BASE_URL
+    api_key = (
+        os.getenv("JUDGE_API_KEY", "").strip()
+        or os.getenv("GEMINI_API_KEY", "").strip()
+        or os.getenv("OPENAI_API_KEY", "").strip()
+    )
+    chosen_model = (
+        (model or "").strip()
+        or os.getenv("JUDGE_MODEL", "").strip()
+        or DEFAULT_JUDGE_MODEL
+    )
+    cross_family = (base_url != VISION_BASE_URL) or (
+        not chosen_model.lower().startswith("gemini")
+    )
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": chosen_model,
+        "cross_family": cross_family,
+    }
 
 _MANIMGL_CONFLICT_PATTERNS: list[tuple[str, str]] = [
     (r"\bfrom\s+manimlib\b|\bimport\s+manimlib\b", "Legacy ManimGL import 'manimlib' (must use 'from manim import *')"),
@@ -138,12 +165,10 @@ def _call_vision_json(
     max_retries: int = 3,
 ) -> dict[str, Any]:
     """Extract a 2x2 contact sheet from MP4 and evaluate it with Vision JSON + retries."""
-    api_key = (
-        os.getenv("GEMINI_API_KEY", "").strip()
-        or os.getenv("OPENAI_API_KEY", "").strip()
-    )
+    jcfg = resolve_judge_config(model=model)
+    api_key = jcfg["api_key"]
     if client is None and (not api_key or api_key.startswith("your_")):
-        raise RuntimeError("Missing GEMINI_API_KEY/OPENAI_API_KEY for Vision benchmark judge.")
+        raise RuntimeError("Missing JUDGE_API_KEY/GEMINI_API_KEY/OPENAI_API_KEY for Vision benchmark judge.")
 
     with tempfile.TemporaryDirectory(prefix="kindus_judge_") as tmp_dir:
         sheet = Path(tmp_dir) / "contact_sheet.png"
@@ -151,12 +176,12 @@ def _call_vision_json(
         b64_png = base64.b64encode(sheet.read_bytes()).decode("ascii")
 
     vision_client = client or OpenAI(
-        base_url=VISION_BASE_URL,
+        base_url=jcfg["base_url"],
         api_key=api_key,
-        timeout=40,
+        timeout=60,
         max_retries=1,
     )
-    vision_model = model or os.getenv("VISION_QA_MODEL", "").strip() or DEFAULT_VISION_MODEL
+    vision_model = jcfg["model"]
 
     response_format: dict[str, Any] = (
         {
@@ -191,6 +216,12 @@ def _call_vision_json(
                 ],
             )
             return parse_first_json_object(resp.choices[0].message.content or "")
+        except NotFoundError as exc:
+            if vision_model != DEFAULT_VISION_MODEL:
+                vision_model = DEFAULT_VISION_MODEL
+                last_exc = exc
+                continue
+            raise
         except BadRequestError as exc:
             if response_format.get("type") == "json_schema":
                 response_format = {"type": "json_object"}

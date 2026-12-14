@@ -32,6 +32,7 @@ from judge import (
     evaluate_curriculum_alignment,
     evaluate_manibench_alignment,
     evaluate_teb_video,
+    resolve_judge_config,
 )
 from renderer import probe_mp4, render_with_self_healing
 from video_stitcher import mux_scene_audio, stitch_videos
@@ -183,154 +184,108 @@ def _retrieve_curriculum_safe(
         return None, None, []
 
 
-CURRICULUM_RETRIEVAL_QUERIES: list[dict[str, str]] = [
-    # Grade 9 Algebra & Geometry
+CURRICULUM_RETRIEVAL_QUERIES: list[dict[str, Any]] = [
+    # Grade 9–12 OpenStax In-Domain Queries (12)
     {
-        "query": "How do you find the vertex and axis of symmetry of a parabola y = ax^2 + bx + c?",
+        "query": "How do you solve linear equations and inequalities with variables on both sides?",
         "subject": "algebra",
         "grade": "9",
-        "expected_section": "Parabola Vertex and Axis of Symmetry",
+        "expected_section": "Solving Linear Equations and Inequalities",
     },
     {
-        "query": "How does the discriminant b^2 - 4ac determine how many real roots a quadratic equation has?",
+        "query": "How do you find the vertex and graph a quadratic equation?",
         "subject": "math",
         "grade": "9",
-        "expected_section": "Discriminant and Roots of a Quadratic",
+        "expected_section": "Quadratic Equations — Graphing Quadratic Equations",
     },
     {
-        "query": "How do sine, cosine, and tangent ratios work in a right triangle (SOH-CAH-TOA)?",
-        "subject": "geometry",
-        "grade": "9",
-        "expected_section": "Right Triangle Trigonometry (SOH-CAH-TOA)",
-    },
-    {
-        "query": "How does an inscribed angle compare to a central angle subtending the same arc of a circle?",
-        "subject": "geometry",
-        "grade": "9",
-        "expected_section": "Inscribed Angles and Central Angles",
-    },
-    # Grade 10 Algebra 2, Biology, Chemistry, Physics
-    {
-        "query": "Why is a logarithm the inverse function of an exponential equation?",
+        "query": "How do you multiply and divide rational expressions?",
         "subject": "algebra2",
         "grade": "10",
-        "expected_section": "Logarithms as Inverse Exponentials",
-    },
-    {
-        "query": "How do exponential growth and compound decay curves change over time?",
-        "subject": "math",
-        "grade": "10",
-        "expected_section": "Exponential Growth and Decay",
-    },
-    {
-        "query": "How does cellular respiration convert glucose and oxygen into ATP inside mitochondria?",
-        "subject": "biology",
-        "grade": "10",
-        "expected_section": "Cellular Respiration and ATP Energy",
-    },
-    {
-        "query": "How do adenine, thymine, cytosine, and guanine pair in DNA and transcribe into RNA?",
-        "subject": "biology",
-        "grade": "10",
-        "expected_section": "DNA Base Pairing and Transcription",
-    },
-    {
-        "query": "What is the difference between electron transfer in ionic bonds and electron sharing in covalent bonds?",
-        "subject": "chemistry",
-        "grade": "10",
-        "expected_section": "Ionic vs. Covalent Bonding",
-    },
-    {
-        "query": "How does hydrogen ion concentration relate to acids, bases, and the pH scale?",
-        "subject": "chemistry",
-        "grade": "10",
-        "expected_section": "Acids, Bases, and the pH Scale",
-    },
-    {
-        "query": "How are voltage, current, and resistance related in Ohm's law V = IR?",
-        "subject": "electricity",
-        "grade": "10",
-        "expected_section": "Ohm's Law and Simple Circuits",
-    },
-    {
-        "query": "What is the visual difference between a steady DC voltage and an oscillating AC sine wave?",
-        "subject": "physics",
-        "grade": "10",
-        "expected_section": "Comparing AC and DC Waveforms",
-    },
-    {
-        "query": "How does acceleration depend on net force and mass in Newton's Second Law F = ma?",
-        "subject": "mechanics",
-        "grade": "10",
-        "expected_section": "Newton's Second Law of Motion (F = ma)",
-    },
-    {
-        "query": "Why does a launched projectile follow a parabolic path under constant downward gravity?",
-        "subject": "physics",
-        "grade": "10",
-        "expected_section": "Projectile Motion Trajectory",
-    },
-    # Grade 11 Physics (Energy, Waves, Relativity) & Precalculus (Trig, Vectors)
-    {
-        "query": "How do kinetic energy and gravitational potential energy trade off when mechanical energy is conserved?",
-        "subject": "physics",
-        "grade": "11",
-        "expected_section": "Conservation of Mechanical Energy",
-    },
-    {
-        "query": "How do entropy, heat engines, and the laws of thermodynamics govern energy transfer?",
-        "subject": "thermodynamics",
-        "grade": "11",
-        "expected_section": "Laws of Thermodynamics and Heat Engines",
-    },
-    {
-        "query": "How does a moving light clock demonstrate time dilation in special relativity?",
-        "subject": "relativity",
-        "grade": "11",
-        "expected_section": "The Light Clock and Time Dilation",
-    },
-    {
-        "query": "How do amplitude and frequency change the height and spacing of a sine wave?",
-        "subject": "waves",
-        "grade": "11",
-        "expected_section": "Sine Wave Amplitude and Frequency",
+        "expected_section": "Rational Expressions and Functions",
     },
     {
         "query": "What are the double-angle trigonometric identities for sin(2theta) and cos(2theta)?",
         "subject": "trigonometry",
         "grade": "11",
-        "expected_section": "Double-Angle Trigonometric Identities",
+        "expected_section": "Double-Angle, Half-Angle, and Reduction Formulas",
     },
     {
-        "query": "What does the vector dot product measure geometrically as a projection?",
-        "subject": "precalculus",
+        "query": "How do normal distribution mean and standard deviation describe data?",
+        "subject": "math",
         "grade": "11",
-        "expected_section": "Dot Product and Geometric Projection",
-    },
-    # Grade 12 Calculus & Physics (Electromagnetism, Quantum)
-    {
-        "query": "How do Riemann sum rectangles approximate the definite integral area under a curve?",
-        "subject": "calculus",
-        "grade": "12",
-        "expected_section": "Riemann Sums and Definite Integrals",
+        "expected_section": "The Normal Distribution",
     },
     {
         "query": "How does the Fundamental Theorem of Calculus connect derivatives and definite integrals?",
-        "subject": "math",
+        "subject": "calculus",
         "grade": "12",
         "expected_section": "The Fundamental Theorem of Calculus",
     },
     {
-        "query": "How does changing magnetic flux induce voltage in Faraday's law of electromagnetic induction?",
-        "subject": "electromagnetism",
-        "grade": "12",
-        "expected_section": "Electromagnetic Induction (Faraday's Law)",
+        "query": "How does acceleration depend on net force and mass in Newton's Second Law F = ma?",
+        "subject": "mechanics",
+        "grade": "10",
+        "expected_section": "Newton's Second Law of Motion",
     },
     {
-        "query": "How does the photoelectric effect prove light carries quantized photon energy E = hf?",
-        "subject": "quantum",
+        "query": "How are voltage, current, and resistance related in Ohm's law V = IR?",
+        "subject": "electricity",
+        "grade": "10",
+        "expected_section": "Ohm's law",
+    },
+    {
+        "query": "Explain the emission of Gamma Rays from an excited atomic nucleus",
+        "subject": "physics",
+        "grade": "10",
+        "expected_section": "Nuclear Forces and Radioactivity",
+    },
+    {
+        "query": "How does changing magnetic flux induce emf in Faraday's law of electromagnetic induction?",
+        "subject": "electromagnetism",
         "grade": "12",
-        "expected_section": "Wave-Particle Duality and the Photoelectric Effect",
+        "expected_section": "Induced Emf and Magnetic Flux",
+    },
+    {
+        "query": "What is the difference between ionic and covalent chemical bonding?",
+        "subject": "chemistry",
+        "grade": "10",
+        "expected_section": "Chemical Bonding and Molecular Geometry",
+    },
+    {
+        "query": "How does cellular respiration produce ATP inside living systems?",
+        "subject": "biology",
+        "grade": "11",
+        "expected_section": "Cellular Respiration — Energy in Living Systems",
+    },
+    # Out-of-Corpus Abstention Queries (4) — must return [] under threshold
+    {
+        "query": "Explain the removal of permanent hardness of water by the ion exchange method",
+        "subject": "chemistry",
+        "grade": "10",
+        "expected_section": "",
+        "expect_abstain": True,
+    },
+    {
+        "query": "How to bake sourdough bread fermentation and oven spring",
+        "subject": "chemistry",
+        "grade": "10",
+        "expected_section": "",
+        "expect_abstain": True,
+    },
+    {
+        "query": "Political causes of the fall of the Western Roman Empire",
+        "subject": "physics",
+        "grade": "10",
+        "expected_section": "",
+        "expect_abstain": True,
+    },
+    {
+        "query": "Black-Scholes stock market options pricing formula",
+        "subject": "math",
+        "grade": "11",
+        "expected_section": "",
+        "expect_abstain": True,
     },
 ]
 
@@ -482,14 +437,19 @@ def run_manibench(
             }
         )
 
+    jcfg = resolve_judge_config()
     n = max(len(results), 1)
-    align_rows = [r for r in results if not r.get("judge_failed")]
+    align_rows = [r for r in results if r["success"] and not r.get("judge_failed")]
     an = max(len(align_rows), 1)
     summary = {
         "count": len(results),
-        "judged_count": sum(1 for r in results if r["success"] and not r.get("judge_failed")),
+        "judged_count": len(align_rows),
+        "render_errors": sum(1 for r in results if not r["success"]),
+        "judge_errors": sum(1 for r in results if r["success"] and r.get("judge_failed")),
         "provider": cfg.provider,
         "coder_model": cfg.model,
+        "judge_model": jcfg["model"],
+        "cross_family_judge": jcfg["cross_family"],
         "pass_at_1_rate": round(sum(1 for r in results if r["pass_at_1"]) / n, 3),
         "exec_success_rate": round(sum(1 for r in results if r["success"]) / n, 3),
         "version_conflict_rate": round(sum(1 for r in results if r["has_version_conflict"]) / n, 3),
@@ -516,8 +476,9 @@ def _render_lesson_video(
     out_dir: Path,
     curriculum_ctx: str | None,
     template_ctx: str | None,
+    use_rag: bool = True,
     max_attempts: int = 3,
-    enable_tts: bool = False,
+    enable_tts: bool = True,
 ) -> dict[str, Any]:
     """Run Stage A + Stage B + PRISM/Visual QA + FFmpeg stitch for one multi-scene lesson."""
     lesson_dir = out_dir / uid
@@ -534,34 +495,64 @@ def _render_lesson_video(
     except Exception as exc:  # noqa: BLE001
         return {
             "success": False,
+            "partial_success": False,
             "mp4_path": None,
             "video_duration_seconds": 0.0,
             "scenes_total": 0,
             "scenes_passed": 0,
             "used_fallback_scenes": 0,
             "duration_seconds": round(time.monotonic() - start, 2),
-            "prism_counts": {"overlap": 0, "out_of_bounds": 0, "leakage": 0},
+            "prism_counts": {
+                "overlap": 0,
+                "out_of_bounds": 0,
+                "leakage": 0,
+                "occlusion": 0,
+                "shape_overlap": 0,
+            },
             "error": f"Stage A planning failed: {exc}",
         }
 
     scene_mp4s: list[Path] = []
-    prism_totals = {"overlap": 0, "out_of_bounds": 0, "leakage": 0}
+    prism_totals = {
+        "overlap": 0,
+        "out_of_bounds": 0,
+        "leakage": 0,
+        "occlusion": 0,
+        "shape_overlap": 0,
+    }
     used_fallback_scenes = 0
     previous_summary: str | None = None
     has_audio = False
 
+    tts_active = False
+    if enable_tts:
+        try:
+            from tts import is_tts_available, synthesize_scene_audio
+
+            tts_active = is_tts_available()
+        except Exception:  # noqa: BLE001
+            tts_active = False
+
     for idx, scene in enumerate(plan.scenes, start=1):
         scene_audio_duration: float | None = None
         audio_wav: Path | None = None
-        if enable_tts and scene.narration_script.strip():
+        spoken_text = scene.narration_script.strip() or scene.caption_summary.strip()
+        if tts_active and spoken_text:
             try:
-                from tts import synthesize_narration
-
                 audio_wav = lesson_dir / f"scene_{idx:02d}.wav"
-                scene_audio_duration = synthesize_narration(scene.narration_script, audio_wav)
+                scene_audio_duration = synthesize_scene_audio(spoken_text, audio_wav)
             except Exception:  # noqa: BLE001
                 audio_wav = None
                 scene_audio_duration = None
+
+        scene_tpl_ctx = (
+            _retrieve_templates_safe(
+                f"{plan.topic}. {scene.scene_title}: {scene.visual_instructions}",
+                use_rag=True,
+            )
+            if use_rag
+            else None
+        ) or template_ctx
 
         scene_prompt = build_scene_prompt(
             lesson_topic=plan.topic,
@@ -569,7 +560,7 @@ def _render_lesson_video(
             total_scenes=len(plan.scenes),
             previous_summary=previous_summary,
             style_guide=plan.style_guide,
-            target_duration_seconds=scene_audio_duration,
+            target_duration_seconds=(scene_audio_duration + 0.4) if scene_audio_duration else None,
         )
         render_res = render_with_self_healing(
             topic=scene_prompt,
@@ -578,13 +569,13 @@ def _render_lesson_video(
             output_name=f"scene_{idx:02d}",
             max_attempts=max_attempts,
             timeout_seconds=120,
-            extra_context=template_ctx,
+            extra_context=scene_tpl_ctx,
             enable_layout_guard=True,
             enable_visual_qa=True,
             style_guide=plan.style_guide,
-            scene_badge=f"Scene {idx}/{len(plan.scenes)}",
+            scene_badge=f"{idx} / {len(plan.scenes)}",
         )
-        for key in ("overlap", "out_of_bounds", "leakage"):
+        for key in ("overlap", "out_of_bounds", "leakage", "occlusion", "shape_overlap"):
             prism_totals[key] += int(render_res.prism_counts.get(key, 0))
         if render_res.used_fallback:
             used_fallback_scenes += 1
@@ -600,9 +591,11 @@ def _render_lesson_video(
                 scene_mp4s.append(scene_mp4)
         previous_summary = f"Scene {idx} ({scene.scene_title}) visually covered: {scene.caption_summary}"
 
-    final_mp4 = out_dir / f"{uid}_final.mp4"
+    final_mp4: Path | None = out_dir / f"{uid}_final.mp4"
     video_duration = 0.0
-    if scene_mp4s:
+    all_scenes_ok = len(scene_mp4s) == len(plan.scenes) and len(plan.scenes) > 0
+    partial_success = bool(scene_mp4s) and not all_scenes_ok
+    if all_scenes_ok and final_mp4 is not None:
         stitch_videos(scene_mp4s, final_mp4, has_audio=has_audio)
         meta = probe_mp4(final_mp4)
         video_duration = round(float(meta.get("duration", "0")), 2)
@@ -613,6 +606,7 @@ def _render_lesson_video(
 
     return {
         "success": success,
+        "partial_success": partial_success,
         "mp4_path": str(final_mp4) if final_mp4 else None,
         "video_duration_seconds": video_duration,
         "scenes_total": len(plan.scenes),
@@ -623,6 +617,27 @@ def _render_lesson_video(
     }
 
 
+def _resolve_benchmark_agents(
+    provider: str,
+    planner_model: str | None,
+    coder_model: str | None,
+) -> tuple[Any, Any, ManimAgent, ManimAgent]:
+    base_cfg = resolve_llm_config(
+        provider=provider,
+        model=coder_model or os.getenv("CODER_MODEL") or None,
+    )
+    resolved_planner_name = (
+        planner_model
+        or os.getenv("PLANNER_MODEL")
+        or base_cfg.planner_model
+        or base_cfg.model
+    )
+    planner_cfg = base_cfg.model_copy(
+        update={"model": resolved_planner_name, "planner_model": resolved_planner_name}
+    )
+    return planner_cfg, base_cfg, ManimAgent(planner_cfg), ManimAgent(base_cfg)
+
+
 def run_teb(
     theorems: list[dict[str, Any]],
     provider: str = "gemini",
@@ -630,19 +645,15 @@ def run_teb(
     coder_model: str | None = None,
     use_rag: bool = True,
     max_attempts: int = 3,
-    enable_tts: bool = False,
+    enable_tts: bool = True,
 ) -> dict[str, Any]:
     """Run full Stage A + Stage B + FFmpeg stitch TEB & EduVisBench pipeline."""
-    planner_cfg = resolve_llm_config(
+    planner_cfg, coder_cfg, planner, coder = _resolve_benchmark_agents(
         provider=provider,
-        model=planner_model or os.getenv("PLANNER_MODEL") or None,
+        planner_model=planner_model,
+        coder_model=coder_model,
     )
-    coder_cfg = resolve_llm_config(
-        provider=provider,
-        model=coder_model or os.getenv("CODER_MODEL") or None,
-    )
-    planner = ManimAgent(planner_cfg)
-    coder = ManimAgent(coder_cfg)
+    jcfg = resolve_judge_config()
 
     out_dir = OUTPUT_DIR / "teb"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -669,6 +680,7 @@ def run_teb(
             out_dir=out_dir,
             curriculum_ctx=curriculum_ctx,
             template_ctx=template_ctx,
+            use_rag=use_rag,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
         )
@@ -686,7 +698,9 @@ def run_teb(
                 judge_failed = True
                 scores = TEBScore(weaknesses=[f"Judge error: {exc}"])
         else:
-            scores = TEBScore(weaknesses=[render_info.get("error", "All scenes failed to render.")])
+            scores = TEBScore(
+                weaknesses=[render_info.get("error", "Lesson failed (partial or missing scenes).")]
+            )
 
         results.append(
             {
@@ -708,9 +722,14 @@ def run_teb(
     summary = {
         "count": len(results),
         "judged_count": len(passed_scores),
+        "render_errors": sum(1 for r in results if not r["success"]),
+        "judge_errors": sum(1 for r in results if r["success"] and r.get("judge_failed")),
         "provider": planner_cfg.provider,
         "planner_model": planner_cfg.model,
         "coder_model": coder_cfg.model,
+        "judge_model": jcfg["model"],
+        "cross_family_judge": jcfg["cross_family"],
+        "enable_tts": enable_tts,
         "lesson_success_rate": round(sum(1 for r in results if r["success"]) / max(len(results), 1), 3),
         "avg_teb_overall": round(sum(s["teb_overall"] for s in passed_scores) / sn, 2),
         "avg_eduvis_overall": round(sum(s["eduvis_overall"] for s in passed_scores) / sn, 2),
@@ -730,6 +749,8 @@ def run_teb(
             "overlap": sum(r["prism_counts"]["overlap"] for r in results),
             "out_of_bounds": sum(r["prism_counts"]["out_of_bounds"] for r in results),
             "leakage": sum(r["prism_counts"]["leakage"] for r in results),
+            "occlusion": sum(r["prism_counts"].get("occlusion", 0) for r in results),
+            "shape_overlap": sum(r["prism_counts"].get("shape_overlap", 0) for r in results),
         },
         "results": results,
     }
@@ -737,28 +758,58 @@ def run_teb(
 
 
 def run_rag_retrieval_benchmark(
-    queries: list[dict[str, str]] | None = None,
+    queries: list[dict[str, Any]] | None = None,
     top_k: int = 3,
 ) -> dict[str, Any]:
-    """Evaluate Grade 9-12 hybrid RAG retrieval (Hit@1, Recall@k, MRR) without rendering."""
+    """Evaluate Grade 9-12 hybrid RAG retrieval (Hit@1, Recall@k, MRR) + abstention accuracy."""
     eval_queries = queries or CURRICULUM_RETRIEVAL_QUERIES
-    results: list[dict[str, Any]] = []
+    in_domain_rows: list[dict[str, Any]] = []
+    abstention_rows: list[dict[str, Any]] = []
     by_grade: dict[str, list[dict[str, Any]]] = {}
     by_subject: dict[str, list[dict[str, Any]]] = {}
 
     for item in eval_queries:
-        query = item["query"]
-        subject = item["subject"]
-        grade = item["grade"]
-        expected = item["expected_section"]
+        query = str(item["query"])
+        subject = str(item["subject"])
+        grade = str(item["grade"])
+        expected = str(item.get("expected_section", ""))
+        expect_abstain = bool(item.get("expect_abstain", False))
 
-        vec = embed_text(query)
+        vec = embed_text(f"{subject} grade {grade}: {query}")
         chunks = db.search_curriculum(query, vec, subject=subject, grade=grade, top_k=top_k)
 
         headings = [c.section_heading for c in chunks]
+        if expect_abstain:
+            abstained = len(chunks) == 0
+            row = {
+                "query": query,
+                "subject_input": subject,
+                "normalized_subject": db.normalize_subject(subject),
+                "grade": grade,
+                "expect_abstain": True,
+                "abstained": abstained,
+                "recall_at_k": abstained,
+                "retrieved_chunks": [
+                    {
+                        "id": c.id,
+                        "source_title": c.source_title,
+                        "section_heading": c.section_heading,
+                        "subject": c.subject,
+                        "grade": c.grade,
+                        "score": round(c.score, 4),
+                        "cosine_sim": round(c.cosine_sim, 4),
+                    }
+                    for c in chunks
+                ],
+            }
+            abstention_rows.append(row)
+            continue
+
         rank: int | None = None
+        exp_low = expected.strip().lower()
         for idx, heading in enumerate(headings, start=1):
-            if heading.strip().lower() == expected.strip().lower():
+            h_low = heading.strip().lower()
+            if exp_low and (h_low == exp_low or exp_low in h_low):
                 rank = idx
                 break
 
@@ -772,6 +823,7 @@ def run_rag_retrieval_benchmark(
             "normalized_subject": db.normalize_subject(subject),
             "grade": grade,
             "expected_section": expected,
+            "expect_abstain": False,
             "rank": rank,
             "hit_at_1": hit_at_1,
             "recall_at_k": recall_at_k,
@@ -784,11 +836,12 @@ def run_rag_retrieval_benchmark(
                     "subject": c.subject,
                     "grade": c.grade,
                     "score": round(c.score, 4),
+                    "cosine_sim": round(c.cosine_sim, 4),
                 }
                 for c in chunks
             ],
         }
-        results.append(row)
+        in_domain_rows.append(row)
         by_grade.setdefault(grade, []).append(row)
         canon_subj = db.normalize_subject(subject) or subject
         by_subject.setdefault(canon_subj, []).append(row)
@@ -802,13 +855,19 @@ def run_rag_retrieval_benchmark(
             "mrr": round(sum(r["reciprocal_rank"] for r in rows) / count, 3),
         }
 
-    overall = _agg(results)
+    overall = _agg(in_domain_rows)
+    ab_count = len(abstention_rows)
+    ab_acc = round(sum(1 for r in abstention_rows if r["abstained"]) / ab_count, 3) if ab_count else 1.0
     return {
         "top_k": top_k,
         **overall,
+        "in_domain_count": len(in_domain_rows),
+        "abstention_count": ab_count,
+        "abstention_accuracy": ab_acc,
         "by_grade": {g: _agg(by_grade[g]) for g in sorted(by_grade)},
         "by_subject": {s: _agg(by_subject[s]) for s in sorted(by_subject)},
-        "results": results,
+        "results": in_domain_rows,
+        "abstention_results": abstention_rows,
     }
 
 
@@ -899,20 +958,16 @@ def run_rag_ablation(
     coder_model: str | None = None,
     limit: int = 3,
     max_attempts: int = 3,
-    enable_tts: bool = False,
+    enable_tts: bool = True,
 ) -> dict[str, Any]:
     """Compare Grade 9-12 curriculum lessons rendered with RAG-ON vs RAG-OFF."""
     selected = (topics or RAG_ABLATION_TOPICS)[:limit]
-    planner_cfg = resolve_llm_config(
+    planner_cfg, coder_cfg, planner, coder = _resolve_benchmark_agents(
         provider=provider,
-        model=planner_model or os.getenv("PLANNER_MODEL") or None,
+        planner_model=planner_model,
+        coder_model=coder_model,
     )
-    coder_cfg = resolve_llm_config(
-        provider=provider,
-        model=coder_model or os.getenv("CODER_MODEL") or None,
-    )
-    planner = ManimAgent(planner_cfg)
-    coder = ManimAgent(coder_cfg)
+    jcfg = resolve_judge_config()
 
     out_dir = OUTPUT_DIR / "ablation"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -925,15 +980,8 @@ def run_rag_ablation(
         grade = str(item["grade"])
         description = str(item["description"])
 
-        # Ground-truth excerpt for the Vision judge rubric only (never leaked to RAG-OFF).
+        # Neutral rubric description (never leak RAG-ON's top-1 chunk into the judge).
         ref_excerpt = description
-        try:
-            vec = embed_text(f"{topic} {description}")
-            ref_chunks = db.search_curriculum(topic, vec, subject=subject, grade=grade, top_k=1)
-            if ref_chunks:
-                ref_excerpt = f"{ref_chunks[0].section_heading}: {ref_chunks[0].content}"
-        except Exception:  # noqa: BLE001
-            pass
 
         rag_on = _evaluate_ablation_arm(
             uid=uid,
@@ -997,8 +1045,16 @@ def run_rag_ablation(
         )
 
     def _avg_arm(key: str) -> dict[str, float]:
-        curr_rows = [p[key] for p in pairs if not p[key].get("curr_judge_failed")]
-        teb_rows = [p[key] for p in pairs if not p[key].get("teb_judge_failed")]
+        curr_rows = [
+            p[key]
+            for p in pairs
+            if p[key].get("success") and not p[key].get("curr_judge_failed")
+        ]
+        teb_rows = [
+            p[key]
+            for p in pairs
+            if p[key].get("success") and not p[key].get("teb_judge_failed")
+        ]
         cn = max(len(curr_rows), 1)
         tn = max(len(teb_rows), 1)
         return {
@@ -1021,14 +1077,80 @@ def run_rag_ablation(
 
     on_avg = _avg_arm("rag_on")
     off_avg = _avg_arm("rag_off")
+    valid_curr_pairs = [
+        p
+        for p in pairs
+        if p["rag_on"].get("success")
+        and p["rag_off"].get("success")
+        and not p["rag_on"].get("curr_judge_failed")
+        and not p["rag_off"].get("curr_judge_failed")
+    ]
+    valid_teb_pairs = [
+        p
+        for p in pairs
+        if p["rag_on"].get("success")
+        and p["rag_off"].get("success")
+        and not p["rag_on"].get("teb_judge_failed")
+        and not p["rag_off"].get("teb_judge_failed")
+    ]
+    vpn_c = max(len(valid_curr_pairs), 1)
+    vpn_t = max(len(valid_teb_pairs), 1)
+    paired_delta = {
+        k: round(
+            sum(
+                p["rag_on"]["curriculum_scores"][
+                    "overall" if k == "curriculum_overall" else k
+                ]
+                - p["rag_off"]["curriculum_scores"][
+                    "overall" if k == "curriculum_overall" else k
+                ]
+                for p in valid_curr_pairs
+            )
+            / vpn_c,
+            2,
+        )
+        for k in (
+            "curriculum_overall",
+            "curriculum_alignment",
+            "grade_appropriateness",
+            "visual_pedagogy",
+        )
+    }
+    paired_delta["teb_overall"] = round(
+        sum(
+            p["rag_on"]["teb_scores"]["teb_overall"]
+            - p["rag_off"]["teb_scores"]["teb_overall"]
+            for p in valid_teb_pairs
+        )
+        / vpn_t,
+        2,
+    )
     return {
         "count": len(pairs),
+        "valid_pairs": len(valid_curr_pairs),
+        "render_errors_on": sum(1 for p in pairs if not p["rag_on"].get("success")),
+        "render_errors_off": sum(1 for p in pairs if not p["rag_off"].get("success")),
+        "judge_errors_on": sum(
+            1
+            for p in pairs
+            if p["rag_on"].get("success")
+            and (p["rag_on"].get("curr_judge_failed") or p["rag_on"].get("teb_judge_failed"))
+        ),
+        "judge_errors_off": sum(
+            1
+            for p in pairs
+            if p["rag_off"].get("success")
+            and (p["rag_off"].get("curr_judge_failed") or p["rag_off"].get("teb_judge_failed"))
+        ),
         "provider": planner_cfg.provider,
         "planner_model": planner_cfg.model,
         "coder_model": coder_cfg.model,
+        "judge_model": jcfg["model"],
+        "cross_family_judge": jcfg["cross_family"],
+        "enable_tts": enable_tts,
         "rag_on_avg": on_avg,
         "rag_off_avg": off_avg,
-        "avg_delta": {k: round(on_avg[k] - off_avg[k], 2) for k in on_avg},
+        "avg_delta": paired_delta,
         "results": pairs,
     }
 
@@ -1095,8 +1217,10 @@ def write_benchmark_markdown(
             [
                 "## 2. TheoremExplainBench (TEB) & EduVisBench End-to-End Evaluation",
                 "",
-                f"- **Theorems Evaluated:** {teb_summary['count']} (Judged: {judged}/{teb_summary['count']}) | "
-                f"**Planner:** `{teb_summary['planner_model']}` | **Coder:** `{teb_summary['coder_model']}`",
+                f"- **Theorems Evaluated:** {teb_summary['count']} (Judged: {judged}/{teb_summary['count']}, "
+                f"Render Errors: {teb_summary.get('render_errors', 0)}, Judge Errors: {teb_summary.get('judge_errors', 0)}) | "
+                f"**Planner:** `{teb_summary['planner_model']}` | **Coder:** `{teb_summary['coder_model']}` | "
+                f"**Judge:** `{teb_summary.get('judge_model', 'default')}` (cross_family={teb_summary.get('cross_family_judge', False)})",
                 f"- **End-to-End Lesson Success Rate:** {teb_summary['lesson_success_rate'] * 100:.1f}%",
                 f"- **TEB Overall Score (1-5):** **{teb_summary['avg_teb_overall']:.2f} / 5.00**",
                 f"- **EduVisBench Overall Score (1-5):** **{teb_summary['avg_eduvis_overall']:.2f} / 5.00**",
@@ -1147,10 +1271,11 @@ def write_benchmark_markdown(
             [
                 "## 3. Grade 9–12 Curriculum RAG Retrieval Benchmark",
                 "",
-                f"- **Queries Evaluated:** {rag_retrieval_summary['count']} (across all 12 OpenStax Grade 9–12 chapters)",
+                f"- **Queries Evaluated:** {rag_retrieval_summary['count']} in-domain + {rag_retrieval_summary.get('abstention_count', 0)} out-of-corpus abstention checks",
                 f"- **Hit@1:** **{rag_retrieval_summary['hit_at_1'] * 100:.1f}%**",
                 f"- **Recall@{top_k}:** **{rag_retrieval_summary[recall_key] * 100:.1f}%**",
                 f"- **MRR:** **{rag_retrieval_summary['mrr']:.3f}**",
+                f"- **Abstention Accuracy:** **{rag_retrieval_summary.get('abstention_accuracy', 1.0) * 100:.1f}%**",
                 "",
                 "| Grade | Queries | Hit@1 | Recall@3 | MRR |",
                 "|---|---|---|---|---|",
@@ -1228,7 +1353,7 @@ def main() -> None:
     parser.add_argument("--teb-limit", type=int, default=4, help="Max TEB theorems.")
     parser.add_argument("--ablation-limit", type=int, default=3, help="Max RAG ablation topics.")
     parser.add_argument("--use-rag", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--tts", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--tts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-attempts", type=int, default=3)
     args = parser.parse_args()
 

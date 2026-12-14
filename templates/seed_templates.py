@@ -1,4 +1,4 @@
-"""15 verified, zero-LaTeX Manim Community scene templates for Template RAG."""
+"""25 verified, zero-LaTeX Manim Community scene templates for Template RAG."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ MANIM_TEMPLATES: list[dict[str, str]] = [
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Concept Overview", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Concept Overview", font_size=28).to_edge(UP, buff=0.35)
         self.play(FadeIn(title))
 
         current_caption = None
@@ -26,7 +26,8 @@ class GeneratedScene(Scene):
             if new_cap.width > 11.5:
                 new_cap.scale_to_fit_width(11.5)
             if current_caption is not None:
-                self.play(FadeOut(current_caption), FadeIn(new_cap))
+                self.play(FadeOut(current_caption), run_time=0.35)
+                self.play(FadeIn(new_cap), run_time=0.35)
             else:
                 self.play(FadeIn(new_cap))
             current_caption = new_cap
@@ -39,7 +40,6 @@ class GeneratedScene(Scene):
 
         set_caption("Step 2: Always fade out old captions before showing new ones.")
         self.wait(2)
-        self.play(FadeOut(VGroup(title, box, label, current_caption)))
 """,
     },
     {
@@ -54,7 +54,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Parabola: y = x² − 2x − 3", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Parabola: y = x² − 2x − 3", font_size=28).to_edge(UP, buff=0.35)
         axes = Axes(
             x_range=[-2, 4, 1],
             y_range=[-5, 5, 1],
@@ -79,7 +79,6 @@ class GeneratedScene(Scene):
         caption = Text("The vertex (1, −4) is the lowest point (minimum).", font_size=22).to_edge(DOWN, buff=0.3)
         self.play(FadeIn(vertex), Create(v_dash), Create(h_dash), Write(v_text), FadeIn(caption))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, axes, labels, curve, vertex, v_dash, h_dash, v_text, caption)))
 """,
     },
     {
@@ -94,7 +93,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Secant Approaching Tangent", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Secant Approaching Tangent", font_size=28).to_edge(UP, buff=0.35)
         axes = Axes(
             x_range=[0, 5, 1],
             y_range=[0, 7, 1],
@@ -121,7 +120,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(p1), FadeIn(p2), Create(secant), FadeIn(caption))
         self.play(x2.animate.set_value(2.05), run_time=3)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, axes, labels, curve, p1, p2, secant, caption)))
 """,
     },
     {
@@ -136,7 +134,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Newton's Second Law: F = ma", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Newton's Second Law: F = ma", font_size=28).to_edge(UP, buff=0.35)
         self.play(FadeIn(title))
 
         light_box = Square(side_length=0.8, color=BLUE, fill_opacity=0.4).move_to([-4.2, 1.0, 0])
@@ -160,7 +158,6 @@ class GeneratedScene(Scene):
             rate_func=rush_into,
         )
         self.wait(2)
-        self.play(FadeOut(VGroup(title, light_grp, heavy_grp, f1, f2, caption)))
 """,
     },
     {
@@ -175,7 +172,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Projectile Motion Trajectory", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Projectile Motion Trajectory", font_size=28).to_edge(UP, buff=0.35)
         axes = Axes(
             x_range=[0, 6, 1],
             y_range=[0, 3.5, 1],
@@ -196,7 +193,6 @@ class GeneratedScene(Scene):
         self.play(MoveAlongPath(ball, arc), Create(arc), run_time=2.5)
         self.play(FadeIn(peak), Write(peak_lbl), GrowArrow(vx_arrow))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, axes, labels, arc, ball, peak, peak_lbl, vx_arrow, caption)))
 """,
     },
     {
@@ -212,7 +208,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Simple Harmonic Motion: F = −kx", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Simple Harmonic Motion: F = −kx", font_size=28).to_edge(UP, buff=0.35)
         eq_line = DashedLine([0, 0.4, 0], [0, 2.0, 0], color=GRAY)
         eq_lbl = Text("x = 0", font_size=18, color=GRAY).next_to(eq_line, UP, buff=0.08)
 
@@ -235,7 +231,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(eq_line), Write(eq_lbl), FadeIn(mass), Create(axes), FadeIn(caption))
         self.play(phase.animate.set_value(2 * PI), Create(wave), run_time=3.5, rate_func=linear)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, eq_line, eq_lbl, mass, axes, wave, caption)))
 """,
     },
     {
@@ -250,7 +245,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Simple Pendulum: T = 2π√(L/g)", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Simple Pendulum: T = 2π√(L/g)", font_size=28).to_edge(UP, buff=0.35)
         pivot_pt = UP * 2.1
         pivot = Dot(pivot_pt, color=YELLOW, radius=0.07)
         eq_line = DashedLine(pivot_pt, pivot_pt + DOWN * 3.0, color=GRAY)
@@ -265,7 +260,6 @@ class GeneratedScene(Scene):
         self.play(Rotate(pendulum, angle=PI / 3, about_point=pivot_pt), run_time=1.8)
         self.play(Rotate(pendulum, angle=-PI / 3, about_point=pivot_pt), run_time=1.8)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, pivot, eq_line, pendulum, caption)))
 """,
     },
     {
@@ -280,7 +274,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Direct Current (DC): Steady One-Way Flow", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Direct Current (DC): Steady One-Way Flow", font_size=28).to_edge(UP, buff=0.35)
         loop = RoundedRectangle(corner_radius=0.15, width=5.6, height=1.8, color=GRAY_B).shift(UP * 1.1)
         battery = Rectangle(width=0.6, height=0.8, color=YELLOW, fill_opacity=0.5).move_to(loop.get_left())
         bat_lbl = Text("DC", font_size=18, color=YELLOW).move_to(battery.get_center())
@@ -303,7 +297,6 @@ class GeneratedScene(Scene):
             run_time=3.0,
         )
         self.wait(2)
-        self.play(FadeOut(VGroup(title, loop, battery, bat_lbl, electrons, axes, dc_line, caption)))
 """,
     },
     {
@@ -319,7 +312,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Alternating Current (AC): Periodic Reversal", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Alternating Current (AC): Periodic Reversal", font_size=28).to_edge(UP, buff=0.35)
         wire = Line([-3.0, 1.3, 0], [3.0, 1.3, 0], color=GRAY_B, stroke_width=6)
 
         phase = ValueTracker(0.0)
@@ -345,7 +338,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(wire), FadeIn(electrons), Create(axes), Write(labels), FadeIn(caption))
         self.play(phase.animate.set_value(2 * PI), Create(ac_curve), run_time=3.5, rate_func=linear)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, wire, electrons, axes, labels, ac_curve, caption)))
 """,
     },
     {
@@ -361,7 +353,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Comparing DC vs. AC Current", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Comparing DC vs. AC Current", font_size=28).to_edge(UP, buff=0.35)
         dc_axes = Axes(x_range=[0, 4, 1], y_range=[-1.5, 1.5, 1], x_length=4.5, y_length=2.6, axis_config={"include_numbers": False}).move_to([-3.1, 0.1, 0])
         ac_axes = Axes(x_range=[0, 6.3, 1], y_range=[-1.5, 1.5, 1], x_length=4.5, y_length=2.6, axis_config={"include_numbers": False}).move_to([3.1, 0.1, 0])
 
@@ -375,7 +367,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(dc_axes), Create(ac_axes), Write(dc_lbl), Write(ac_lbl), FadeIn(caption))
         self.play(Create(dc_wave), Create(ac_wave), run_time=2.5)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, dc_axes, ac_axes, dc_lbl, ac_lbl, dc_wave, ac_wave, caption)))
 """,
     },
     {
@@ -390,7 +381,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Time Dilation: Stationary vs. Moving Light Clock", font_size=30).to_edge(UP, buff=0.3)
+        title = Text("Time Dilation: Stationary vs. Moving Light Clock", font_size=28).to_edge(UP, buff=0.35)
         # Left: stationary clock
         top_l = Line([-4.3, 1.5, 0], [-2.7, 1.5, 0], color=BLUE_B, stroke_width=5)
         bot_l = Line([-4.3, -1.1, 0], [-2.7, -1.1, 0], color=BLUE_B, stroke_width=5)
@@ -409,7 +400,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(VGroup(top_l, bot_l, top_r, bot_r)), Write(lbl_l), Write(lbl_r), FadeIn(caption))
         self.play(Create(v_path), Create(diag_path), photon_l.animate.move_to([-3.5, 1.5, 0]), photon_r.animate.move_to([2.6, 1.5, 0]), run_time=2.5)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, top_l, bot_l, lbl_l, v_path, photon_l, top_r, bot_r, lbl_r, diag_path, photon_r, caption)))
 """,
     },
     {
@@ -424,7 +414,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Pythagorean Theorem: a² + b² = c²", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Pythagorean Theorem: a² + b² = c²", font_size=28).to_edge(UP, buff=0.35)
         p_o = np.array([-1.2, -1.0, 0])
         p_a = np.array([0.8, -1.0, 0])
         p_b = np.array([-1.2, 0.5, 0])
@@ -442,7 +432,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(tri), FadeIn(caption))
         self.play(Create(sq_a), Create(sq_b), Create(sq_c), Write(lbl_a), Write(lbl_b), Write(lbl_c))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, tri, sq_a, sq_b, sq_c, lbl_a, lbl_b, lbl_c, caption)))
 """,
     },
     {
@@ -458,7 +447,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Sine Wave: y = A sin(ωx)", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Sine Wave: y = A sin(ωx)", font_size=28).to_edge(UP, buff=0.35)
         axes = Axes(
             x_range=[-4, 4, 1],
             y_range=[-3, 3, 1],
@@ -481,10 +470,10 @@ class GeneratedScene(Scene):
         self.wait(1)
 
         cap2 = Text("Increasing frequency ω compresses the wave horizontally.", font_size=22).to_edge(DOWN, buff=0.3)
-        self.play(FadeOut(cap1), FadeIn(cap2))
+        self.play(FadeOut(cap1), run_time=0.35)
+        self.play(FadeIn(cap2), run_time=0.35)
         self.play(freq.animate.set_value(2.5), run_time=2)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, axes, wave, cap2)))
 """,
     },
     {
@@ -499,7 +488,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Vector Addition: A + B = R", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Vector Addition: A + B = R", font_size=28).to_edge(UP, buff=0.35)
         axes = Axes(
             x_range=[-1, 6, 1],
             y_range=[-1, 5, 1],
@@ -520,7 +509,6 @@ class GeneratedScene(Scene):
         self.play(GrowArrow(vec_b), Write(lbl_b))
         self.play(GrowArrow(vec_r), Write(lbl_r))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, axes, vec_a, vec_b, vec_r, lbl_a, lbl_b, lbl_r, caption)))
 """,
     },
     {
@@ -536,7 +524,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Unit Circle: cos(θ) and sin(θ)", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Unit Circle: cos(θ) and sin(θ)", font_size=28).to_edge(UP, buff=0.35)
         center = UP * 0.1
         circle = Circle(radius=1.8, color=BLUE_B).move_to(center)
         angle = PI / 4
@@ -553,7 +541,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(circle), FadeIn(caption))
         self.play(Create(radius_line), Create(cos_line), Create(sin_line), Write(cos_lbl), Write(sin_lbl))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, circle, radius_line, cos_line, sin_line, cos_lbl, sin_lbl, caption)))
 """,
     },
     {
@@ -569,7 +556,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Atomic Structure: Bohr Electron Shells", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Atomic Structure: Bohr Electron Shells", font_size=28).to_edge(UP, buff=0.35)
         center = UP * 0.1
         nucleus = Dot(center, radius=0.28, color=ORANGE)
         nuc_lbl = Text("Nucleus", font_size=18, color=ORANGE).next_to(nucleus, DOWN, buff=0.12)
@@ -588,7 +575,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), FadeIn(nucleus), Write(nuc_lbl), Create(shell1), Create(shell2), FadeIn(caption))
         self.play(FadeIn(electrons))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, nucleus, nuc_lbl, shell1, shell2, electrons, caption)))
 """,
     },
     {
@@ -603,7 +589,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Ionic vs. Covalent Bonding", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Ionic vs. Covalent Bonding", font_size=28).to_edge(UP, buff=0.35)
         na = Circle(radius=0.55, color=BLUE).move_to([-4.0, 0.2, 0])
         cl = Circle(radius=0.55, color=GREEN).move_to([-1.8, 0.2, 0])
         na_lbl = Text("Na⁺", font_size=22).move_to(na.get_center())
@@ -620,7 +606,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(VGroup(na, cl, h1, h2)), Write(VGroup(na_lbl, cl_lbl, ion_lbl, cov_lbl)), FadeIn(caption))
         self.play(e_transfer.animate.move_to([-2.35, 0.2, 0]), FadeIn(shared_pair), run_time=2)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, na, cl, na_lbl, cl_lbl, e_transfer, h1, h2, shared_pair, ion_lbl, cov_lbl, caption)))
 """,
     },
     {
@@ -635,7 +620,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Balanced Reaction: 2H₂ + O₂ → 2H₂O", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Balanced Reaction: 2H₂ + O₂ → 2H₂O", font_size=28).to_edge(UP, buff=0.35)
         reactants = Text("Reactants: 4 H, 2 O", font_size=24, color=BLUE).move_to([-2.8, 0.5, 0])
         arrow = Arrow([-0.7, 0.5, 0], [0.7, 0.5, 0], color=YELLOW)
         products = Text("Products: 4 H, 2 O", font_size=24, color=GREEN).move_to([2.8, 0.5, 0])
@@ -646,7 +631,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Write(reactants), Create(box_r), GrowArrow(arrow), FadeIn(caption))
         self.play(Write(products), Create(box_p))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, reactants, box_r, arrow, products, box_p, caption)))
 """,
     },
     {
@@ -661,7 +645,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("The pH Scale (0 to 14)", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("The pH Scale (0 to 14)", font_size=28).to_edge(UP, buff=0.35)
         acid = Rectangle(width=3.2, height=0.7, color=RED, fill_opacity=0.6).move_to([-3.2, 0.2, 0])
         neutral = Rectangle(width=1.2, height=0.7, color=GREEN, fill_opacity=0.6).move_to([0.0, 0.2, 0])
         base = Rectangle(width=3.2, height=0.7, color=BLUE, fill_opacity=0.6).move_to([3.2, 0.2, 0])
@@ -673,7 +657,6 @@ class GeneratedScene(Scene):
 
         self.play(FadeIn(title), Create(VGroup(acid, neutral, base)), Write(VGroup(lbl_a, lbl_n, lbl_b)), FadeIn(caption))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, acid, neutral, base, lbl_a, lbl_n, lbl_b, caption)))
 """,
     },
     {
@@ -688,7 +671,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Diffusion Across a Cell Membrane", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Diffusion Across a Cell Membrane", font_size=28).to_edge(UP, buff=0.35)
         membrane = DashedLine([0, -1.8, 0], [0, 1.8, 0], color=YELLOW, stroke_width=5)
         high_lbl = Text("High [Solute]", font_size=22, color=BLUE).move_to([-2.8, 1.5, 0])
         low_lbl = Text("Low [Solute]", font_size=22, color=GREEN).move_to([2.8, 1.5, 0])
@@ -698,7 +681,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(membrane), Write(high_lbl), Write(low_lbl), FadeIn(particles), FadeIn(caption))
         self.play(particles[0].animate.shift(RIGHT * 4.5), particles[1].animate.shift(RIGHT * 4.2), run_time=2.5)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, membrane, high_lbl, low_lbl, particles, caption)))
 """,
     },
     {
@@ -713,7 +695,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Mitosis: Cell Division Stages", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Mitosis: Cell Division Stages", font_size=28).to_edge(UP, buff=0.35)
         parent = Circle(radius=1.35, color=BLUE).move_to(UP * 0.1)
         chrom1 = Line([-0.15, 0.5, 0], [-0.15, -0.3, 0], color=YELLOW, stroke_width=6)
         chrom2 = Line([0.15, 0.5, 0], [0.15, -0.3, 0], color=ORANGE, stroke_width=6)
@@ -725,8 +707,8 @@ class GeneratedScene(Scene):
         caption2 = Text("Anaphase & Telophase: two identical nuclei form.", font_size=22).to_edge(DOWN, buff=0.3)
         left_cell = Circle(radius=0.95, color=BLUE).move_to([-2.0, 0.1, 0])
         right_cell = Circle(radius=0.95, color=BLUE).move_to([2.0, 0.1, 0])
+        self.play(FadeOut(caption1), run_time=0.35)
         self.play(
-            FadeOut(caption1),
             FadeIn(caption2),
             Transform(parent, VGroup(left_cell, right_cell)),
             chrom1.animate.move_to([-2.0, 0.1, 0]),
@@ -734,7 +716,6 @@ class GeneratedScene(Scene):
             run_time=2.2,
         )
         self.wait(2)
-        self.play(FadeOut(VGroup(title, parent, chrom1, chrom2, caption2)))
 """,
     },
     {
@@ -749,7 +730,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("DNA Complementary Base Pairing", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("DNA Complementary Base Pairing", font_size=28).to_edge(UP, buff=0.35)
         rail_l = Line([-1.6, -1.6, 0], [-1.6, 1.8, 0], color=BLUE, stroke_width=6)
         rail_r = Line([1.6, -1.6, 0], [1.6, 1.8, 0], color=BLUE, stroke_width=6)
         pairs = [("A", "T", YELLOW), ("C", "G", GREEN), ("G", "C", GREEN), ("T", "A", YELLOW)]
@@ -765,7 +746,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), Create(rail_l), Create(rail_r), FadeIn(caption))
         self.play(Create(rungs), run_time=2.0)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, rail_l, rail_r, rungs, caption)))
 """,
     },
     {
@@ -780,7 +760,7 @@ class GeneratedScene(Scene):
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Riemann Sums → Definite Integral", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Riemann Sums → Definite Integral", font_size=28).to_edge(UP, buff=0.35)
         axes = Axes(
             x_range=[0, 4.5, 1],
             y_range=[0, 5, 1],
@@ -798,7 +778,6 @@ class GeneratedScene(Scene):
         self.wait(1)
         self.play(Transform(rects_coarse, rects_fine), run_time=2)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, axes, curve, rects_coarse, caption)))
 """,
     },
     {
@@ -814,7 +793,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Double Angle: θ vs. 2θ on Unit Circle", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Double Angle: θ vs. 2θ on Unit Circle", font_size=28).to_edge(UP, buff=0.35)
         center = LEFT * 2.2 + UP * 0.1
         r = 1.75
         circle = Circle(radius=r, color=BLUE_B).move_to(center)
@@ -840,7 +819,6 @@ class GeneratedScene(Scene):
         self.play(Create(ray1), FadeIn(dot1), Write(lbl1))
         self.play(Create(ray2), FadeIn(dot2), Write(lbl2), Write(formulas))
         self.wait(2)
-        self.play(FadeOut(VGroup(title, circle, base_line, ray1, ray2, dot1, dot2, lbl1, lbl2, formulas, caption)))
 """,
     },
     {
@@ -856,7 +834,7 @@ import numpy as np
 
 class GeneratedScene(Scene):
     def construct(self):
-        title = Text("Electric Field Around +q and −q", font_size=32).to_edge(UP, buff=0.3)
+        title = Text("Electric Field Around +q and −q", font_size=28).to_edge(UP, buff=0.35)
         pos_c = Circle(radius=0.35, color=RED, fill_opacity=0.6).move_to([-2.4, 0.2, 0])
         neg_c = Circle(radius=0.35, color=BLUE, fill_opacity=0.6).move_to([2.4, 0.2, 0])
         pos_lbl = Text("+q", font_size=22).move_to(pos_c.get_center())
@@ -872,7 +850,6 @@ class GeneratedScene(Scene):
         self.play(FadeIn(title), FadeIn(VGroup(pos_c, neg_c, pos_lbl, neg_lbl)), FadeIn(caption))
         self.play(GrowArrow(arrows[0]), *[GrowArrow(ar) for ar in arrows[1:]], run_time=2)
         self.wait(2)
-        self.play(FadeOut(VGroup(title, pos_c, neg_c, pos_lbl, neg_lbl, arrows, caption)))
 """,
     },
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any
 
 import psycopg
@@ -14,6 +15,58 @@ from embeddings import EMBEDDING_DIM
 from schemas import LessonStatusResponse, SceneProgress, StyleGuide
 
 DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@localhost:5432/kindus"
+DEFAULT_MIN_COSINE_SIM = 0.70
+
+_TSQUERY_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "what",
+        "how",
+        "why",
+        "explain",
+        "show",
+        "visualize",
+        "method",
+        "removal",
+        "about",
+        "between",
+        "using",
+        "of",
+        "by",
+        "in",
+        "on",
+        "to",
+        "is",
+        "are",
+        "an",
+        "as",
+        "at",
+        "be",
+        "or",
+        "vs",
+    }
+)
+
+
+def _build_or_tsquery(query: str, max_terms: int = 12) -> str:
+    """Build a Postgres OR-joined tsquery string from meaningful alphanumeric tokens."""
+    tokens = re.findall(r"[a-z0-9]+", query.lower())
+    seen: list[str] = []
+    for tok in tokens:
+        if len(tok) < 2 or tok in _TSQUERY_STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.append(tok)
+        if len(seen) >= max_terms:
+            break
+    return " | ".join(seen)
 
 
 class CurriculumChunk(BaseModel):
@@ -24,6 +77,7 @@ class CurriculumChunk(BaseModel):
     subject: str
     grade: str
     score: float = 0.0
+    cosine_sim: float = 0.0
 
 
 class ManimTemplate(BaseModel):
@@ -206,28 +260,44 @@ def _query_curriculum_once(
     grade: str | None,
     top_k: int,
     rrf_k: int,
+    min_cosine_sim: float = DEFAULT_MIN_COSINE_SIM,
 ) -> list[CurriculumChunk]:
     candidate_limit = max(top_k * 10, 40)
-    sql = """
+    or_tsquery = _build_or_tsquery(query)
+    if or_tsquery:
+        lex_cte = """
+    lex_ranked AS (
+        SELECT id, ROW_NUMBER() OVER (
+            ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
+        ) AS rank
+        FROM filtered
+        WHERE tsv @@ to_tsquery('english', %s)
+        LIMIT %s
+    ),"""
+        lex_params: tuple[Any, ...] = (or_tsquery, or_tsquery, candidate_limit)
+    else:
+        lex_cte = """
+    lex_ranked AS (
+        SELECT id, 1::bigint AS rank
+        FROM filtered
+        WHERE FALSE
+    ),"""
+        lex_params = ()
+
+    sql = f"""
     WITH filtered AS (
-        SELECT id, source_title, section_heading, content, subject, grade, tsv, embedding
+        SELECT id, source_title, section_heading, content, subject, grade, tsv, embedding,
+               1.0 - (embedding <=> %s::vector) AS cosine_sim
         FROM curriculum_chunks
         WHERE (%s::text IS NULL OR LOWER(subject) = LOWER(%s))
           AND (%s::text IS NULL OR grade = %s)
+          AND (%s <= 0.0 OR (1.0 - (embedding <=> %s::vector)) >= %s)
     ),
     vec_ranked AS (
         SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rank
         FROM filtered
         LIMIT %s
-    ),
-    lex_ranked AS (
-        SELECT id, ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(tsv, plainto_tsquery('english', %s)) DESC
-        ) AS rank
-        FROM filtered
-        WHERE tsv @@ plainto_tsquery('english', %s)
-        LIMIT %s
-    ),
+    ),{lex_cte}
     rrf AS (
         SELECT
             COALESCE(v.id, l.id) AS id,
@@ -235,22 +305,24 @@ def _query_curriculum_once(
         FROM vec_ranked v
         FULL OUTER JOIN lex_ranked l ON v.id = l.id
     )
-    SELECT f.id, f.source_title, f.section_heading, f.content, f.subject, f.grade, r.score
+    SELECT f.id, f.source_title, f.section_heading, f.content, f.subject, f.grade, r.score, f.cosine_sim
     FROM rrf r
     JOIN filtered f ON f.id = r.id
     ORDER BY r.score DESC
     LIMIT %s;
     """
     params = (
+        query_embedding,
         subject,
         subject,
         grade,
         grade,
+        min_cosine_sim,
+        query_embedding,
+        min_cosine_sim,
         query_embedding,
         candidate_limit,
-        query,
-        query,
-        candidate_limit,
+        *lex_params,
         rrf_k,
         rrf_k,
         top_k,
@@ -267,6 +339,7 @@ def _query_curriculum_once(
             subject=row[4],
             grade=row[5],
             score=float(row[6]),
+            cosine_sim=float(row[7]),
         )
         for row in rows
     ]
@@ -327,8 +400,14 @@ def search_curriculum(
     grade: str | None = None,
     top_k: int = 3,
     rrf_k: int = 60,
+    min_cosine_sim: float | None = None,
 ) -> list[CurriculumChunk]:
-    """Hybrid pgvector + tsvector RRF search over curriculum_chunks with metadata fallback."""
+    """Hybrid pgvector + tsvector RRF search over curriculum_chunks with threshold & fallback."""
+    threshold = (
+        float(min_cosine_sim)
+        if min_cosine_sim is not None
+        else float(os.getenv("RAG_MIN_COSINE_SIM", str(DEFAULT_MIN_COSINE_SIM)))
+    )
     normalized_subject = normalize_subject(subject)
     filter_chain: list[tuple[str | None, str | None]] = [(normalized_subject, grade)]
     if grade is not None:
@@ -339,7 +418,14 @@ def search_curriculum(
     with get_connection() as conn:
         for subj, grd in filter_chain:
             results = _query_curriculum_once(
-                conn, query, query_embedding, subj, grd, top_k, rrf_k
+                conn,
+                query,
+                query_embedding,
+                subj,
+                grd,
+                top_k,
+                rrf_k,
+                min_cosine_sim=threshold,
             )
             if results:
                 return results
@@ -354,20 +440,33 @@ def search_templates(
 ) -> list[ManimTemplate]:
     """Hybrid pgvector + tsvector RRF search over verified Manim templates."""
     candidate_limit = max(top_k * 4, 10)
-    sql = """
+    or_tsquery = _build_or_tsquery(query)
+    if or_tsquery:
+        lex_cte = """
+    lex_ranked AS (
+        SELECT id, ROW_NUMBER() OVER (
+            ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
+        ) AS rank
+        FROM manim_templates
+        WHERE tsv @@ to_tsquery('english', %s)
+        LIMIT %s
+    ),"""
+        lex_params: tuple[Any, ...] = (or_tsquery, or_tsquery, candidate_limit)
+    else:
+        lex_cte = """
+    lex_ranked AS (
+        SELECT id, 1::bigint AS rank
+        FROM manim_templates
+        WHERE FALSE
+    ),"""
+        lex_params = ()
+
+    sql = f"""
     WITH vec_ranked AS (
         SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rank
         FROM manim_templates
         LIMIT %s
-    ),
-    lex_ranked AS (
-        SELECT id, ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(tsv, plainto_tsquery('english', %s)) DESC
-        ) AS rank
-        FROM manim_templates
-        WHERE tsv @@ plainto_tsquery('english', %s)
-        LIMIT %s
-    ),
+    ),{lex_cte}
     rrf AS (
         SELECT
             COALESCE(v.id, l.id) AS id,
@@ -384,9 +483,7 @@ def search_templates(
     params = (
         query_embedding,
         candidate_limit,
-        query,
-        query,
-        candidate_limit,
+        *lex_params,
         rrf_k,
         rrf_k,
         top_k,

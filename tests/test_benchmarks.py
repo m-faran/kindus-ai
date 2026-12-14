@@ -31,7 +31,7 @@ from judge import (
     evaluate_teb_video,
 )
 from layout_guard import build_instrumented_runner, load_layout_report
-from renderer import probe_mp4, render_with_self_healing
+from renderer import RenderResult, probe_mp4, render_with_self_healing
 from schemas import SceneSpec
 from visual_qa import VisualQAResult
 
@@ -551,6 +551,91 @@ class BenchmarkSuiteTests(unittest.TestCase):
             txt = out_md.read_text(encoding="utf-8")
             self.assertIn("Judged: 1/2", txt)
             self.assertIn("Judge Error", txt)
+
+    def test_resolve_judge_config_and_partial_scene_not_success(self) -> None:
+        from benchmark import _render_lesson_video
+        from judge import resolve_judge_config
+        from schemas import LessonPlan
+
+        jcfg = resolve_judge_config()
+        self.assertEqual(jcfg["model"], "gemini-2.5-pro")
+        self.assertFalse(jcfg["cross_family"])
+
+        cross = resolve_judge_config(model="gpt-4o")
+        self.assertTrue(cross["cross_family"])
+
+        plan = LessonPlan(
+            topic="Gamma Decay",
+            target_grade="10",
+            scenes=[
+                SceneSpec(
+                    scene_number=i,
+                    scene_title=f"Scene {i}",
+                    visual_instructions="Draw nucleus and energy transition cleanly.",
+                    caption_summary=f"Step {i} summary",
+                )
+                for i in range(1, 4)
+            ],
+        )
+
+        class FakePlanner:
+            def plan_lesson(self, **kwargs: object) -> LessonPlan:
+                return plan
+
+        class FakeCoder:
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mp4 = tmp_path / "ok.mp4"
+            mp4.write_bytes(b"mp4")
+            side_effects = [
+                RenderResult(
+                    success=True,
+                    topic="s1",
+                    provider="gemini",
+                    model="gemini-3.5-flash-lite",
+                    mp4_path=str(mp4),
+                    attempts=1,
+                    duration_seconds=1.0,
+                ),
+                RenderResult(
+                    success=False,
+                    topic="s2",
+                    provider="gemini",
+                    model="gemini-3.5-flash-lite",
+                    mp4_path=None,
+                    attempts=3,
+                    duration_seconds=2.0,
+                ),
+                RenderResult(
+                    success=True,
+                    topic="s3",
+                    provider="gemini",
+                    model="gemini-3.5-flash-lite",
+                    mp4_path=str(mp4),
+                    attempts=1,
+                    duration_seconds=1.0,
+                ),
+            ]
+            with patch("benchmark.render_with_self_healing", side_effect=side_effects):
+                info = _render_lesson_video(
+                    uid="partial_test",
+                    topic_prompt="Gamma Decay",
+                    subject="physics",
+                    grade="10",
+                    planner=FakePlanner(),
+                    coder=FakeCoder(),
+                    out_dir=tmp_path,
+                    curriculum_ctx=None,
+                    template_ctx=None,
+                    use_rag=False,
+                    enable_tts=False,
+                )
+            self.assertFalse(info["success"])
+            self.assertTrue(info["partial_success"])
+            self.assertEqual(info["scenes_passed"], 2)
+            self.assertEqual(info["scenes_total"], 3)
 
 
 if __name__ == "__main__":

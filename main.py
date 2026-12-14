@@ -219,6 +219,9 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                 )
                 job.scenes[idx].attempts = result.attempts
                 job.scenes[idx].duration_seconds = result.duration_seconds
+                job.scenes[idx].visual_qa_passed = result.visual_qa_passed
+                job.scenes[idx].layout_issues = list(result.layout_issues)
+                job.scenes[idx].used_fallback = result.used_fallback
 
                 if not result.success or not result.mp4_path:
                     err_msg = result.errors[-1] if result.errors else "Scene render failed."
