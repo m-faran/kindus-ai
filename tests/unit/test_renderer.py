@@ -1,0 +1,183 @@
+"""Offline unit tests for renderer self-healing, stderr extraction, and candidate ranking."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from agent import LLMConfig
+from renderer import extract_stderr_tail, render_with_self_healing
+from visual_qa import VisualQAResult
+
+pytestmark = pytest.mark.unit
+
+VALID_SCENE_A = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        self.add(Text("Attempt A"))
+        self.wait(1)
+"""
+
+VALID_SCENE_B = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        self.add(Text("Attempt B"))
+        self.wait(1)
+"""
+
+
+def _write_fake_mp4_in_media(cmd: list[str], report_payload: dict | None = None) -> subprocess.CompletedProcess[str]:
+    media_dir = Path(cmd[cmd.index("--media_dir") + 1])
+    target_script = Path(cmd[-2])
+    target_scene = cmd[-1]
+    out_mp4 = media_dir / "videos" / target_script.stem / "480p15" / f"{target_scene}.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_mp4.write_bytes(f"mp4:{target_scene}".encode("utf-8"))
+    if report_payload is not None and (target_script.parent / "layout_report.json") is not None:
+        (target_script.parent / "layout_report.json").write_text(json.dumps(report_payload), encoding="utf-8")
+    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
+class _StubAgent:
+    def __init__(self, initial: str, repairs: list[str]) -> None:
+        self.config = LLMConfig(provider="gemini", base_url="https://example.invalid", api_key="k", model="coder-m")
+        self.initial = initial
+        self.repairs = list(repairs)
+        self.repair_errors: list[str] = []
+
+    def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
+        return self.initial
+
+    def repair_scene_code(self, topic: str, broken_code: str, error_feedback: str) -> str:
+        self.repair_errors.append(error_feedback)
+        return self.repairs.pop(0) if self.repairs else VALID_SCENE_B
+
+
+def test_extract_stderr_tail_caps_to_last_25_lines() -> None:
+    lines = [f"line-{i}" for i in range(40)]
+    tail = extract_stderr_tail("\n".join(lines), max_lines=25).splitlines()
+    assert len(tail) == 25
+    assert tail[0] == "line-15"
+    assert tail[-1] == "line-39"
+
+
+def test_ast_rejection_skips_manim_then_succeeds_on_repair(tmp_path: Path) -> None:
+    bad_ast = "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): MathTex('x')\n"
+    agent = _StubAgent(bad_ast, [VALID_SCENE_A])
+
+    def _fake_run(cmd, **kwargs):
+        return _write_fake_mp4_in_media(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}})
+
+    with patch("renderer.subprocess.run", side_effect=_fake_run) as mock_run:
+        res = render_with_self_healing(
+            topic="AST test",
+            agent=agent,
+            output_dir=tmp_path,
+            enable_layout_guard=True,
+            enable_visual_qa=False,
+        )
+
+    assert res.success is True
+    assert res.attempts == 2
+    assert mock_run.call_count == 1
+    assert "AST validation failed" in agent.repair_errors[0]
+
+
+def test_runtime_failure_passes_stderr_tail_to_repair(tmp_path: Path) -> None:
+    agent = _StubAgent(VALID_SCENE_A, [VALID_SCENE_B])
+    calls = 0
+
+    def _fake_run(cmd, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            stderr = "\n".join(f"err-{i}" for i in range(40))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr)
+        return _write_fake_mp4_in_media(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}})
+
+    with patch("renderer.subprocess.run", side_effect=_fake_run):
+        res = render_with_self_healing(
+            topic="Runtime fail test",
+            agent=agent,
+            output_dir=tmp_path,
+            enable_layout_guard=True,
+            enable_visual_qa=False,
+        )
+
+    assert res.success is True
+    assert res.attempts == 2
+    assert "err-39" in agent.repair_errors[0]
+    assert "err-0\n" not in agent.repair_errors[0]
+
+
+def test_candidate_ranking_keeps_cleaner_earlier_attempt_when_final_has_layout_error(tmp_path: Path) -> None:
+    agent = _StubAgent(VALID_SCENE_A, [VALID_SCENE_B])
+    reports = [
+        {
+            "checkpoints": 1,
+            "violations": [],
+            "prism_counts": {"overlap": 0, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        },
+        {
+            "checkpoints": 1,
+            "violations": ["Overlapping Text 'X'"],
+            "prism_counts": {"overlap": 1, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        },
+    ]
+    vqa_results = [
+        VisualQAResult(passed=False, issues=["Minor contrast issue"], suggested_fix="Brighten"),
+        VisualQAResult(passed=True, issues=[], suggested_fix=""),
+    ]
+
+    def _fake_run(cmd, **kwargs):
+        return _write_fake_mp4_in_media(cmd, reports.pop(0))
+
+    with (
+        patch("renderer.subprocess.run", side_effect=_fake_run),
+        patch("renderer.inspect_video_keyframes", side_effect=vqa_results),
+    ):
+        res = render_with_self_healing(
+            topic="Rank inversion check",
+            agent=agent,
+            output_dir=tmp_path,
+            max_attempts=2,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+        )
+
+    assert res.success is True
+    assert res.used_fallback is True
+    assert res.layout_issues == []
+    assert "Attempt A" in res.final_code
+
+
+def test_used_fallback_true_when_final_attempt_keeps_vqa_failure(tmp_path: Path) -> None:
+    agent = _StubAgent(VALID_SCENE_A, ["def broken(:"])
+
+    def _fake_run(cmd, **kwargs):
+        return _write_fake_mp4_in_media(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}})
+
+    with (
+        patch("renderer.subprocess.run", side_effect=_fake_run),
+        patch(
+            "renderer.inspect_video_keyframes",
+            return_value=VisualQAResult(passed=False, issues=["Minor margin note"], suggested_fix="Shift"),
+        ),
+    ):
+        res = render_with_self_healing(
+            topic="VQA fallback",
+            agent=agent,
+            output_dir=tmp_path,
+            max_attempts=2,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+        )
+
+    assert res.success is True
+    assert res.used_fallback is True
+    assert res.visual_qa_passed is False

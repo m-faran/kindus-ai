@@ -1,4 +1,4 @@
-"""Pydantic schemas for Phase 3 multi-scene storyboards and FastAPI lesson jobs."""
+"""Pydantic schemas for Kindus storyboards, layout archetypes, and FastAPI lesson jobs."""
 
 from __future__ import annotations
 
@@ -6,10 +6,20 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+VisualArchetype = Literal[
+    "axes_plot",
+    "two_panel_comparison",
+    "process_flow",
+    "energy_stack",
+    "particle_motion",
+    "geometric_diagram",
+]
+
 
 class SceneSpec(BaseModel):
     scene_number: int = Field(ge=1, le=4)
     scene_title: str = Field(min_length=2, max_length=100)
+    visual_archetype: VisualArchetype = Field(default="process_flow")
     visual_instructions: str = Field(min_length=15)
     caption_summary: str = Field(min_length=5, max_length=160)
     narration_script: str = Field(default="", max_length=450)
@@ -40,7 +50,7 @@ class LessonPlan(BaseModel):
 class LessonRequest(BaseModel):
     topic: str = Field(min_length=3, max_length=300)
     subject: str = Field(default="physics", max_length=60)
-    grade: str = Field(default="9", max_length=30)
+    grade: str | None = Field(default=None, max_length=30)
     provider: Literal["groq", "gemini"] | None = None
     model: str | None = None
     enable_tts: bool | None = None
@@ -65,7 +75,7 @@ class LessonStatusResponse(BaseModel):
     job_id: str
     topic: str
     subject: str
-    grade: str
+    grade: str | None = None
     provider: str
     model: str
     planner_model: str | None = None
@@ -75,7 +85,8 @@ class LessonStatusResponse(BaseModel):
     style_guide: StyleGuide | None = None
     scenes: list[SceneProgress] = Field(default_factory=list)
     retrieved_sources: list[str] = Field(default_factory=list)
-    used_templates: list[str] = Field(default_factory=list)
+    used_archetypes: list[str] = Field(default_factory=list)
+    rag_error: str | None = None
     video_url: str | None = None
     video_path: str | None = None
     duration_seconds: float | None = None

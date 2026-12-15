@@ -190,7 +190,15 @@ def _class_tokens(el: ET.Element) -> set[str]:
 
 
 def _clean_ws(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = re.sub(r"\s+([.,;:!?)\]}])", r"\1", cleaned)
+    cleaned = re.sub(r"([(\[{])\s+", r"\1", cleaned)
+    return cleaned
+
+
+def _clean_multiline_math(text: str) -> str:
+    lines = [_clean_ws(line) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 def _mathml_to_text(el: ET.Element) -> str:
@@ -199,10 +207,24 @@ def _mathml_to_text(el: ET.Element) -> str:
     children = list(el)
 
     if tag in ("mi", "mn", "mo", "mtext", "ms"):
-        txt = _clean_ws("".join(el.itertext()))
+        txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
         if tag == "mo" and txt in ("=", "+", "−", "-", "*", "/", "<", ">", "≤", "≥", "≈", "→", "±"):
             return f" {txt} "
         return txt
+
+    if tag == "mtable":
+        rows: list[str] = []
+        for row_el in children:
+            if _local_tag(row_el.tag) == "mtr":
+                cells = [
+                    _mathml_to_text(cell).strip()
+                    for cell in row_el
+                    if _local_tag(cell.tag) in ("mtd", "mlabeledtr") or True
+                ]
+                joined = " ".join(c for c in cells if c)
+                if joined:
+                    rows.append(joined)
+        return "\n".join(rows)
 
     if tag == "mfrac" and len(children) >= 2:
         num = _mathml_to_text(children[0]).strip()
@@ -245,21 +267,64 @@ def _mathml_to_text(el: ET.Element) -> str:
         parts.append(_mathml_to_text(c))
         if c.tail:
             parts.append(c.tail)
-    return _clean_ws("".join(parts))
+    raw = "".join(parts)
+    if "\n" in raw:
+        return _clean_multiline_math(raw)
+    return _clean_ws(raw)
 
 
-def _inline_text(el: ET.Element) -> str:
+def _build_id_map(root: ET.Element) -> dict[str, str]:
+    id_map: dict[str, str] = {}
+    for node in root.iter():
+        nid = node.attrib.get("id", "").strip()
+        if not nid:
+            continue
+        tag = _local_tag(node.tag)
+        label = tag.capitalize()
+        for child in node:
+            if _local_tag(child.tag) == "title":
+                title_txt = re.sub(r"\s+", " ", "".join(child.itertext())).strip()
+                if title_txt:
+                    label = f"{tag.capitalize()} ({title_txt})"
+                break
+        if tag in ("figure", "table", "equation", "example", "section", "note", "exercise"):
+            id_map[nid] = label
+    return id_map
+
+
+def _resolve_link_text(el: ET.Element, id_map: dict[str, str]) -> str:
+    explicit = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+    if explicit:
+        return explicit
+    target = el.attrib.get("target-id", "").strip()
+    if target and target in id_map:
+        return id_map[target]
+    t_low = target.lower()
+    if "fig" in t_low:
+        return "the figure"
+    if "tab" in t_low:
+        return "the table"
+    if "eq" in t_low:
+        return "the equation"
+    if "ex" in t_low:
+        return "the example"
+    return "this section"
+
+
+def _inline_text(el: ET.Element, id_map: dict[str, str] | None = None) -> str:
     """Extract inline text from a CNXML paragraph/item/title while skipping noise tags."""
     tag = _local_tag(el.tag)
     if tag in _SKIP_TAGS:
         return ""
     if tag == "math":
         return _mathml_to_text(el)
+    if tag == "link":
+        return _resolve_link_text(el, id_map or {})
     if tag in ("sup",):
-        inner = _clean_ws("".join(_inline_text(c) for c in el) or (el.text or ""))
+        inner = _clean_ws("".join(_inline_text(c, id_map) for c in el) or (el.text or ""))
         return f"^{inner}" if inner else ""
     if tag in ("sub",):
-        inner = _clean_ws("".join(_inline_text(c) for c in el) or (el.text or ""))
+        inner = _clean_ws("".join(_inline_text(c, id_map) for c in el) or (el.text or ""))
         return f"_{inner}" if inner else ""
 
     parts: list[str] = []
@@ -271,13 +336,40 @@ def _inline_text(el: ET.Element) -> str:
             pass
         elif ctag == "math":
             parts.append(" " + _mathml_to_text(child) + " ")
+        elif ctag == "link":
+            parts.append(" " + _resolve_link_text(child, id_map or {}) + " ")
         elif ctag in ("newline",):
             parts.append(" ")
         else:
-            parts.append(_inline_text(child))
+            parts.append(_inline_text(child, id_map))
         if child.tail:
             parts.append(child.tail)
-    return _clean_ws("".join(parts))
+    raw = "".join(parts)
+    if "\n" in raw:
+        return _clean_multiline_math(raw)
+    return _clean_ws(raw)
+
+
+def _format_table_block(table_el: ET.Element, id_map: dict[str, str]) -> list[str]:
+    blocks: list[str] = []
+    for child in table_el:
+        if _local_tag(child.tag) == "title":
+            title_txt = _inline_text(child, id_map)
+            if title_txt:
+                blocks.append(f"Table: {title_txt}")
+            break
+
+    for node in table_el.iter():
+        if _local_tag(node.tag) == "row":
+            cells = [
+                _inline_text(cell, id_map)
+                for cell in node
+                if _local_tag(cell.tag) == "entry"
+            ]
+            clean_cells = [c for c in cells if c]
+            if clean_cells:
+                blocks.append("| " + " | ".join(clean_cells) + " |")
+    return blocks
 
 
 def _should_skip_element(el: ET.Element) -> bool:
@@ -299,13 +391,18 @@ def _should_skip_element(el: ET.Element) -> bool:
     return False
 
 
-def _collect_blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
+def _collect_blocks(
+    el: ET.Element,
+    out: list[str],
+    depth: int = 0,
+    id_map: dict[str, str] | None = None,
+) -> None:
     if _should_skip_element(el):
         return
 
     tag = _local_tag(el.tag)
     if tag in ("para",):
-        txt = _inline_text(el)
+        txt = _inline_text(el, id_map)
         if txt:
             out.append(txt)
         return
@@ -313,26 +410,29 @@ def _collect_blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
     if tag == "list":
         for item in el:
             if _local_tag(item.tag) == "item":
-                txt = _inline_text(item)
+                txt = _inline_text(item, id_map)
                 if txt:
                     out.append(f"- {txt}")
         return
 
     if tag == "equation":
-        txt = _inline_text(el)
+        txt = _inline_text(el, id_map)
         if txt:
             out.append(f"Equation: {txt}")
+        return
+
+    if tag == "table":
+        table_blocks = _format_table_block(el, id_map or {})
+        out.extend(table_blocks)
         return
 
     if tag == "example":
         ex_blocks: list[str] = []
         for child in el:
-            _collect_blocks(child, ex_blocks, depth + 1)
+            _collect_blocks(child, ex_blocks, depth + 1, id_map)
         if ex_blocks:
-            joined = " ".join(ex_blocks)
-            if len(joined) > 650:
-                joined = joined[:647].rsplit(" ", 1)[0] + "..."
-            out.append(f"Example: {joined}")
+            ex_blocks[0] = f"Example: {ex_blocks[0]}"
+            out.extend(ex_blocks)
         return
 
     if tag in ("section", "note"):
@@ -340,9 +440,9 @@ def _collect_blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
         sec_title = ""
         for child in el:
             if _local_tag(child.tag) == "title" and not sec_title:
-                sec_title = _inline_text(child)
+                sec_title = _inline_text(child, id_map)
             else:
-                _collect_blocks(child, sub_blocks, depth + 1)
+                _collect_blocks(child, sub_blocks, depth + 1, id_map)
         if sub_blocks:
             if sec_title and tag == "section":
                 out.append(f"### {sec_title}")
@@ -354,20 +454,21 @@ def _collect_blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
     for child in el:
         if _local_tag(child.tag) == "title" and depth == 0:
             continue
-        _collect_blocks(child, out, depth)
+        _collect_blocks(child, out, depth, id_map)
 
 
 def parse_cnxml_module(cnxml_path: Path) -> tuple[str, str] | None:
     """Parse a single OpenStax CNXML module into (module_title, clean_markdown_body)."""
     xml_text = cnxml_path.read_text(encoding="utf-8")
     root = ET.fromstring(xml_text)
+    id_map = _build_id_map(root)
 
     title = ""
     content_el: ET.Element | None = None
     for child in root:
         ctag = _local_tag(child.tag)
         if ctag == "title" and not title:
-            title = _inline_text(child)
+            title = _inline_text(child, id_map)
         elif ctag == "content":
             content_el = child
 
@@ -377,7 +478,7 @@ def parse_cnxml_module(cnxml_path: Path) -> tuple[str, str] | None:
         return None
 
     blocks: list[str] = []
-    _collect_blocks(content_el, blocks, depth=0)
+    _collect_blocks(content_el, blocks, depth=0, id_map=id_map)
     body = "\n\n".join(b for b in blocks if b.strip()).strip()
     if len(body) < 120:
         return None

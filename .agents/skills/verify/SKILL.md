@@ -11,9 +11,9 @@ Drive the real Kindus application stack without touching the development databas
 
 - **Primary surface:** FastAPI REST API (`main.py` via Uvicorn): `GET /health`, `POST /lessons`, `GET /lessons`, `GET /lessons/{job_id}`, `GET /videos/{job_id}.mp4`, and `/docs` / `/openapi.json`.
 - **Secondary CLI surfaces:**
-  - `ingest.py` — OpenStax Markdown chunking, AST template validation, and `fastembed` (`BAAI/bge-base-en-v1.5`) Postgres ingestion.
-  - `renderer.py` — Single-scene self-healing Manim Community (`854x480 @ 15fps`) CLI renderer with `validator.py` and `layout_guard.py`.
-  - `tts.py` + `video_stitcher.py` — Local Kokoro ONNX (`24 kHz`) speech synthesis and FFmpeg `tpad`/`apad` zero-drift audio/video muxing and stitching.
+  - `ingest.py` — OpenStax token-bounded Markdown chunking, stale-row pruning, and `fastembed` (`BAAI/bge-base-en-v1.5`) Postgres ingestion.
+  - `renderer.py` — Single-scene self-healing Manim Community (`854x480 @ 15fps`) CLI renderer with `manim_layout.py`, `validator.py`, and `layout_guard.py`.
+  - `tts.py` + `video_stitcher.py` + `lesson_runner.py` — Local Kokoro ONNX (`24 kHz`) speech synthesis and FFmpeg `tpad`/`apad` zero-drift audio/video muxing and stitching.
   - `fetch_openstax.py`, `eval.py`, `benchmark.py` — OpenStax CNXML-to-Markdown conversion and STEM video/RAG benchmark suites.
 - **Side-by-side isolation:** Each `control-kindus launch` creates:
   - A disposable PostgreSQL database `kindus_verify_<run_id>` (with `pgvector`).
@@ -30,9 +30,9 @@ Start an isolated verification instance from an empty disposable Postgres databa
 ```
 
 Seed modes (`--seed`):
-- `fixture` (default): initializes schema via `ingest.py` and embeds the 3 deterministic Markdown fixtures in `.agents/skills/verify/fixtures/curriculum/` (`6` chunks across Physics Grades 9–10 and Math Grade 11) plus all `25` AST-verified Manim templates. Ready in ~3–5 seconds offline.
-- `clone`: initializes schema and copies `curriculum_chunks` (`6,607` OpenStax chunks) and `manim_templates` (`25`) from the local dev database via `pg_dump`/`psql`, leaving `jobs` empty.
-- `empty`: initializes empty `curriculum_chunks`, `manim_templates`, and `jobs` tables only (`db.init_db()`).
+- `fixture` (default): initializes schema via `ingest.py` and embeds the 3 deterministic Markdown fixtures in `.agents/skills/verify/fixtures/curriculum/` (`6` chunks across Physics Grades 9–10 and Math Grade 11). Ready in ~3–5 seconds offline.
+- `clone`: initializes schema and copies `curriculum_chunks` and `rag_metadata` from the local dev database via `pg_dump`/`psql`, leaving `jobs` empty.
+- `empty`: initializes empty `curriculum_chunks`, `rag_metadata`, and `jobs` tables only (`db.init_db()`).
 
 Ready means:
 1. `ingest.py` / `init_db()` completed cleanly and the disposable Postgres tables are populated.
@@ -50,7 +50,7 @@ Doctor verifies:
 - Tracked PID is alive and `/proc/<pid>/cmdline` owns `uvicorn main:app` on the recorded `--port`.
 - `GET /health` returns HTTP `200` `{"status": "ok"}`.
 - `GET /openapi.json` returns HTTP `200` with title `Kindus API` and expected lesson/video routes.
-- Disposable Postgres DB `kindus_verify_<run_id>` has `vector` extension installed and reports row counts for `curriculum_chunks`, `manim_templates`, and `jobs`.
+- Disposable Postgres DB `kindus_verify_<run_id>` has `vector` extension installed and reports row counts for `curriculum_chunks` and `jobs`, plus `embedding_signature` from `rag_metadata`.
 - `git` HEAD matches the SHA recorded at `launch`.
 - `ffmpeg`, `ffprobe`, `manim` are runnable, and reports `tts_available`, active `embedding_provider`/`embedding_model`, and boolean presence of `GEMINI_API_KEY` and `GROQ_API_KEY` (never values).
 
@@ -59,8 +59,8 @@ Doctor verifies:
 Read [features/README.md](./features/README.md) and follow the matching feature recipe:
 
 - [Lesson Generation & Video API](./features/lesson-api.md) — `control-kindus api` and `control-kindus poll-lesson` for `POST /lessons`, `GET /lessons/{job_id}`, `GET /videos/{job_id}.mp4`, error codes, and Postgres `jobs` persistence.
-- [Curriculum Ingestion & Hybrid RAG](./features/rag-pipeline.md) — `control-kindus ingest`, `control-kindus db-query`, and `control-kindus rag-search` for incremental SHA-256 skipping, `--force`, template AST validation, subject alias normalization, and grade fallback.
-- [Single-Scene Self-Healing Render CLI](./features/single-scene-render.md) — Direct `renderer.py` CLI invocation, `validator.py` AST guardrails, `layout_guard.py` bounds/overlap checks, and `control-kindus probe-media`.
+- [Curriculum Ingestion & Hybrid RAG](./features/rag-pipeline.md) — `control-kindus ingest`, `control-kindus db-query`, and `control-kindus rag-search` for incremental SHA-256 skipping, stale-row pruning, `--force`, token-bounded chunking, subject alias normalization, and grade fallback.
+- [Single-Scene Self-Healing Render CLI](./features/single-scene-render.md) — Direct `renderer.py` CLI invocation, `manim_layout.py` deterministic builders, `templates/layout_skeletons.py` archetypes, `validator.py` AST guardrails, `layout_guard.py` bounds/overlap checks, and `control-kindus probe-media`.
 - [Voiceover TTS & Audio-Video Stitching](./features/tts-and-stitching.md) — `control-kindus tts-stitch` and `control-kindus probe-media` for Kokoro ONNX speech normalization and FFmpeg `tpad`/`apad` + `yuv420p` + `aac` stitching.
 - [OpenStax Conversion & Benchmark Suites](./features/openstax-and-benchmarks.md) — `fetch_openstax.py`, `benchmark.py --suite rag_retrieval`, and `eval.py`.
 
@@ -107,8 +107,8 @@ Subcommands:
 - `status`
 - `api <METHOD> <PATH> [--json BODY] [--out FILE] [--expect-status CODE] [--save-evidence NAME] [--run-id ID]`
 - `poll-lesson <JOB_ID> [--timeout 300] [--interval 3] [--save-evidence NAME] [--run-id ID]`
-- `db-query [--table summary|jobs|curriculum_chunks|manim_templates] [--job-id ID] [--limit 20] [--save-evidence NAME] [--run-id ID]`
-- `rag-search --kind curriculum|templates --query TEXT [--subject S] [--grade G] [--top-k 3] [--save-evidence NAME] [--run-id ID]`
+- `db-query [--table summary|jobs|curriculum_chunks] [--job-id ID] [--limit 20] [--save-evidence NAME] [--run-id ID]`
+- `rag-search [--kind curriculum] --query TEXT [--subject S] [--grade G] [--top-k 3] [--save-evidence NAME] [--run-id ID]`
 - `ingest [--curriculum-dir PATH] [--force] [--batch-size 128] [--save-evidence NAME] [--run-id ID]`
 - `probe-media <FILE_PATH> [--save-evidence NAME] [--run-id ID]`
 - `tts-stitch --text TEXT [--voice VOICE] [--save-evidence NAME] [--run-id ID]`

@@ -1,1 +1,1 @@
-"""Verified zero-LaTeX Manim templates for Phase 4 Template RAG."""
+"""Deterministic Manim layout skeletons for Stage B code generation."""

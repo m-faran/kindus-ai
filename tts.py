@@ -37,8 +37,41 @@ def is_tts_available() -> bool:
 
 
 def clean_narration_for_speech(text: str) -> str:
-    """Convert Unicode math symbols and trig shorthand into natural spoken English."""
+    """Convert Unicode math, trig, and chemistry notation into natural spoken English."""
     cleaned = text.strip()
+    has_chem_notation = any(
+        ch in cleaned for ch in ("⁺", "⁻", "₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉")
+    )
+
+    # Expand trig powers and functions before replacing superscripts/symbols.
+    cleaned = re.sub(r"\bsin²\s*\(", "sine squared of (", cleaned)
+    cleaned = re.sub(r"\bcos²\s*\(", "cosine squared of (", cleaned)
+    cleaned = re.sub(r"\btan²\s*\(", "tangent squared of (", cleaned)
+    cleaned = re.sub(r"\bsin³\s*\(", "sine cubed of (", cleaned)
+    cleaned = re.sub(r"\bcos³\s*\(", "cosine cubed of (", cleaned)
+    cleaned = re.sub(r"\btan³\s*\(", "tangent cubed of (", cleaned)
+    cleaned = re.sub(r"\bsin\s*\(", "sine of (", cleaned)
+    cleaned = re.sub(r"\bcos\s*\(", "cosine of (", cleaned)
+    cleaned = re.sub(r"\btan\s*\(", "tangent of (", cleaned)
+
+    # Speak chemical ion charges and electrons cleanly before generic powers.
+    cleaned = re.sub(r"(?<![A-Za-z])e⁻", " electron", cleaned)
+    cleaned = re.sub(r"([A-Z][A-Za-z₀-₉]*)²⁺", r"\1 two plus", cleaned)
+    cleaned = re.sub(r"([A-Z][A-Za-z₀-₉]*)³⁺", r"\1 three plus", cleaned)
+    cleaned = re.sub(r"([A-Z][A-Za-z₀-₉]*)²⁻", r"\1 two minus", cleaned)
+    cleaned = re.sub(r"([A-Z][A-Za-z₀-₉]*)³⁻", r"\1 three minus", cleaned)
+    cleaned = re.sub(r"([A-Z][A-Za-z₀-₉]*)⁺", r"\1 plus", cleaned)
+    cleaned = re.sub(r"([A-Z][A-Za-z₀-₉]*)⁻", r"\1 minus", cleaned)
+
+    # Speak chemical arrows as "yields" when ionic charges or subscripts appear.
+    if has_chem_notation:
+        cleaned = cleaned.replace("→", " yields ")
+    else:
+        cleaned = cleaned.replace("→", " approaches ")
+
+    sub_digits = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+    cleaned = re.sub(r"([A-Za-z\)])([₀-₉]+)", lambda m: f"{m.group(1)} {m.group(2).translate(sub_digits)}", cleaned)
+
     replacements = (
         ("²", " squared"),
         ("³", " cubed"),
@@ -46,7 +79,9 @@ def clean_narration_for_speech(text: str) -> str:
         ("π", " pi "),
         ("ω", " omega "),
         ("Δ", " delta "),
-        ("→", " approaches "),
+        ("α", " alpha "),
+        ("β", " beta "),
+        ("γ", " gamma "),
         ("−", " minus "),
         ("×", " times "),
         ("÷", " divided by "),
@@ -59,9 +94,8 @@ def clean_narration_for_speech(text: str) -> str:
     for src, dst in replacements:
         cleaned = cleaned.replace(src, dst)
 
-    cleaned = re.sub(r"\bsin\s*\(", "sine of (", cleaned)
-    cleaned = re.sub(r"\bcos\s*\(", "cosine of (", cleaned)
-    cleaned = re.sub(r"\btan\s*\(", "tangent of (", cleaned)
+    cleaned = re.sub(r"\(\s+", "(", cleaned)
+    cleaned = re.sub(r"\s+\)", ")", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 

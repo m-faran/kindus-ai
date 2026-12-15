@@ -4,7 +4,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- Launch an isolated Kindus instance with `".agents/skills/verify/scripts/control-kindus" launch` (default `--seed fixture` creates a disposable `kindus_verify_<run_id>` Postgres database, seeds 6 curriculum chunks and 25 Manim templates, and starts Uvicorn on an isolated `127.0.0.1:<port>` with its own working directory).
+- Launch an isolated Kindus instance with `".agents/skills/verify/scripts/control-kindus" launch` (default `--seed fixture` creates a disposable `kindus_verify_<run_id>` Postgres database, seeds 6 curriculum chunks, and starts Uvicorn on an isolated `127.0.0.1:<port>` with its own working directory).
 - Run `".agents/skills/verify/scripts/control-kindus" doctor` and require `"ok": true`, process ownership, `GET /health` HTTP `200`, `pgvector` availability, `ffmpeg`/`ffprobe`/`manim` availability, and seeded table counts.
 - Never drive a server on port `8000` or the development `kindus` database unless it was started by the active verification run.
 - Use `--run-id <id>` or `KINDUS_VERIFY_RUN_ID=<id>` when running concurrent verification sessions.
@@ -39,7 +39,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 ## Features
 
 - [Lesson Generation & Video API](./lesson-api.md) covers `POST /lessons`, background storyboard/render/stitch polling, Postgres job persistence, MP4 delivery, and validation errors.
-- [Curriculum Ingestion & Hybrid RAG](./rag-pipeline.md) covers `ingest.py` incremental hashing, template AST checks, subject alias normalization, grade fallback, and hybrid RRF retrieval.
-- [Single-Scene Self-Healing Render CLI](./single-scene-render.md) covers `renderer.py` single-scene generation, AST zero-LaTeX guardrails, layout bounds checks, and `ffprobe` validation.
+- [Curriculum Ingestion & Hybrid RAG](./rag-pipeline.md) covers `ingest.py` incremental hashing, stale-row pruning, BGE token-bounded chunking, subject alias normalization, grade fallback, and hybrid RRF retrieval.
+- [Single-Scene Self-Healing Render CLI](./single-scene-render.md) covers `renderer.py` single-scene generation, `manim_layout.py`, 6 `VisualArchetype` skeletons, AST zero-LaTeX guardrails, layout bounds checks, and `ffprobe` validation.
 - [Voiceover TTS & Audio-Video Stitching](./tts-and-stitching.md) covers Kokoro ONNX speech normalization/synthesis and FFmpeg `tpad`/`apad` zero-drift muxing and concatenation.
 - [OpenStax Conversion & Benchmark Suites](./openstax-and-benchmarks.md) covers `fetch_openstax.py` CNXML conversion, offline RAG retrieval benchmarking, and STEM evaluation harnesses.

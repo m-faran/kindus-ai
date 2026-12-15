@@ -132,16 +132,36 @@ def render_with_self_healing(
 
     errors: list[str] = []
     layout_issues: list[str] = []
-    prism_counts: dict[str, int] = {"overlap": 0, "out_of_bounds": 0, "leakage": 0}
+    prism_counts: dict[str, int] = {
+        "overlap": 0,
+        "out_of_bounds": 0,
+        "leakage": 0,
+        "occlusion": 0,
+        "shape_overlap": 0,
+    }
     visual_qa_passed: bool | None = None
     code = ""
     last_error = ""
     best_candidate: dict[str, Any] | None = None
 
+    def _compute_rank(
+        issues: list[str],
+        counts: dict[str, int],
+        vqa_ok: bool | None,
+    ) -> tuple[int, int, int, int]:
+        layout_pen = 1 if issues else 0
+        if not enable_visual_qa or vqa_ok is True:
+            vqa_pen = 0
+        elif vqa_ok is False:
+            vqa_pen = 2
+        else:
+            vqa_pen = 1
+        return (layout_pen, vqa_pen, len(issues), sum(counts.values()))
+
     with tempfile.TemporaryDirectory(prefix="kindus_best_") as best_dir:
         best_mp4_path = Path(best_dir) / "best.mp4"
 
-        def _record_candidate(rank: tuple[int, int, int], mp4_src: Path, attempt_num: int) -> None:
+        def _record_candidate(rank: tuple[int, int, int, int], mp4_src: Path, attempt_num: int) -> None:
             nonlocal best_candidate
             if best_candidate is None or rank < best_candidate["rank"]:
                 shutil.copy2(mp4_src, best_mp4_path)
@@ -209,6 +229,10 @@ def render_with_self_healing(
                     str(target_script),
                     target_scene,
                 ]
+                repo_root = str(Path(__file__).resolve().parent)
+                run_env = os.environ.copy()
+                existing_pp = run_env.get("PYTHONPATH", "")
+                run_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
                 try:
                     proc = subprocess.run(
                         cmd,
@@ -216,6 +240,7 @@ def render_with_self_healing(
                         text=True,
                         timeout=timeout_seconds,
                         check=False,
+                        env=run_env,
                     )
                 except subprocess.TimeoutExpired:
                     last_error = (
@@ -254,7 +279,7 @@ def render_with_self_healing(
                     if layout_issues and attempt < max_attempts:
                         visual_qa_passed = None
                         _record_candidate(
-                            (1, len(layout_issues), sum(prism_counts.values())),
+                            _compute_rank(layout_issues, prism_counts, None),
                             rendered_mp4,
                             attempt,
                         )
@@ -268,8 +293,7 @@ def render_with_self_healing(
                 if enable_visual_qa:
                     qa_res = inspect_video_keyframes(rendered_mp4, topic=topic)
                     visual_qa_passed = qa_res.passed
-                    vqa_pen = 0 if qa_res.passed else 1
-                    candidate_rank = (vqa_pen, len(layout_issues), sum(prism_counts.values()))
+                    candidate_rank = _compute_rank(layout_issues, prism_counts, visual_qa_passed)
                     if not qa_res.passed and attempt < max_attempts:
                         _record_candidate(candidate_rank, rendered_mp4, attempt)
                         issues_txt = "\n".join(f"- {issue}" for issue in qa_res.issues) or "- Visual layout defect detected."
@@ -279,7 +303,7 @@ def render_with_self_healing(
                         continue
                 else:
                     visual_qa_passed = None
-                    candidate_rank = (0, len(layout_issues), sum(prism_counts.values()))
+                    candidate_rank = _compute_rank(layout_issues, prism_counts, None)
 
                 if best_candidate is not None and best_candidate["rank"] < candidate_rank:
                     final_mp4 = (output_dir / f"{slug}.mp4").resolve()

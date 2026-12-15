@@ -20,17 +20,22 @@ def build_instrumented_runner(
     """Generate a temporary Manim runner enforcing theme defaults and Text bounds/overlap checks."""
     script_literal = repr(str(scene_script_path.resolve()))
     report_literal = repr(str(report_path.resolve()))
+    repo_root_literal = repr(str(Path(__file__).resolve().parent))
     bg_literal = repr(background_color)
     font_literal = repr(font_family)
     badge_literal = repr(scene_badge)
 
     return f'''import importlib.util
 import json
+import sys
 from pathlib import Path
+if {repo_root_literal} not in sys.path:
+    sys.path.insert(0, {repo_root_literal})
 from manim import (
     Arc,
     Arrow,
     Circle,
+    CurvedArrow,
     DashedLine,
     Dot,
     DoubleArrow,
@@ -38,6 +43,7 @@ from manim import (
     GRAY_B,
     Line,
     MarkupText,
+    ParametricFunction,
     Polygon,
     Rectangle,
     RoundedRectangle,
@@ -66,7 +72,19 @@ _SCENE_BADGE = {badge_literal}
 _CONTAINER_TYPES = (Rectangle, Square, RoundedRectangle, SurroundingRectangle)
 _TEXT_TYPES = (Text, MarkupText)
 _LINE_TYPES = (Arrow, DoubleArrow, Vector, Line, DashedLine)
+_CURVE_TYPES = (CurvedArrow, ParametricFunction)
 _SHAPE_RIM_TYPES = (Circle, Ellipse, Dot, Arc, Polygon)
+
+
+def _curve_intersects_rect(mob, rx0, ry0, rx1, ry1, steps=16):
+    try:
+        pts = [mob.point_from_proportion(i / float(steps)) for i in range(steps + 1)]
+    except Exception:
+        return False
+    for idx in range(len(pts) - 1):
+        if _segment_intersects_rect(pts[idx], pts[idx + 1], rx0, ry0, rx1, ry1):
+            return True
+    return False
 
 
 def _segment_intersects_rect(p0, p1, rx0, ry0, rx1, ry1):
@@ -110,10 +128,12 @@ def _collect_scene_items(mob, text_out, geom_out, counter):
         counter[0] += 1
         geom_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
         return
-    if isinstance(mob, _CONTAINER_TYPES) or isinstance(mob, _SHAPE_RIM_TYPES):
+    if isinstance(mob, _CONTAINER_TYPES) or isinstance(mob, _SHAPE_RIM_TYPES) or isinstance(mob, _CURVE_TYPES):
         idx = counter[0]
         counter[0] += 1
         geom_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
+        if isinstance(mob, CurvedArrow):
+            return
     elif isinstance(mob, VMobject) and not getattr(mob, "submobjects", []):
         idx = counter[0]
         counter[0] += 1
@@ -268,7 +288,14 @@ class GuardedGeneratedScene(_UserScene):
                         )
                         continue
 
-                if isinstance(g, _LINE_TYPES):
+                if isinstance(g, _CURVE_TYPES):
+                    if _curve_intersects_rect(g, x0 - 0.04, y0 - 0.04, x1 + 0.04, y1 + 0.04):
+                        self._prism_counts["shape_overlap"] += 1
+                        self._layout_violations.append(
+                            f"Geometry collision at {{label}}: {{type(g).__name__}} intersects Text {{snippet}} "
+                            f"(reposition curve/arrow or move label away)."
+                        )
+                elif isinstance(g, _LINE_TYPES):
                     try:
                         p0 = g.get_start()
                         p1 = g.get_end()

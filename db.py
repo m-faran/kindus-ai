@@ -11,11 +11,15 @@ import psycopg
 from pgvector.psycopg import register_vector
 from pydantic import BaseModel
 
-from embeddings import EMBEDDING_DIM
+from embeddings import EMBEDDING_DIM, get_embedding_signature, resolve_embedding_config
 from schemas import LessonStatusResponse, SceneProgress, StyleGuide
 
 DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@localhost:5432/kindus"
 DEFAULT_MIN_COSINE_SIM = 0.70
+PROVIDER_DEFAULT_MIN_COSINE_SIM: dict[str, float] = {
+    "local": 0.70,
+    "gemini": 0.55,
+}
 
 _TSQUERY_STOPWORDS = frozenset(
     {
@@ -33,8 +37,6 @@ _TSQUERY_STOPWORDS = frozenset(
         "explain",
         "show",
         "visualize",
-        "method",
-        "removal",
         "about",
         "between",
         "using",
@@ -55,8 +57,7 @@ _TSQUERY_STOPWORDS = frozenset(
 )
 
 
-def _build_or_tsquery(query: str, max_terms: int = 12) -> str:
-    """Build a Postgres OR-joined tsquery string from meaningful alphanumeric tokens."""
+def _extract_query_tokens(query: str, max_terms: int = 12) -> list[str]:
     tokens = re.findall(r"[a-z0-9]+", query.lower())
     seen: list[str] = []
     for tok in tokens:
@@ -66,7 +67,17 @@ def _build_or_tsquery(query: str, max_terms: int = 12) -> str:
             seen.append(tok)
         if len(seen) >= max_terms:
             break
-    return " | ".join(seen)
+    return seen
+
+
+def _build_or_tsquery(query: str, max_terms: int = 12) -> str:
+    """Build a Postgres OR-joined tsquery string from meaningful alphanumeric tokens."""
+    return " | ".join(_extract_query_tokens(query, max_terms=max_terms))
+
+
+def _build_and_tsquery(query: str, max_terms: int = 8) -> str:
+    """Build a Postgres AND-joined tsquery string from meaningful alphanumeric tokens."""
+    return " & ".join(_extract_query_tokens(query, max_terms=max_terms))
 
 
 class CurriculumChunk(BaseModel):
@@ -78,15 +89,6 @@ class CurriculumChunk(BaseModel):
     grade: str
     score: float = 0.0
     cosine_sim: float = 0.0
-
-
-class ManimTemplate(BaseModel):
-    id: int
-    name: str
-    category: str
-    description: str
-    code: str
-    score: float = 0.0
 
 
 def get_database_url() -> str:
@@ -128,31 +130,11 @@ def init_db() -> None:
     CREATE INDEX IF NOT EXISTS idx_curriculum_subject_grade
         ON curriculum_chunks (subject, grade);
 
-    CREATE TABLE IF NOT EXISTS manim_templates (
-        id SERIAL PRIMARY KEY,
-        name TEXT UNIQUE NOT NULL,
-        category TEXT NOT NULL,
-        description TEXT NOT NULL,
-        code TEXT NOT NULL,
-        tsv tsvector GENERATED ALWAYS AS (
-            to_tsvector(
-                'english',
-                coalesce(name, '') || ' ' || coalesce(category, '') || ' ' || coalesce(description, '')
-            )
-        ) STORED,
-        embedding vector({EMBEDDING_DIM}) NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_templates_tsv
-        ON manim_templates USING GIN (tsv);
-    CREATE INDEX IF NOT EXISTS idx_templates_embedding_hnsw
-        ON manim_templates USING hnsw (embedding vector_cosine_ops);
-
     CREATE TABLE IF NOT EXISTS jobs (
         job_id TEXT PRIMARY KEY,
         topic TEXT NOT NULL,
         subject TEXT NOT NULL,
-        grade TEXT NOT NULL,
+        grade TEXT,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
         planner_model TEXT,
@@ -162,7 +144,8 @@ def init_db() -> None:
         style_guide JSONB,
         scenes JSONB NOT NULL DEFAULT '[]'::jsonb,
         retrieved_sources JSONB NOT NULL DEFAULT '[]'::jsonb,
-        used_templates JSONB NOT NULL DEFAULT '[]'::jsonb,
+        used_archetypes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        rag_error TEXT,
         video_url TEXT,
         video_path TEXT,
         duration_seconds DOUBLE PRECISION,
@@ -171,6 +154,15 @@ def init_db() -> None:
 
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS planner_model TEXT;
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS style_guide JSONB;
+    ALTER TABLE jobs ADD COLUMN IF NOT EXISTS used_archetypes JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE jobs ADD COLUMN IF NOT EXISTS rag_error TEXT;
+    ALTER TABLE jobs ALTER COLUMN grade DROP NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS rag_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     """
     with psycopg.connect(get_database_url()) as conn:
         with conn.cursor() as cur:
@@ -190,8 +182,11 @@ def get_existing_curriculum_hashes() -> dict[tuple[str, str, str], str]:
     return {(str(r[0]), str(r[1]), str(r[2])): str(r[3]) for r in rows}
 
 
-def upsert_curriculum_chunks(chunks: list[dict[str, Any]]) -> int:
-    """Upsert embedded curriculum chunks into PostgreSQL."""
+def upsert_curriculum_chunks(
+    chunks: list[dict[str, Any]],
+    conn: psycopg.Connection[Any] | None = None,
+) -> int:
+    """Upsert embedded curriculum chunks into PostgreSQL in a single batched round-trip."""
     if not chunks:
         return 0
     sql = """
@@ -203,53 +198,237 @@ def upsert_curriculum_chunks(chunks: list[dict[str, Any]]) -> int:
         content_hash = EXCLUDED.content_hash,
         embedding = EXCLUDED.embedding;
     """
-    with get_connection() as conn:
+    rows = [
+        (
+            item["source_title"],
+            item["section_heading"],
+            item["content"],
+            item["subject"],
+            item["grade"],
+            item.get("content_hash"),
+            item["embedding"],
+        )
+        for item in chunks
+    ]
+    if conn is not None:
         with conn.cursor() as cur:
-            for item in chunks:
-                cur.execute(
-                    sql,
-                    (
-                        item["source_title"],
-                        item["section_heading"],
-                        item["content"],
-                        item["subject"],
-                        item["grade"],
-                        item.get("content_hash"),
-                        item["embedding"],
-                    ),
-                )
+            cur.executemany(sql, rows)
         conn.commit()
+        return len(chunks)
+
+    with get_connection() as own_conn:
+        with own_conn.cursor() as cur:
+            cur.executemany(sql, rows)
+        own_conn.commit()
     return len(chunks)
 
 
-def upsert_manim_templates(templates: list[dict[str, Any]]) -> int:
-    """Upsert embedded verified Manim templates into PostgreSQL."""
-    if not templates:
-        return 0
+def prune_stale_curriculum_chunks(
+    valid_keys: set[tuple[str, str, str]],
+    conn: psycopg.Connection[Any] | None = None,
+) -> int:
+    """Delete orphaned rows whose (source_title, section_heading, grade) keys no longer exist on disk."""
+    def _prune(active_conn: psycopg.Connection[Any]) -> int:
+        with active_conn.cursor() as cur:
+            cur.execute("SELECT id, source_title, section_heading, grade FROM curriculum_chunks;")
+            existing = cur.fetchall()
+            stale_ids = [
+                int(row[0])
+                for row in existing
+                if (str(row[1]), str(row[2]), str(row[3])) not in valid_keys
+            ]
+            if stale_ids:
+                cur.execute("DELETE FROM curriculum_chunks WHERE id = ANY(%s);", (stale_ids,))
+        active_conn.commit()
+        return len(stale_ids)
+
+    if conn is not None:
+        return _prune(conn)
+    with get_connection() as own_conn:
+        return _prune(own_conn)
+
+
+def set_rag_metadata(key: str, value: str, conn: psycopg.Connection[Any] | None = None) -> None:
+    """Persist metadata such as the active embedding space signature."""
     sql = """
-    INSERT INTO manim_templates (name, category, description, code, embedding)
-    VALUES (%s, %s, %s, %s, %s::vector)
-    ON CONFLICT (name) DO UPDATE SET
-        category = EXCLUDED.category,
-        description = EXCLUDED.description,
-        code = EXCLUDED.code,
-        embedding = EXCLUDED.embedding;
+    INSERT INTO rag_metadata (key, value, updated_at)
+    VALUES (%s, %s, NOW())
+    ON CONFLICT (key) DO UPDATE SET
+        value = EXCLUDED.value,
+        updated_at = NOW();
     """
-    with get_connection() as conn:
+    if conn is not None:
         with conn.cursor() as cur:
-            for item in templates:
-                cur.execute(
-                    sql,
-                    (
-                        item["name"],
-                        item["category"],
-                        item["description"],
-                        item["code"],
-                        item["embedding"],
-                    ),
-                )
-        conn.commit()
-    return len(templates)
+            cur.execute(sql, (key, value))
+        return
+    with get_connection() as own_conn:
+        with own_conn.cursor() as cur:
+            cur.execute(sql, (key, value))
+        own_conn.commit()
+
+
+def get_rag_metadata(key: str, conn: psycopg.Connection[Any] | None = None) -> str | None:
+    """Read a metadata value from rag_metadata, returning None if absent."""
+    sql = "SELECT value FROM rag_metadata WHERE key = %s;"
+    if conn is not None:
+        with conn.cursor() as cur:
+            cur.execute(sql, (key,))
+            row = cur.fetchone()
+        return str(row[0]) if row else None
+    with get_connection() as own_conn:
+        with own_conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.rag_metadata');")
+            exists_row = cur.fetchone()
+            if not exists_row or exists_row[0] is None:
+                return None
+            cur.execute(sql, (key,))
+            row = cur.fetchone()
+    return str(row[0]) if row else None
+
+
+def resolve_default_min_cosine_sim() -> float:
+    env_val = os.getenv("RAG_MIN_COSINE_SIM", "").strip()
+    if env_val:
+        return float(env_val)
+    try:
+        provider = resolve_embedding_config().provider
+        return PROVIDER_DEFAULT_MIN_COSINE_SIM.get(provider, DEFAULT_MIN_COSINE_SIM)
+    except Exception:  # noqa: BLE001
+        return DEFAULT_MIN_COSINE_SIM
+
+
+def _build_curriculum_where(
+    subject: str | None,
+    grade: str | None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if subject is not None:
+        clauses.append("subject = %s")
+        params.append(subject)
+    if grade is not None:
+        clauses.append("grade = %s")
+        params.append(grade)
+    if not clauses:
+        return "", []
+    return "WHERE " + " AND ".join(clauses), params
+
+
+def _build_curriculum_search_sql(
+    query: str,
+    query_embedding: list[float],
+    subject: str | None,
+    grade: str | None,
+    top_k: int = 3,
+    rrf_k: int = 60,
+    min_cosine_sim: float = DEFAULT_MIN_COSINE_SIM,
+) -> tuple[str, tuple[Any, ...]]:
+    candidate_limit = max(top_k * 10, 40)
+    where_sql, where_params = _build_curriculum_where(subject, grade)
+    and_tsquery = _build_and_tsquery(query)
+    or_tsquery = _build_or_tsquery(query)
+    lex_join_prefix = f"{where_sql} AND" if where_sql else "WHERE"
+    rescue_floor = max(0.0, min_cosine_sim - 0.06) if min_cosine_sim > 0.0 else 0.0
+
+    params: list[Any] = [query_embedding, *where_params, query_embedding, candidate_limit]
+    if and_tsquery:
+        lex_and_sql = f"""
+    lex_and AS (
+        SELECT id, ROW_NUMBER() OVER (
+            ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
+        ) AS rank
+        FROM curriculum_chunks
+        {lex_join_prefix} tsv @@ to_tsquery('english', %s)
+        ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
+        LIMIT %s
+    ),"""
+        params.extend([and_tsquery, *where_params, and_tsquery, and_tsquery, candidate_limit])
+    else:
+        lex_and_sql = """
+    lex_and AS (
+        SELECT id, 1::bigint AS rank
+        FROM curriculum_chunks
+        WHERE FALSE
+    ),"""
+
+    if or_tsquery:
+        lex_or_sql = f"""
+    lex_or AS (
+        SELECT id, ROW_NUMBER() OVER (
+            ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
+        ) AS rank
+        FROM curriculum_chunks
+        {lex_join_prefix} NOT EXISTS (SELECT 1 FROM lex_and)
+          AND tsv @@ to_tsquery('english', %s)
+        ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
+        LIMIT %s
+    ),"""
+        params.extend([or_tsquery, *where_params, or_tsquery, or_tsquery, candidate_limit])
+    else:
+        lex_or_sql = """
+    lex_or AS (
+        SELECT id, 1::bigint AS rank
+        FROM curriculum_chunks
+        WHERE FALSE
+    ),"""
+
+    sql = f"""
+    WITH vec_ranked AS (
+        SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rank
+        FROM curriculum_chunks
+        {where_sql}
+        ORDER BY embedding <=> %s::vector ASC
+        LIMIT %s
+    ),{lex_and_sql}{lex_or_sql}
+    lex_ranked AS (
+        SELECT id, rank, TRUE AS from_and FROM lex_and
+        UNION ALL
+        SELECT id, rank, FALSE AS from_and FROM lex_or
+    ),
+    rrf AS (
+        SELECT
+            COALESCE(v.id, l.id) AS id,
+            COALESCE(1.0 / (%s + v.rank), 0.0) + COALESCE(1.0 / (%s + l.rank), 0.0) AS score,
+            l.rank AS lex_rank,
+            COALESCE(l.from_and, FALSE) AS from_and
+        FROM vec_ranked v
+        FULL OUTER JOIN lex_ranked l ON v.id = l.id
+    ),
+    scored AS (
+        SELECT
+            c.id,
+            c.source_title,
+            c.section_heading,
+            c.content,
+            c.subject,
+            c.grade,
+            r.score,
+            r.lex_rank,
+            r.from_and,
+            (1.0 - (c.embedding <=> %s::vector)) AS cosine_sim
+        FROM rrf r
+        JOIN curriculum_chunks c ON c.id = r.id
+    )
+    SELECT id, source_title, section_heading, content, subject, grade, score, cosine_sim
+    FROM scored
+    WHERE (%s <= 0.0)
+       OR (cosine_sim >= %s)
+       OR (lex_rank IS NOT NULL AND from_and AND cosine_sim >= %s)
+    ORDER BY score DESC
+    LIMIT %s;
+    """
+    params.extend(
+        [
+            rrf_k,
+            rrf_k,
+            query_embedding,
+            min_cosine_sim,
+            min_cosine_sim,
+            rescue_floor,
+            top_k,
+        ]
+    )
+    return sql, tuple(params)
 
 
 def _query_curriculum_once(
@@ -262,72 +441,20 @@ def _query_curriculum_once(
     rrf_k: int,
     min_cosine_sim: float = DEFAULT_MIN_COSINE_SIM,
 ) -> list[CurriculumChunk]:
-    candidate_limit = max(top_k * 10, 40)
-    or_tsquery = _build_or_tsquery(query)
-    if or_tsquery:
-        lex_cte = """
-    lex_ranked AS (
-        SELECT id, ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
-        ) AS rank
-        FROM filtered
-        WHERE tsv @@ to_tsquery('english', %s)
-        LIMIT %s
-    ),"""
-        lex_params: tuple[Any, ...] = (or_tsquery, or_tsquery, candidate_limit)
-    else:
-        lex_cte = """
-    lex_ranked AS (
-        SELECT id, 1::bigint AS rank
-        FROM filtered
-        WHERE FALSE
-    ),"""
-        lex_params = ()
-
-    sql = f"""
-    WITH filtered AS (
-        SELECT id, source_title, section_heading, content, subject, grade, tsv, embedding,
-               1.0 - (embedding <=> %s::vector) AS cosine_sim
-        FROM curriculum_chunks
-        WHERE (%s::text IS NULL OR LOWER(subject) = LOWER(%s))
-          AND (%s::text IS NULL OR grade = %s)
-          AND (%s <= 0.0 OR (1.0 - (embedding <=> %s::vector)) >= %s)
-    ),
-    vec_ranked AS (
-        SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rank
-        FROM filtered
-        LIMIT %s
-    ),{lex_cte}
-    rrf AS (
-        SELECT
-            COALESCE(v.id, l.id) AS id,
-            COALESCE(1.0 / (%s + v.rank), 0.0) + COALESCE(1.0 / (%s + l.rank), 0.0) AS score
-        FROM vec_ranked v
-        FULL OUTER JOIN lex_ranked l ON v.id = l.id
-    )
-    SELECT f.id, f.source_title, f.section_heading, f.content, f.subject, f.grade, r.score, f.cosine_sim
-    FROM rrf r
-    JOIN filtered f ON f.id = r.id
-    ORDER BY r.score DESC
-    LIMIT %s;
-    """
-    params = (
-        query_embedding,
-        subject,
-        subject,
-        grade,
-        grade,
-        min_cosine_sim,
-        query_embedding,
-        min_cosine_sim,
-        query_embedding,
-        candidate_limit,
-        *lex_params,
-        rrf_k,
-        rrf_k,
-        top_k,
+    sql, params = _build_curriculum_search_sql(
+        query=query,
+        query_embedding=query_embedding,
+        subject=subject,
+        grade=grade,
+        top_k=top_k,
+        rrf_k=rrf_k,
+        min_cosine_sim=min_cosine_sim,
     )
     with conn.cursor() as cur:
+        try:
+            cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order;")
+        except psycopg.Error:
+            conn.rollback()
         cur.execute(sql, params)
         rows = cur.fetchall()
     return [
@@ -406,7 +533,7 @@ def search_curriculum(
     threshold = (
         float(min_cosine_sim)
         if min_cosine_sim is not None
-        else float(os.getenv("RAG_MIN_COSINE_SIM", str(DEFAULT_MIN_COSINE_SIM)))
+        else resolve_default_min_cosine_sim()
     )
     normalized_subject = normalize_subject(subject)
     filter_chain: list[tuple[str | None, str | None]] = [(normalized_subject, grade)]
@@ -416,6 +543,14 @@ def search_curriculum(
         filter_chain.append((None, None))
 
     with get_connection() as conn:
+        stored_sig = get_rag_metadata("embedding_signature", conn=conn)
+        if stored_sig:
+            active_sig = get_embedding_signature()
+            if stored_sig != active_sig:
+                raise RuntimeError(
+                    f"Curriculum index embedding signature '{stored_sig}' does not match active "
+                    f"'{active_sig}'. Re-run ingest.py --force or switch EMBEDDING_PROVIDER."
+                )
         for subj, grd in filter_chain:
             results = _query_curriculum_once(
                 conn,
@@ -432,88 +567,15 @@ def search_curriculum(
     return []
 
 
-def search_templates(
-    query: str,
-    query_embedding: list[float],
-    top_k: int = 2,
-    rrf_k: int = 60,
-) -> list[ManimTemplate]:
-    """Hybrid pgvector + tsvector RRF search over verified Manim templates."""
-    candidate_limit = max(top_k * 4, 10)
-    or_tsquery = _build_or_tsquery(query)
-    if or_tsquery:
-        lex_cte = """
-    lex_ranked AS (
-        SELECT id, ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(tsv, to_tsquery('english', %s)) DESC
-        ) AS rank
-        FROM manim_templates
-        WHERE tsv @@ to_tsquery('english', %s)
-        LIMIT %s
-    ),"""
-        lex_params: tuple[Any, ...] = (or_tsquery, or_tsquery, candidate_limit)
-    else:
-        lex_cte = """
-    lex_ranked AS (
-        SELECT id, 1::bigint AS rank
-        FROM manim_templates
-        WHERE FALSE
-    ),"""
-        lex_params = ()
-
-    sql = f"""
-    WITH vec_ranked AS (
-        SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rank
-        FROM manim_templates
-        LIMIT %s
-    ),{lex_cte}
-    rrf AS (
-        SELECT
-            COALESCE(v.id, l.id) AS id,
-            COALESCE(1.0 / (%s + v.rank), 0.0) + COALESCE(1.0 / (%s + l.rank), 0.0) AS score
-        FROM vec_ranked v
-        FULL OUTER JOIN lex_ranked l ON v.id = l.id
-    )
-    SELECT t.id, t.name, t.category, t.description, t.code, r.score
-    FROM rrf r
-    JOIN manim_templates t ON t.id = r.id
-    ORDER BY r.score DESC
-    LIMIT %s;
-    """
-    params = (
-        query_embedding,
-        candidate_limit,
-        *lex_params,
-        rrf_k,
-        rrf_k,
-        top_k,
-    )
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-    return [
-        ManimTemplate(
-            id=row[0],
-            name=row[1],
-            category=row[2],
-            description=row[3],
-            code=row[4],
-            score=float(row[5]),
-        )
-        for row in rows
-    ]
-
-
 def save_job(job: LessonStatusResponse) -> None:
     """Persist or update a lesson job in PostgreSQL."""
     sql = """
     INSERT INTO jobs (
         job_id, topic, subject, grade, provider, model, planner_model, status,
-        created_at, updated_at, style_guide, scenes, retrieved_sources, used_templates,
-        video_url, video_path, duration_seconds, error
+        created_at, updated_at, style_guide, scenes, retrieved_sources, used_archetypes,
+        rag_error, video_url, video_path, duration_seconds, error
     )
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s)
     ON CONFLICT (job_id) DO UPDATE SET
         planner_model = EXCLUDED.planner_model,
         status = EXCLUDED.status,
@@ -521,7 +583,8 @@ def save_job(job: LessonStatusResponse) -> None:
         style_guide = EXCLUDED.style_guide,
         scenes = EXCLUDED.scenes,
         retrieved_sources = EXCLUDED.retrieved_sources,
-        used_templates = EXCLUDED.used_templates,
+        used_archetypes = EXCLUDED.used_archetypes,
+        rag_error = EXCLUDED.rag_error,
         video_url = EXCLUDED.video_url,
         video_path = EXCLUDED.video_path,
         duration_seconds = EXCLUDED.duration_seconds,
@@ -544,7 +607,8 @@ def save_job(job: LessonStatusResponse) -> None:
         style_json,
         json.dumps([s.model_dump() for s in job.scenes]),
         json.dumps(job.retrieved_sources),
-        json.dumps(job.used_templates),
+        json.dumps(job.used_archetypes),
+        job.rag_error,
         job.video_url,
         job.video_path,
         job.duration_seconds,
@@ -567,7 +631,7 @@ def _row_to_job(row: tuple[Any, ...]) -> LessonStatusResponse:
 
     scenes_data = row[11] if isinstance(row[11], list) else json.loads(row[11] or "[]")
     sources_data = row[12] if isinstance(row[12], list) else json.loads(row[12] or "[]")
-    templates_data = row[13] if isinstance(row[13], list) else json.loads(row[13] or "[]")
+    archetypes_data = row[13] if isinstance(row[13], list) else json.loads(row[13] or "[]")
     return LessonStatusResponse(
         job_id=row[0],
         topic=row[1],
@@ -582,19 +646,20 @@ def _row_to_job(row: tuple[Any, ...]) -> LessonStatusResponse:
         style_guide=style_guide,
         scenes=[SceneProgress.model_validate(s) for s in scenes_data],
         retrieved_sources=list(sources_data),
-        used_templates=list(templates_data),
-        video_url=row[14],
-        video_path=row[15],
-        duration_seconds=row[16],
-        error=row[17],
+        used_archetypes=list(archetypes_data),
+        rag_error=row[14],
+        video_url=row[15],
+        video_path=row[16],
+        duration_seconds=row[17],
+        error=row[18],
     )
 
 
 def get_job(job_id: str) -> LessonStatusResponse | None:
     sql = """
     SELECT job_id, topic, subject, grade, provider, model, planner_model, status,
-           created_at, updated_at, style_guide, scenes, retrieved_sources, used_templates,
-           video_url, video_path, duration_seconds, error
+           created_at, updated_at, style_guide, scenes, retrieved_sources, used_archetypes,
+           rag_error, video_url, video_path, duration_seconds, error
     FROM jobs
     WHERE job_id = %s;
     """
@@ -608,8 +673,8 @@ def get_job(job_id: str) -> LessonStatusResponse | None:
 def list_jobs(limit: int = 50) -> list[LessonStatusResponse]:
     sql = """
     SELECT job_id, topic, subject, grade, provider, model, planner_model, status,
-           created_at, updated_at, style_guide, scenes, retrieved_sources, used_templates,
-           video_url, video_path, duration_seconds, error
+           created_at, updated_at, style_guide, scenes, retrieved_sources, used_archetypes,
+           rag_error, video_url, video_path, duration_seconds, error
     FROM jobs
     ORDER BY created_at DESC
     LIMIT %s;

@@ -19,3 +19,19 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "unit: fast offline unit tests (<2s total, no DB/Manim/FFmpeg/TTS)",
+    "manim: integration tests spawning real Manim subprocess renders",
+    "db: integration tests using a disposable PostgreSQL database",
+    "ffmpeg: integration tests invoking ffmpeg/ffprobe",
+    "tts: integration tests requiring local Kokoro ONNX weights",
+]

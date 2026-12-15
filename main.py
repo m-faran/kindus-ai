@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import uuid
 from contextlib import asynccontextmanager
@@ -18,9 +19,7 @@ from fastapi.responses import FileResponse
 from agent import (
     LLMConfig,
     ManimAgent,
-    build_scene_prompt,
     format_curriculum_context,
-    format_template_context,
     resolve_llm_config,
 )
 from db import (
@@ -29,13 +28,11 @@ from db import (
     list_jobs,
     save_job,
     search_curriculum,
-    search_templates,
 )
 from embeddings import embed_text
-from renderer import render_with_self_healing
+from lesson_runner import execute_lesson_scenes
 from schemas import LessonRequest, LessonStatusResponse, SceneProgress
-from tts import is_tts_available, synthesize_scene_audio
-from video_stitcher import mux_scene_audio, stitch_videos
+from tts import is_tts_available
 
 load_dotenv()
 
@@ -44,6 +41,13 @@ logger = logging.getLogger(__name__)
 VIDEOS_DIR = Path("output/videos")
 JOBS_WORK_DIR = Path("output/jobs")
 RENDER_SEMAPHORE = asyncio.Semaphore(2)
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_job_id(job_id: str) -> str:
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail=f"Invalid job_id '{job_id}'.")
+    return job_id
 
 
 @asynccontextmanager
@@ -74,12 +78,12 @@ def _update_job(job: LessonStatusResponse, **fields: object) -> None:
 def retrieve_curriculum_context(
     topic: str,
     subject: str,
-    grade: str,
+    grade: str | None,
     top_k: int = 3,
-) -> tuple[str, list[str]]:
-    """Retrieve hybrid RRF curriculum chunks and return formatted context + source labels."""
+) -> tuple[str, list[str], str | None]:
+    """Retrieve hybrid RRF curriculum chunks and return context, source labels, and any error."""
     try:
-        query_vec = embed_text(f"{subject} grade {grade}: {topic}")
+        query_vec = embed_text(topic, mode="query")
         chunks = search_curriculum(
             query=topic,
             query_embedding=query_vec,
@@ -88,26 +92,10 @@ def retrieve_curriculum_context(
             top_k=top_k,
         )
         labels = [f"{c.source_title} — {c.section_heading} (grade {c.grade})" for c in chunks]
-        return format_curriculum_context(chunks), labels
+        return format_curriculum_context(chunks), labels, None
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Curriculum RAG retrieval skipped: %s", exc)
-        return "", []
-
-
-def retrieve_template_context(scene_query: str, top_k: int = 2) -> tuple[str, list[str]]:
-    """Retrieve hybrid RRF Manim templates and return formatted context + template names."""
-    try:
-        query_vec = embed_text(scene_query)
-        templates = search_templates(
-            query=scene_query,
-            query_embedding=query_vec,
-            top_k=top_k,
-        )
-        names = [t.name for t in templates]
-        return format_template_context(templates), names
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Template RAG retrieval skipped: %s", exc)
-        return "", []
+        logger.warning("Curriculum RAG retrieval failed: %s", exc)
+        return "", [], str(exc)
 
 
 async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig) -> None:
@@ -116,22 +104,32 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
     if job is None:
         return
 
-    job_work_dir = JOBS_WORK_DIR / job_id
-    final_mp4_path = VIDEOS_DIR / f"{job_id}.mp4"
+    jobs_root = JOBS_WORK_DIR.resolve()
+    videos_root = VIDEOS_DIR.resolve()
+    job_work_dir = (JOBS_WORK_DIR / job_id).resolve()
+    final_mp4_path = (VIDEOS_DIR / f"{job_id}.mp4").resolve()
+    if not job_work_dir.is_relative_to(jobs_root) or not final_mp4_path.is_relative_to(videos_root):
+        await asyncio.to_thread(_update_job, job, status="failed", error="Invalid job_id path.")
+        return
 
     try:
         async with RENDER_SEMAPHORE:
             agent = ManimAgent(config)
 
             await asyncio.to_thread(_update_job, job, status="planning")
-            curriculum_ctx, retrieved_sources = await asyncio.to_thread(
+            curriculum_ctx, retrieved_sources, rag_error = await asyncio.to_thread(
                 retrieve_curriculum_context,
                 request.topic,
                 request.subject,
                 request.grade,
             )
-            if retrieved_sources:
-                await asyncio.to_thread(_update_job, job, retrieved_sources=retrieved_sources)
+            if retrieved_sources or rag_error:
+                await asyncio.to_thread(
+                    _update_job,
+                    job,
+                    retrieved_sources=retrieved_sources,
+                    rag_error=rag_error,
+                )
 
             plan = await asyncio.to_thread(
                 agent.plan_lesson,
@@ -161,98 +159,58 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                 else os.getenv("ENABLE_TTS", "true").strip().lower() == "true"
             )
             tts_enabled = tts_requested and is_tts_available()
-
-            scene_mp4s: list[Path] = []
-            prev_summary: str | None = None
             total_scenes = len(plan.scenes)
-            used_templates: list[str] = list(job.used_templates)
+            used_archetypes: list[str] = list(job.used_archetypes)
 
-            for idx, scene in enumerate(plan.scenes):
+            def _on_start(idx: int, _scene: object) -> None:
                 job.scenes[idx].status = "rendering"
-                await asyncio.to_thread(
-                    _update_job, job, status=f"rendering_scene_{idx + 1}_of_{total_scenes}"
-                )
+                _update_job(job, status=f"rendering_scene_{idx + 1}_of_{total_scenes}")
 
-                wav_path: Path | None = None
-                audio_dur: float | None = None
-                if tts_enabled:
-                    wav_path = job_work_dir / f"scene_{scene.scene_number:02d}.wav"
-                    spoken_text = scene.narration_script or scene.caption_summary
-                    audio_dur = await asyncio.to_thread(
-                        synthesize_scene_audio,
-                        spoken_text,
-                        wav_path,
-                        request.voice,
-                    )
-
-                template_query = (
-                    f"{request.topic}. {scene.scene_title}: {scene.visual_instructions}"
-                )
-                template_ctx, tpl_names = await asyncio.to_thread(
-                    retrieve_template_context,
-                    template_query,
-                )
-                for name in tpl_names:
-                    if name not in used_templates:
-                        used_templates.append(name)
-                if tpl_names:
-                    await asyncio.to_thread(_update_job, job, used_templates=used_templates)
-
-                scene_prompt = build_scene_prompt(
-                    lesson_topic=request.topic,
-                    scene=scene,
-                    total_scenes=total_scenes,
-                    previous_summary=prev_summary,
-                    style_guide=plan.style_guide,
-                    target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
-                )
-                result = await asyncio.to_thread(
-                    render_with_self_healing,
-                    topic=scene_prompt,
-                    agent=agent,
-                    output_dir=job_work_dir,
-                    output_name=f"scene_{scene.scene_number:02d}",
-                    max_attempts=3,
-                    extra_context=template_ctx or None,
-                    style_guide=plan.style_guide,
-                    scene_badge=f"{idx + 1} / {total_scenes}",
-                )
+            def _on_finish(idx: int, scene: object, result: object) -> None:
+                arch = getattr(scene, "visual_archetype", "")
+                if arch and arch not in used_archetypes:
+                    used_archetypes.append(arch)
                 job.scenes[idx].attempts = result.attempts
                 job.scenes[idx].duration_seconds = result.duration_seconds
                 job.scenes[idx].visual_qa_passed = result.visual_qa_passed
                 job.scenes[idx].layout_issues = list(result.layout_issues)
                 job.scenes[idx].used_fallback = result.used_fallback
-
                 if not result.success or not result.mp4_path:
                     err_msg = result.errors[-1] if result.errors else "Scene render failed."
                     job.scenes[idx].status = "failed"
                     job.scenes[idx].error = err_msg
-                    raise RuntimeError(
-                        f"Scene {scene.scene_number} ({scene.scene_title}) failed: {err_msg}"
-                    )
+                else:
+                    job.scenes[idx].status = "completed"
+                _update_job(job, used_archetypes=used_archetypes)
 
-                clip_path = Path(result.mp4_path)
-                if wav_path is not None and wav_path.exists():
-                    muxed_mp4 = job_work_dir / f"scene_{scene.scene_number:02d}_av.mp4"
-                    await asyncio.to_thread(mux_scene_audio, clip_path, wav_path, muxed_mp4)
-                    clip_path = muxed_mp4
+            def _on_stitch_start() -> None:
+                _update_job(job, status="stitching")
 
-                job.scenes[idx].status = "completed"
-                scene_mp4s.append(clip_path)
-                prev_summary = f"{scene.scene_title}: {scene.caption_summary}"
-                await asyncio.to_thread(_update_job, job)
-
-            await asyncio.to_thread(_update_job, job, status="stitching")
-            info = await asyncio.to_thread(
-                stitch_videos, scene_mp4s, final_mp4_path, has_audio=tts_enabled
+            await asyncio.to_thread(_update_job, job, status=f"rendering_scene_1_of_{total_scenes}")
+            exec_res = await asyncio.to_thread(
+                execute_lesson_scenes,
+                plan=plan,
+                work_dir=job_work_dir,
+                final_mp4_path=final_mp4_path,
+                coder=agent,
+                max_attempts=3,
+                timeout_seconds=90,
+                enable_tts=tts_enabled,
+                voice=request.voice,
+                strict=True,
+                fail_on_tts_error=True,
+                on_scene_start=_on_start,
+                on_scene_finish=_on_finish,
+                on_stitch_start=_on_stitch_start,
             )
             await asyncio.to_thread(
                 _update_job,
                 job,
                 status="completed",
+                used_archetypes=exec_res.used_archetypes or used_archetypes,
                 video_url=f"/videos/{job_id}.mp4",
-                video_path=str(final_mp4_path.resolve()),
-                duration_seconds=round(float(info["duration"]), 2),
+                video_path=exec_res.mp4_path,
+                duration_seconds=exec_res.video_duration_seconds,
             )
     except Exception as exc:  # noqa: BLE001
         await asyncio.to_thread(_update_job, job, status="failed", error=str(exc))
@@ -301,6 +259,7 @@ def list_all_lessons() -> list[LessonStatusResponse]:
 
 @app.get("/lessons/{job_id}", response_model=LessonStatusResponse)
 def get_lesson(job_id: str) -> LessonStatusResponse:
+    _validate_job_id(job_id)
     job = get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -309,8 +268,13 @@ def get_lesson(job_id: str) -> LessonStatusResponse:
 
 @app.get("/videos/{job_id}.mp4")
 def get_video(job_id: str) -> FileResponse:
+    _validate_job_id(job_id)
     job = get_job(job_id)
+    videos_root = VIDEOS_DIR.resolve()
     candidate = Path(job.video_path) if job and job.video_path else VIDEOS_DIR / f"{job_id}.mp4"
-    if not candidate.exists():
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(videos_root):
+        raise HTTPException(status_code=400, detail="Video path outside authorized directory.")
+    if not resolved.exists():
         raise HTTPException(status_code=404, detail=f"Video for job '{job_id}' not found.")
-    return FileResponse(candidate, media_type="video/mp4", filename=f"{job_id}.mp4")
+    return FileResponse(resolved, media_type="video/mp4", filename=f"{job_id}.mp4")

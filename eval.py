@@ -10,10 +10,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
-from agent import ManimAgent, format_template_context, resolve_llm_config
-from db import search_templates
-from embeddings import embed_text
+from agent import ManimAgent, resolve_llm_config
 from renderer import probe_mp4, render_with_self_healing
+from templates.layout_skeletons import format_skeleton_context
 
 BENCHMARK_PROMPTS: list[tuple[str, str]] = [
     (
@@ -88,16 +87,24 @@ def run_provider_eval(
     provider_dir.mkdir(parents=True, exist_ok=True)
 
     records: list[PromptEvalRecord] = []
-    mode_label = "with Template RAG" if use_rag else "no RAG"
+    mode_label = "with layout skeleton" if use_rag else "no skeleton"
     print(f"\n=== Evaluating {config.provider} ({config.model}, {mode_label}) ===")
+
+    slug_archetypes = {
+        "pythagorean_theorem": "geometric_diagram",
+        "newtons_laws": "two_panel_comparison",
+        "special_relativity": "two_panel_comparison",
+        "alternating_current": "axes_plot",
+        "direct_current": "process_flow",
+    }
 
     for slug, prompt in BENCHMARK_PROMPTS:
         print(f"  -> Running '{slug}'...", flush=True)
-        extra_ctx: str | None = None
-        if use_rag:
-            vec = embed_text(prompt)
-            templates = search_templates(query=prompt, query_embedding=vec, top_k=2)
-            extra_ctx = format_template_context(templates) or None
+        extra_ctx: str | None = (
+            format_skeleton_context(slug_archetypes.get(slug, "process_flow"))
+            if use_rag
+            else None
+        )
 
         result = render_with_self_healing(
             topic=prompt,
@@ -206,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--use-rag",
         action="store_true",
-        help="Inject top-2 retrieved Manim templates from PostgreSQL into each prompt.",
+        help="Inject matching deterministic Python layout skeleton into each prompt.",
     )
     return parser
 

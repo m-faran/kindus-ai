@@ -50,7 +50,7 @@ STRICT RULES (NON-NEGOTIABLE):
 2. TEXT & UNICODE: Use `Text(...)` for ALL titles, equations, coordinate labels, captions, and axis labels. Format math, chemistry, and nuclear notation cleanly with Unicode symbols (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `√`, `π`, `θ`, `ω`, `Δ`, `α`, `β`, `γ`, `→`, `−`, `×`, `÷`, `≈`, `≤`, `≥`) — e.g., `Ca²⁺`, `Mg²⁺`, `Na⁺`, `R₂Ca`, `X* → X + γ`. NEVER write flat ASCII charges or nucleides like `Ca2+` or `A Z X*`.
 3. AXES & LABELS: When using `Axes(...)`, NEVER pass `include_numbers=True` and NEVER call `.add_coordinates()`. Explicitly set `axis_config={"include_numbers": False}`. Always pass explicit `Text(...)` objects to `axes.get_axis_labels(x_label=Text("x", font_size=22), y_label=Text("y", font_size=22))`.
 4. MODERN MANIM COMMUNITY API ONLY:
-   - Start with `from manim import *` (only import from `manim`, `numpy`, or `math` — NEVER import `os`, `sys`, `subprocess`, etc.).
+   - Start with `from manim import *` and optionally import deterministic layout builders from `manim_layout` (`make_title`, `CaptionManager`, `make_card`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`). NEVER import `os`, `sys`, `subprocess`, etc.
    - Subclass `Scene` (NEVER `GraphScene`).
    - Use `Create(...)` (NEVER `ShowCreation(...)`).
    - Use `axes.plot(...)` (NEVER `get_graph(...)`).
@@ -58,14 +58,15 @@ STRICT RULES (NON-NEGOTIABLE):
    - NEVER add vectors to a Mobject directly (e.g., `dot + RIGHT` raises `NotImplementedError`); always use `dot.get_center() + RIGHT` or `.next_to(dot, RIGHT)`.
    - Use `Rotate(mobject, angle=..., about_point=...)` instead of `mobject.animate.rotate(...)` for swinging/pivoting motion.
    - Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
-5. FRAME BOUNDARIES & 3-ZONE SAFE-CANVAS CONTRACT:
+5. FRAME BOUNDARIES, DETERMINISTIC LAYOUT BUILDERS & 3-ZONE CONTRACT:
+   - Prefer `manim_layout` builders (`make_title`, `CaptionManager`, `make_card`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`) instead of guessing raw `[x, y, 0]` coordinates.
    - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]` (a 0.4-unit safety cushion inside the outer screen limits).
    - Use 3 strictly non-overlapping vertical zones:
-     * Top Title Zone (`y` in `[2.9, 3.4]`): short title with `font_size <= 30` (e.g., `Text(..., font_size=28).to_edge(UP, buff=0.35)`).
-     * Center Visual Zone (`y` in `[-2.2, 2.5]`): compact, centered diagrams/axes (`Axes(x_length=6.0, y_length=3.6)` shifted near `ORIGIN` or `UP * 0.1`).
-     * Bottom Caption Zone (`y` in `[-3.4, -2.8]`): concise single-line captions (<= 65 chars) via `Text(..., font_size=22).to_edge(DOWN, buff=0.3)`.
+     * Top Title Zone (`y` in `[2.9, 3.4]`): short title via `make_title(..., font_size=28)` or `font_size <= 30` (max width 10.2 so it stays clear of the UR scene badge).
+     * Center Visual Zone (`y` in `[-2.2, 2.5]`): compact, centered diagrams/axes (`Axes(x_length=5.6, y_length=3.4)` or `fit_to_stage(...)`).
+     * Bottom Caption Zone (`y` in `[-3.4, -2.8]`): concise single-line captions (<= 65 chars) managed via `CaptionManager(self)` or sequential `FadeOut` then `FadeIn`.
    - SCALE TO FIT WIDTH: On every wide equation, formula, or caption `mob`, explicitly call `mob.scale_to_fit_width(min(mob.width, 11.8))` so nothing ever exceeds `x in [-6.2, 6.2]`.
-   - STRICT ANTI-OVERLAP CAPTION & Z-ORDER DISCIPLINE: Track a single `current_caption = None` variable. ALWAYS fade out the old caption BEFORE fading in the new one sequentially (`self.play(FadeOut(current_caption), run_time=0.35)` then `self.play(FadeIn(new_cap), run_time=0.35)` — NEVER pass `FadeOut(old)` and `FadeIn(new)` to the same `self.play(...)` call), and NEVER stack two captions or labels at the same coordinates. Always draw `Text` labels AFTER filled shapes or call `.set_z_index(10)` on text so filled shapes never occlude text, and keep arrows, lines, and circles strictly inside the Center Visual Zone (`y` in `[-2.2, 2.5]`) away from Top Title (`y >= 2.8`), Bottom Caption (`y <= -2.7`), and the top-right scene badge.
+   - STRICT ANTI-OVERLAP CAPTION & Z-ORDER DISCIPLINE: ALWAYS fade out the old caption BEFORE fading in the new one sequentially (`CaptionManager.show(...)`, or `self.play(FadeOut(current_caption), run_time=0.35)` then `self.play(FadeIn(new_cap), run_time=0.35)` — NEVER pass `FadeOut(old)` and `FadeIn(new)` to the same `self.play(...)` call). Always draw `Text` labels AFTER filled shapes or call `.set_z_index(10)` on text so filled shapes never occlude text, and keep arrows, lines, and curves clear of labels.
    - NO EMPTY OPENING CARDS OR BLANK ENDING FRAMES: In Scene 1 (and standalone scenes), draw the primary geometric/physical diagram immediately alongside the title (never a text-only title slide). Keep the culminating diagram and final caption visible during the final `self.wait(2)` — NEVER call `FadeOut(*self.mobjects)` right before the end of `construct()`.
    - Include `self.wait(2)` pauses after captions and key visual steps so viewers can read.
 """
@@ -74,7 +75,7 @@ REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Py
 
 Fix ONLY the exact error shown in the validation or Manim traceback while strictly preserving:
 1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `Title`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)`. Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`. Format math/chemistry/nuclear symbols with Unicode (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `α`, `β`, `γ`, `→`), never flat ASCII like `Ca2+` or `A Z X*`.
-2. SAFE IMPORTS ONLY: Only import from `manim`, `numpy`, `math`, `typing`, or `random`.
+2. SAFE IMPORTS ONLY: Only import from `manim`, `manim_layout`, `numpy`, `math`, `typing`, or `random`.
 3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`. Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
 4. 3-ZONE SAFE FRAME & NO TEXT OVERLAP: Reserve Top Title `y ∈ [2.9, 3.4]` (`font_size <= 30`), Diagram `y ∈ [-2.2, 2.5]`, Bottom Caption `y ∈ [-3.4, -2.8]` (`font_size=22`, `to_edge(DOWN, buff=0.3)`), keep all `x ∈ [-6.2, 6.2]` using `.scale_to_fit_width(min(mob.width, 11.8))` on wide text, keep arrows/shapes out of Title/Caption/top-right badge zones, draw `Text` after filled shapes or `.set_z_index(10)` so shapes never cover text, ALWAYS `FadeOut` old captions sequentially (`run_time=0.35`) BEFORE `FadeIn` of the new caption, keep diagrams visible on opening/final frames (NEVER `FadeOut(*self.mobjects)` before final `self.wait`), and keep `self.wait(2)` pauses.
 5. PRESERVE ALL VISUALS: Fix layout/API errors by adjusting positions, font sizes, scale, or `FadeOut` timing. NEVER delete requested diagrams, axes, grids, vectors, equations, or mathematical steps to bypass a layout check.
@@ -99,6 +100,7 @@ STRICT OUTPUT RULES:
 - Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
 - Each scene's `narration_script` must be 1 to 2 crisp spoken teacher sentences (~15-28 words) written for natural speech (e.g., "sine of two theta equals two sine theta cosine theta"), synchronized with the visual steps.
 - Each scene's `transition_note` must explain how this scene visually connects to the previous/next scene using the same colors and notation.
+- Each scene MUST set `visual_archetype` to one of: `"axes_plot"`, `"two_panel_comparison"`, `"process_flow"`, `"energy_stack"`, `"particle_motion"`, or `"geometric_diagram"`.
 - `recommended_primitives` should list Manim objects to use (e.g., ["Axes", "Dot", "Arrow", "DashedLine", "Text"]).
 
 Schema:
@@ -121,6 +123,7 @@ Schema:
     {
       "scene_number": 1,
       "scene_title": "string",
+      "visual_archetype": "axes_plot | two_panel_comparison | process_flow | energy_stack | particle_motion | geometric_diagram",
       "visual_instructions": "string",
       "caption_summary": "string",
       "narration_script": "string",
@@ -254,6 +257,7 @@ def build_scene_prompt(
     parts = [
         f"Lesson Topic: {lesson_topic}",
         f"Scene {scene.scene_number} of {total_scenes}: {scene.scene_title}",
+        f"Layout Archetype: {scene.visual_archetype} (prefer `manim_layout` builders matching the skeleton)",
         f"Visual Instructions: {scene.visual_instructions}",
         f"Key Caption / Takeaway to display cleanly at the bottom: {scene.caption_summary}",
         f"Recommended Manim primitives: {primitives}",
@@ -301,23 +305,6 @@ def format_curriculum_context(chunks: list[Any]) -> str:
         lines.append(
             f"[{idx}] {chunk.source_title} — {chunk.section_heading} "
             f"(subject={chunk.subject}, grade={chunk.grade}):\n{chunk.content.strip()}"
-        )
-    return "\n\n".join(lines)
-
-
-def format_template_context(templates: list[Any]) -> str:
-    """Format retrieved verified Manim templates for Stage B layout and API reuse."""
-    if not templates:
-        return ""
-    lines = [
-        "Verified Zero-LaTeX Manim Reference Templates "
-        "(reuse these clean layout, FadeOut caption, and API patterns):"
-    ]
-    for tpl in templates:
-        lines.append(
-            f"### Template: {tpl.name} ({tpl.category})\n"
-            f"Description: {tpl.description}\n"
-            f"```python\n{tpl.code.strip()}\n```"
         )
     return "\n\n".join(lines)
 
@@ -383,16 +370,17 @@ class ManimAgent:
         self,
         topic: str,
         subject: str = "physics",
-        grade: str = "9",
+        grade: str | None = None,
         extra_context: str | None = None,
         max_attempts: int = 2,
     ) -> LessonPlan:
         """Stage A: Generate a validated 3-4 scene LessonPlan using tiered planner with fallback."""
+        grade_display = grade if grade else "high school (Grades 9-12)"
         user_prompt = (
             f"Topic: {topic}\n"
             f"Subject: {subject}\n"
-            f"Target Grade: {grade}\n\n"
-            "Split this topic into 3 to 4 sequential visual scenes with a shared `style_guide`. "
+            f"Target Grade: {grade_display}\n\n"
+            "Split this topic into 3 to 4 sequential visual scenes with a shared `style_guide` and `visual_archetype`. "
             "Output ONLY valid JSON matching the schema."
         )
         if extra_context:

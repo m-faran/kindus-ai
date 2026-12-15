@@ -17,9 +17,7 @@ from dotenv import load_dotenv
 import db
 from agent import (
     ManimAgent,
-    build_scene_prompt,
     format_curriculum_context,
-    format_template_context,
     resolve_llm_config,
 )
 from embeddings import embed_text
@@ -34,8 +32,9 @@ from judge import (
     evaluate_teb_video,
     resolve_judge_config,
 )
-from renderer import probe_mp4, render_with_self_healing
-from video_stitcher import mux_scene_audio, stitch_videos
+from lesson_runner import execute_lesson_scenes
+from renderer import render_with_self_healing
+from templates.layout_skeletons import format_skeleton_context
 
 MANIBENCH_PILOT_URL = (
     "https://raw.githubusercontent.com/nabin2004/ManiBench/main/ManiBench_Pilot_Dataset.json"
@@ -141,29 +140,17 @@ def fetch_teb_theorems(limit: int = 4) -> list[dict[str, Any]]:
     return selected
 
 
-def _retrieve_templates_safe(query: str, use_rag: bool) -> str | None:
-    if not use_rag:
-        return None
-    try:
-        vec = embed_text(query)
-        templates = db.search_templates(query, vec, top_k=2)
-        return format_template_context(templates) or None
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def _retrieve_curriculum_safe(
     query: str,
     subject: str,
     grade: str | None = None,
     use_rag: bool = True,
-) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+) -> tuple[str | None, list[dict[str, Any]]]:
     if not use_rag:
-        return None, None, []
+        return None, []
     try:
-        vec = embed_text(query)
+        vec = embed_text(query, mode="query")
         chunks = db.search_curriculum(query, vec, subject=subject, grade=grade, top_k=3)
-        templates = db.search_templates(query, vec, top_k=2)
         chunks_meta = [
             {
                 "id": c.id,
@@ -175,13 +162,9 @@ def _retrieve_curriculum_safe(
             }
             for c in chunks
         ]
-        return (
-            format_curriculum_context(chunks) or None,
-            format_template_context(templates) or None,
-            chunks_meta,
-        )
+        return format_curriculum_context(chunks) or None, chunks_meta
     except Exception:  # noqa: BLE001
-        return None, None, []
+        return None, []
 
 
 CURRICULUM_RETRIEVAL_QUERIES: list[dict[str, Any]] = [
@@ -376,7 +359,7 @@ def run_manibench(
         title = str(item.get("title", pid))
         prompt = str(item.get("full_prompt") or item.get("brief_description") or title).strip()
         required_events = [str(e) for e in item.get("required_visual_events", [])]
-        template_ctx = _retrieve_templates_safe(f"{title}: {prompt[:300]}", use_rag=use_rag)
+        skeleton_ctx = format_skeleton_context("geometric_diagram") if use_rag else None
 
         render_res = render_with_self_healing(
             topic=f"{title}\n\n{prompt}",
@@ -385,7 +368,7 @@ def run_manibench(
             output_name=_safe_slug(pid),
             max_attempts=max_attempts,
             timeout_seconds=120,
-            extra_context=template_ctx,
+            extra_context=skeleton_ctx,
             enable_layout_guard=True,
             enable_visual_qa=True,
         )
@@ -396,6 +379,8 @@ def run_manibench(
             "overlap": int(render_res.prism_counts.get("overlap", 0)),
             "out_of_bounds": int(render_res.prism_counts.get("out_of_bounds", 0)),
             "leakage": int(render_res.prism_counts.get("leakage", 0)),
+            "occlusion": int(render_res.prism_counts.get("occlusion", 0)),
+            "shape_overlap": int(render_res.prism_counts.get("shape_overlap", 0)),
         }
 
         judge_failed = False
@@ -459,6 +444,8 @@ def run_manibench(
             "overlap": sum(r["prism_counts"]["overlap"] for r in results),
             "out_of_bounds": sum(r["prism_counts"]["out_of_bounds"] for r in results),
             "leakage": sum(r["prism_counts"]["leakage"] for r in results),
+            "occlusion": sum(r["prism_counts"].get("occlusion", 0) for r in results),
+            "shape_overlap": sum(r["prism_counts"].get("shape_overlap", 0) for r in results),
         },
         "results": results,
     }
@@ -470,17 +457,18 @@ def _render_lesson_video(
     uid: str,
     topic_prompt: str,
     subject: str,
-    grade: str,
+    grade: str | None,
     planner: ManimAgent,
     coder: ManimAgent,
     out_dir: Path,
     curriculum_ctx: str | None,
-    template_ctx: str | None,
+    template_ctx: str | None = None,
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
 ) -> dict[str, Any]:
-    """Run Stage A + Stage B + PRISM/Visual QA + FFmpeg stitch for one multi-scene lesson."""
+    """Run Stage A + shared lesson_runner + PRISM/Visual QA + FFmpeg stitch for one multi-scene lesson."""
+    del template_ctx, use_rag
     lesson_dir = out_dir / uid
     lesson_dir.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
@@ -512,108 +500,28 @@ def _render_lesson_video(
             "error": f"Stage A planning failed: {exc}",
         }
 
-    scene_mp4s: list[Path] = []
-    prism_totals = {
-        "overlap": 0,
-        "out_of_bounds": 0,
-        "leakage": 0,
-        "occlusion": 0,
-        "shape_overlap": 0,
-    }
-    used_fallback_scenes = 0
-    previous_summary: str | None = None
-    has_audio = False
-
-    tts_active = False
-    if enable_tts:
-        try:
-            from tts import is_tts_available, synthesize_scene_audio
-
-            tts_active = is_tts_available()
-        except Exception:  # noqa: BLE001
-            tts_active = False
-
-    for idx, scene in enumerate(plan.scenes, start=1):
-        scene_audio_duration: float | None = None
-        audio_wav: Path | None = None
-        spoken_text = scene.narration_script.strip() or scene.caption_summary.strip()
-        if tts_active and spoken_text:
-            try:
-                audio_wav = lesson_dir / f"scene_{idx:02d}.wav"
-                scene_audio_duration = synthesize_scene_audio(spoken_text, audio_wav)
-            except Exception:  # noqa: BLE001
-                audio_wav = None
-                scene_audio_duration = None
-
-        scene_tpl_ctx = (
-            _retrieve_templates_safe(
-                f"{plan.topic}. {scene.scene_title}: {scene.visual_instructions}",
-                use_rag=True,
-            )
-            if use_rag
-            else None
-        ) or template_ctx
-
-        scene_prompt = build_scene_prompt(
-            lesson_topic=plan.topic,
-            scene=scene,
-            total_scenes=len(plan.scenes),
-            previous_summary=previous_summary,
-            style_guide=plan.style_guide,
-            target_duration_seconds=(scene_audio_duration + 0.4) if scene_audio_duration else None,
-        )
-        render_res = render_with_self_healing(
-            topic=scene_prompt,
-            agent=coder,
-            output_dir=lesson_dir,
-            output_name=f"scene_{idx:02d}",
-            max_attempts=max_attempts,
-            timeout_seconds=120,
-            extra_context=scene_tpl_ctx,
-            enable_layout_guard=True,
-            enable_visual_qa=True,
-            style_guide=plan.style_guide,
-            scene_badge=f"{idx} / {len(plan.scenes)}",
-        )
-        for key in ("overlap", "out_of_bounds", "leakage", "occlusion", "shape_overlap"):
-            prism_totals[key] += int(render_res.prism_counts.get(key, 0))
-        if render_res.used_fallback:
-            used_fallback_scenes += 1
-
-        if render_res.success and render_res.mp4_path:
-            scene_mp4 = Path(render_res.mp4_path)
-            if audio_wav is not None and audio_wav.exists():
-                muxed_mp4 = lesson_dir / f"scene_{idx:02d}_muxed.mp4"
-                mux_scene_audio(scene_mp4, audio_wav, muxed_mp4)
-                scene_mp4s.append(muxed_mp4)
-                has_audio = True
-            else:
-                scene_mp4s.append(scene_mp4)
-        previous_summary = f"Scene {idx} ({scene.scene_title}) visually covered: {scene.caption_summary}"
-
-    final_mp4: Path | None = out_dir / f"{uid}_final.mp4"
-    video_duration = 0.0
-    all_scenes_ok = len(scene_mp4s) == len(plan.scenes) and len(plan.scenes) > 0
-    partial_success = bool(scene_mp4s) and not all_scenes_ok
-    if all_scenes_ok and final_mp4 is not None:
-        stitch_videos(scene_mp4s, final_mp4, has_audio=has_audio)
-        meta = probe_mp4(final_mp4)
-        video_duration = round(float(meta.get("duration", "0")), 2)
-        success = True
-    else:
-        final_mp4 = None
-        success = False
-
+    final_mp4 = out_dir / f"{uid}_final.mp4"
+    exec_res = execute_lesson_scenes(
+        plan=plan,
+        work_dir=lesson_dir,
+        final_mp4_path=final_mp4,
+        coder=coder,
+        max_attempts=max_attempts,
+        timeout_seconds=120,
+        enable_tts=enable_tts,
+        strict=False,
+        fail_on_tts_error=False,
+    )
     return {
-        "success": success,
-        "partial_success": partial_success,
-        "mp4_path": str(final_mp4) if final_mp4 else None,
-        "video_duration_seconds": video_duration,
-        "scenes_total": len(plan.scenes),
-        "scenes_passed": len(scene_mp4s),
-        "used_fallback_scenes": used_fallback_scenes,
+        "success": exec_res.success,
+        "partial_success": exec_res.partial_success,
+        "mp4_path": exec_res.mp4_path,
+        "video_duration_seconds": exec_res.video_duration_seconds,
+        "scenes_total": exec_res.scenes_total,
+        "scenes_passed": exec_res.scenes_passed,
+        "used_fallback_scenes": exec_res.used_fallback_scenes,
         "duration_seconds": round(time.monotonic() - start, 2),
-        "prism_counts": prism_totals,
+        "prism_counts": exec_res.prism_counts,
     }
 
 
@@ -633,7 +541,7 @@ def _resolve_benchmark_agents(
         or base_cfg.model
     )
     planner_cfg = base_cfg.model_copy(
-        update={"model": resolved_planner_name, "planner_model": resolved_planner_name}
+        update={"planner_model": resolved_planner_name}
     )
     return planner_cfg, base_cfg, ManimAgent(planner_cfg), ManimAgent(base_cfg)
 
@@ -666,7 +574,7 @@ def run_teb(
         description = str(item.get("description", ""))
         difficulty = str(item.get("difficulty", "unknown"))
 
-        curriculum_ctx, template_ctx, retrieved_chunks = _retrieve_curriculum_safe(
+        curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
             f"{theorem} {description}", subject=subject, use_rag=use_rag
         )
 
@@ -679,7 +587,7 @@ def run_teb(
             coder=coder,
             out_dir=out_dir,
             curriculum_ctx=curriculum_ctx,
-            template_ctx=template_ctx,
+            template_ctx=None,
             use_rag=use_rag,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
@@ -775,7 +683,7 @@ def run_rag_retrieval_benchmark(
         expected = str(item.get("expected_section", ""))
         expect_abstain = bool(item.get("expect_abstain", False))
 
-        vec = embed_text(f"{subject} grade {grade}: {query}")
+        vec = embed_text(query, mode="query")
         chunks = db.search_curriculum(query, vec, subject=subject, grade=grade, top_k=top_k)
 
         headings = [c.section_heading for c in chunks]
@@ -889,7 +797,7 @@ def _evaluate_ablation_arm(
     description = str(topic_cfg["description"])
     expected_concepts = [str(x) for x in topic_cfg["expected_concepts"]]
 
-    curriculum_ctx, template_ctx, retrieved_chunks = _retrieve_curriculum_safe(
+    curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
         f"{topic} {description}",
         subject=subject,
         grade=grade,
@@ -905,7 +813,8 @@ def _evaluate_ablation_arm(
         coder=coder,
         out_dir=out_dir,
         curriculum_ctx=curriculum_ctx,
-        template_ctx=template_ctx,
+        template_ctx=None,
+        use_rag=use_rag,
         max_attempts=max_attempts,
         enable_tts=enable_tts,
     )
@@ -1188,10 +1097,11 @@ def write_benchmark_markdown(
                 f"{manibench_summary['version_conflict_rate'] * 100:.1f}%",
                 f"- **Average Coverage Score (0-1):** {manibench_summary['avg_coverage_score']:.2f}",
                 f"- **Average Visual Alignment Score (0-5):** {manibench_summary['avg_alignment_score']:.2f}",
-                f"- **PRISM Violations Triggered During Render:** Overlap=`{pt['overlap']}`, "
-                f"Out-of-Bounds=`{pt['out_of_bounds']}`, Layout Leakage=`{pt['leakage']}`",
+                f"- **PRISM Violations Triggered During Render:** Overlap=`{pt.get('overlap', 0)}`, "
+                f"Out-of-Bounds=`{pt.get('out_of_bounds', 0)}`, Layout Leakage=`{pt.get('leakage', 0)}`, "
+                f"Occlusion=`{pt.get('occlusion', 0)}`, Shape-Overlap=`{pt.get('shape_overlap', 0)}`",
                 "",
-                "| ID | Title | Difficulty | Pass@1 | Final Pass | Version Conflicts | Coverage | Alignment (/5) | PRISM (O/B/L) | Remaining Layout Issues |",
+                "| ID | Title | Difficulty | Pass@1 | Final Pass | Version Conflicts | Coverage | Alignment (/5) | PRISM (O/B/L/Occ/Shp) | Remaining Layout Issues |",
                 "|---|---|---|---|---|---|---|---|---|---|",
             ]
         )
@@ -1204,7 +1114,7 @@ def write_benchmark_markdown(
                 f"{'Yes' if r['success'] else 'No'} ({r['attempts']} att){fb} | "
                 f"{len(r['version_conflicts'])} | {r['coverage']['coverage_score']:.2f} | "
                 f"{r['alignment']['alignment_score']:.2f} | "
-                f"{pc['overlap']}/{pc['out_of_bounds']}/{pc['leakage']} | "
+                f"{pc.get('overlap', 0)}/{pc.get('out_of_bounds', 0)}/{pc.get('leakage', 0)}/{pc.get('occlusion', 0)}/{pc.get('shape_overlap', 0)} | "
                 f"{r['layout_issues_remaining']} |"
             )
         lines.append("")
@@ -1229,8 +1139,9 @@ def write_benchmark_markdown(
                 f"Element Layout={axes['element_layout']:.2f}",
                 f"- **EduVisBench Averages:** Clarity={axes['eduvis_clarity']:.2f}, "
                 f"Scaffolding={axes['eduvis_scaffolding']:.2f}",
-                f"- **PRISM Pre-Heal Detections Across Scenes:** Overlap=`{pt['overlap']}`, "
-                f"Out-of-Bounds=`{pt['out_of_bounds']}`, Layout Leakage=`{pt['leakage']}`",
+                f"- **PRISM Pre-Heal Detections Across Scenes:** Overlap=`{pt.get('overlap', 0)}`, "
+                f"Out-of-Bounds=`{pt.get('out_of_bounds', 0)}`, Layout Leakage=`{pt.get('leakage', 0)}`, "
+                f"Occlusion=`{pt.get('occlusion', 0)}`, Shape-Overlap=`{pt.get('shape_overlap', 0)}`",
                 "",
                 "| UID | Subject | Theorem | Scenes | Duration | TEB (/5) | EduVis (/5) | Acc / Depth / Flow / Vis / Layout | RAG Chunks | Video |",
                 "|---|---|---|---|---|---|---|---|---|---|",

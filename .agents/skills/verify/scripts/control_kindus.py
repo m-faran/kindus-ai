@@ -243,7 +243,7 @@ def _seed_disposable_db(
                     "-t",
                     "curriculum_chunks",
                     "-t",
-                    "manim_templates",
+                    "rag_metadata",
                     dev_db_url,
                 ],
                 capture_output=True,
@@ -269,19 +269,23 @@ def _seed_disposable_db(
     return _query_db_counts(disposable_db_url)
 
 
-def _query_db_counts(db_url: str) -> dict[str, int]:
+def _query_db_counts(db_url: str) -> dict[str, Any]:
     with psycopg.connect(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM curriculum_chunks;")
             chunks = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM manim_templates;")
-            templates = int(cur.fetchone()[0])
             cur.execute("SELECT count(*) FROM jobs;")
             jobs = int(cur.fetchone()[0])
+            cur.execute("SELECT to_regclass('public.rag_metadata');")
+            sig = None
+            if cur.fetchone()[0] is not None:
+                cur.execute("SELECT value FROM rag_metadata WHERE key = 'embedding_signature';")
+                sig_row = cur.fetchone()
+                sig = str(sig_row[0]) if sig_row else None
     return {
         "curriculum_chunks": chunks,
-        "manim_templates": templates,
         "jobs": jobs,
+        "embedding_signature": sig,
     }
 
 
@@ -666,7 +670,7 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                 else:
                     cur.execute(
                         "SELECT job_id, topic, subject, grade, provider, model, status, "
-                        "video_url, duration_seconds, error FROM jobs "
+                        "used_archetypes, rag_error, video_url, duration_seconds, error FROM jobs "
                         "ORDER BY created_at DESC LIMIT %s;",
                         (args.limit,),
                     )
@@ -679,9 +683,11 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                             "provider": r[4],
                             "model": r[5],
                             "status": r[6],
-                            "video_url": r[7],
-                            "duration_seconds": r[8],
-                            "error": r[9],
+                            "used_archetypes": r[7],
+                            "rag_error": r[8],
+                            "video_url": r[9],
+                            "duration_seconds": r[10],
+                            "error": r[11],
                         }
                         for r in cur.fetchall()
                     ]
@@ -701,15 +707,6 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                     }
                     for r in cur.fetchall()
                 ]
-            elif args.table == "manim_templates":
-                cur.execute(
-                    "SELECT id, name, category, description FROM manim_templates ORDER BY id LIMIT %s;",
-                    (args.limit,),
-                )
-                payload["rows"] = [
-                    {"id": r[0], "name": r[1], "category": r[2], "description": r[3]}
-                    for r in cur.fetchall()
-                ]
 
     if args.save_evidence:
         ev_path = _save_evidence(state, args.save_evidence, payload)
@@ -725,46 +722,34 @@ def cmd_rag_search(args: argparse.Namespace) -> int:
     import db  # noqa: E402
     from embeddings import embed_text  # noqa: E402
 
-    vec = embed_text(args.query)
-    if args.kind == "curriculum":
-        hits = db.search_curriculum(
-            query=args.query,
-            query_embedding=vec,
-            subject=args.subject,
-            grade=args.grade,
-            top_k=args.top_k,
-        )
-        results = [
-            {
-                "id": h.id,
-                "source_title": h.source_title,
-                "section_heading": h.section_heading,
-                "subject": h.subject,
-                "grade": h.grade,
-                "score": round(h.score, 6),
-                "preview": h.content[:180],
-            }
-            for h in hits
-        ]
-    else:
-        hits_tpl = db.search_templates(query=args.query, query_embedding=vec, top_k=args.top_k)
-        results = [
-            {
-                "id": t.id,
-                "name": t.name,
-                "category": t.category,
-                "description": t.description,
-                "score": round(t.score, 6),
-            }
-            for t in hits_tpl
-        ]
+    vec = embed_text(args.query, mode="query")
+    hits = db.search_curriculum(
+        query=args.query,
+        query_embedding=vec,
+        subject=args.subject,
+        grade=args.grade,
+        top_k=args.top_k,
+    )
+    results = [
+        {
+            "id": h.id,
+            "source_title": h.source_title,
+            "section_heading": h.section_heading,
+            "subject": h.subject,
+            "grade": h.grade,
+            "score": round(h.score, 6),
+            "cosine_sim": round(h.cosine_sim, 6),
+            "preview": h.content[:180],
+        }
+        for h in hits
+    ]
 
     payload = {
         "db_name": state["db_name"],
-        "kind": args.kind,
+        "kind": "curriculum",
         "query": args.query,
         "subject": args.subject,
-        "normalized_subject": db.normalize_subject(args.subject) if args.kind == "curriculum" else None,
+        "normalized_subject": db.normalize_subject(args.subject),
         "grade": args.grade,
         "top_k": args.top_k,
         "count": len(results),
@@ -1016,7 +1001,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_db = sub.add_parser("db-query", help="Read-only inspection of the isolated Postgres DB.")
     p_db.add_argument(
         "--table",
-        choices=["summary", "jobs", "curriculum_chunks", "manim_templates"],
+        choices=["summary", "jobs", "curriculum_chunks"],
         default="summary",
     )
     p_db.add_argument("--job-id", default=None)
@@ -1026,7 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_db.set_defaults(func=cmd_db_query)
 
     p_rag = sub.add_parser("rag-search", help="Run real Hybrid RRF search on isolated DB.")
-    p_rag.add_argument("--kind", choices=["curriculum", "templates"], required=True)
+    p_rag.add_argument("--kind", choices=["curriculum"], default="curriculum")
     p_rag.add_argument("--query", required=True)
     p_rag.add_argument("--subject", default=None)
     p_rag.add_argument("--grade", default=None)

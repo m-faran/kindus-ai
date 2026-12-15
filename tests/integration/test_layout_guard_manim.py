@@ -1,0 +1,125 @@
+"""Manim integration tests for layout_guard checks: overlap, bounds, leakage, occlusion, curves, badge."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import run_guarded_scene
+
+pytestmark = pytest.mark.manim
+
+
+def test_detects_overlapping_text_and_passes_clean_layout(tmp_path: Path) -> None:
+    overlapping = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        self.add(Text("Alpha Equation", font_size=30), Text("Beta Collision", font_size=30))
+        self.wait(0.2)
+"""
+    clean = """from manim import *
+from manim_layout import CaptionManager, make_title
+class GeneratedScene(Scene):
+    def construct(self):
+        captions = CaptionManager(self)
+        self.add(make_title("Top Header", color=BLUE))
+        captions.show("Bottom Caption", run_time=0.2)
+        self.wait(0.2)
+"""
+    bad_rep = run_guarded_scene(overlapping, tmp_path / "overlap")
+    assert bad_rep["prism_counts"]["overlap"] >= 1
+
+    good_rep = run_guarded_scene(clean, tmp_path / "clean")
+    assert good_rep["violations"] == []
+
+
+def test_detects_out_of_bounds_and_leakage(tmp_path: Path) -> None:
+    oob = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        self.add(Text("Edge Overflow", font_size=30).shift(RIGHT * 6.0))
+        self.wait(0.2)
+"""
+    leak = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        box = RoundedRectangle(width=1.4, height=0.8, color=BLUE)
+        lbl = Text("Overflowing container label text", font_size=28).move_to(box.get_center())
+        self.add(box, lbl)
+        self.wait(0.2)
+"""
+    oob_rep = run_guarded_scene(oob, tmp_path / "oob")
+    assert oob_rep["prism_counts"]["out_of_bounds"] >= 1
+
+    leak_rep = run_guarded_scene(leak, tmp_path / "leak")
+    assert leak_rep["prism_counts"]["leakage"] >= 1
+
+
+def test_z_order_occlusion_arrow_circle_rim_and_badge(tmp_path: Path) -> None:
+    occluded = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        lbl = Text("Nucleus (A*)", font_size=24)
+        cover = Circle(radius=1.2, fill_color=YELLOW, fill_opacity=0.9).move_to(lbl.get_center())
+        self.add(lbl, cover)
+        self.wait(0.2)
+"""
+    foreground = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        lbl = Text("Nucleus (A*)", font_size=24).set_z_index(10)
+        cover = Circle(radius=1.2, fill_color=YELLOW, fill_opacity=0.9).move_to(lbl.get_center())
+        self.add(lbl, cover)
+        self.wait(0.2)
+"""
+    arrow_pierce = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        title = Text("Ion Exchange Mechanism", font_size=28).to_edge(UP, buff=0.35)
+        self.add(title, Arrow(LEFT * 2 + UP * 1.5, UP * 3.6))
+        self.wait(0.2)
+"""
+    circle_rim = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        c = Circle(radius=1.2)
+        self.add(c, Text("Nucleus (X*)", font_size=24).move_to(c.get_top()))
+        self.wait(0.2)
+"""
+    badge_hit = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        self.add(Text("Badge clash", font_size=22).to_corner(UR, buff=0.2))
+        self.wait(0.2)
+"""
+    assert run_guarded_scene(occluded, tmp_path / "occ")["prism_counts"]["occlusion"] >= 1
+    assert run_guarded_scene(foreground, tmp_path / "fg")["violations"] == []
+    assert run_guarded_scene(arrow_pierce, tmp_path / "arr")["prism_counts"]["shape_overlap"] >= 1
+    assert run_guarded_scene(circle_rim, tmp_path / "rim")["prism_counts"]["shape_overlap"] >= 1
+    assert run_guarded_scene(badge_hit, tmp_path / "bdg", scene_badge="1 / 3")["prism_counts"]["overlap"] >= 1
+
+
+def test_curved_arrow_interior_clear_and_parametric_curve_collision_detected(tmp_path: Path) -> None:
+    curved_ok = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        arc = CurvedArrow(LEFT * 2.5, RIGHT * 2.5, angle=-TAU / 3, color=YELLOW)
+        lbl = Text("Inside Arc", font_size=22).set_z_index(10).move_to(DOWN * 0.2)
+        self.add(arc, lbl)
+        self.wait(0.2)
+"""
+    curve_hit = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        ax = Axes(x_range=[-3, 3, 1], y_range=[-1, 5, 1], x_length=6.0, y_length=3.5, axis_config={"include_numbers": False})
+        curve = ax.plot(lambda x: 0.5 * x * x, x_range=[-2.5, 2.5], color=YELLOW)
+        lbl = Text("Curve cuts here", font_size=24).set_z_index(10).move_to(ax.c2p(2.0, 2.0))
+        self.add(ax, curve, lbl)
+        self.wait(0.2)
+"""
+    curved_rep = run_guarded_scene(curved_ok, tmp_path / "curved_ok")
+    assert curved_rep["violations"] == []
+
+    curve_rep = run_guarded_scene(curve_hit, tmp_path / "curve_hit")
+    assert curve_rep["prism_counts"]["shape_overlap"] >= 1

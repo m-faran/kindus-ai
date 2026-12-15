@@ -7,7 +7,7 @@ import random
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from openai import APITimeoutError, APIStatusError, OpenAI, RateLimitError
 from pydantic import BaseModel
@@ -94,6 +94,7 @@ def embed_texts(
     config: EmbeddingConfig | None = None,
     client: Any | None = None,
     inter_batch_delay: float = 0.0,
+    mode: Literal["query", "passage"] = "passage",
 ) -> list[list[float]]:
     """Embed texts locally via fastembed ONNX or remotely via batched OpenAI-compat API."""
     if not texts:
@@ -102,8 +103,14 @@ def embed_texts(
     cfg = config or resolve_embedding_config()
     if client is None and cfg.provider == "local":
         embedder = _get_local_embedder(cfg.model)
+        if mode == "query" and hasattr(embedder, "query_embed"):
+            gen = embedder.query_embed(texts, batch_size=batch_size)
+        elif mode == "passage" and hasattr(embedder, "passage_embed"):
+            gen = embedder.passage_embed(texts, batch_size=batch_size)
+        else:
+            gen = embedder.embed(texts, batch_size=batch_size)
         vectors: list[list[float]] = []
-        for vec in embedder.embed(texts, batch_size=batch_size):
+        for vec in gen:
             vec_list = [float(x) for x in vec]
             if len(vec_list) != EMBEDDING_DIM:
                 raise RuntimeError(
@@ -155,9 +162,10 @@ def embed_text(
     text: str,
     config: EmbeddingConfig | None = None,
     client: Any | None = None,
+    mode: Literal["query", "passage"] = "query",
 ) -> list[float]:
     """Embed a single text string and return its 768-dimensional float vector."""
-    vectors = embed_texts([text], config=config, client=client)
+    vectors = embed_texts([text], config=config, client=client, mode=mode)
     if not vectors:
         raise RuntimeError("Embedding model returned an empty vector list.")
     return vectors[0]
