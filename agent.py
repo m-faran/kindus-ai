@@ -21,7 +21,7 @@ from openai import (
 from pydantic import BaseModel, ValidationError
 
 from repair_context import build_repair_context
-from schemas import LessonPlan, SceneSpec, StyleGuide
+from schemas import LessonPlan, SceneSpec, SharedContinuity, StyleGuide
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,8 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "default_model": "gemini-3.5-flash-lite",
         "default_planner_model": "gemini-4-hydrogen",
+        "default_planner_fallback_model": "gemini-3.8-flash",
+        "default_repair_model": "gemini-3.8-flash",
         "key_env": "GEMINI_API_KEY",
     },
 }
@@ -96,6 +98,7 @@ Design progression:
 STRICT OUTPUT RULES:
 - Output ONLY valid JSON matching the exact schema below (no markdown fences, no commentary).
 - Include a cohesive `style_guide` with `"background_color": "#0F172A"`, `"font_family": "DejaVu Sans"`, `"title_font_size": 28` (`<= 30`), `"caption_font_size": 22`, up to 3 accent Manim colors (`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, plus `GRAY_B` muted color), `entity_colors` mapping key concepts/objects to fixed colors across all scenes (e.g., `{"unit_circle": "BLUE", "sine_segment": "RED", "cosine_segment": "GREEN", "angle_arc": "YELLOW"}`), and concise `notation_conventions`.
+- Include `"shared_continuity"` locking ONE consistent worked example (`canonical_equations`, `key_values`, `axes_range`, `entity_roles`) reused unchanged across every scene so equations, numerical examples, and curve shapes never drift or contradict between scenes.
 - Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations following the 3-zone canvas (Title `y ∈ [2.9, 3.4]`, Diagram `y ∈ [-2.2, 2.5]`, Caption `y ∈ [-3.4, -2.8]`) inside `x ∈ [-6.2, 6.2]`, with zero LaTeX and no blank ending frames.
 - Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
 - Each scene's `narration_script` must be 1 to 2 crisp spoken teacher sentences (~15-28 words) written for natural speech (e.g., "sine of two theta equals two sine theta cosine theta"), synchronized with the visual steps.
@@ -119,6 +122,12 @@ Schema:
     "entity_colors": {"entity_name": "COLOR_NAME"},
     "notation_conventions": ["string"]
   },
+  "shared_continuity": {
+    "canonical_equations": ["string"],
+    "key_values": {"key": "value"},
+    "axes_range": "string",
+    "entity_roles": {"entity": "role"}
+  },
   "scenes": [
     {
       "scene_number": 1,
@@ -141,6 +150,8 @@ class LLMConfig(BaseModel):
     api_key: str
     model: str
     planner_model: str | None = None
+    planner_fallback_model: str | None = None
+    repair_model: str | None = None
 
 
 def resolve_llm_config(
@@ -154,6 +165,8 @@ def resolve_llm_config(
         os.getenv("CODER_MODEL", "").strip() or os.getenv("LLM_MODEL", "").strip()
     )
     explicit_planner_model = os.getenv("PLANNER_MODEL", "").strip()
+    explicit_planner_fallback = os.getenv("PLANNER_FALLBACK_MODEL", "").strip()
+    explicit_repair_model = os.getenv("REPAIR_MODEL", "").strip()
 
     if provider is None and explicit_base_url:
         if not explicit_api_key:
@@ -168,6 +181,8 @@ def resolve_llm_config(
             api_key=explicit_api_key,
             model=resolved_model,
             planner_model=explicit_planner_model or resolved_model,
+            planner_fallback_model=explicit_planner_fallback or None,
+            repair_model=explicit_repair_model or resolved_model,
         )
 
     chosen_provider = (provider or os.getenv("LLM_PROVIDER", "groq")).strip().lower()
@@ -191,12 +206,23 @@ def resolve_llm_config(
         or preset.get("default_planner_model")
         or resolved_model
     )
+    resolved_planner_fallback = (
+        explicit_planner_fallback
+        or (None if model else preset.get("default_planner_fallback_model"))
+    )
+    resolved_repair = (
+        explicit_repair_model
+        or (None if model else preset.get("default_repair_model"))
+        or resolved_model
+    )
     return LLMConfig(
         provider=chosen_provider,
         base_url=preset["base_url"],
         api_key=api_key,
         model=resolved_model,
         planner_model=resolved_planner,
+        planner_fallback_model=resolved_planner_fallback,
+        repair_model=resolved_repair,
     )
 
 
@@ -251,8 +277,10 @@ def build_scene_prompt(
     previous_summary: str | None = None,
     style_guide: StyleGuide | None = None,
     target_duration_seconds: float | None = None,
+    shared_continuity: SharedContinuity | None = None,
+    previous_summaries: list[str] | None = None,
 ) -> str:
-    """Build a focused Stage B codegen prompt from a Stage A SceneSpec, StyleGuide, and audio duration."""
+    """Build a focused Stage B codegen prompt from a Stage A SceneSpec, StyleGuide, and continuity state."""
     primitives = ", ".join(scene.recommended_primitives) if scene.recommended_primitives else "Text, Dot, Arrow"
     parts = [
         f"Lesson Topic: {lesson_topic}",
@@ -278,7 +306,29 @@ def build_scene_prompt(
             + (f"entity_colors=[{entity_map}], " if entity_map else "")
             + f"notation=[{conventions}]."
         )
-    if previous_summary:
+    if shared_continuity is not None:
+        sc_bits: list[str] = []
+        if shared_continuity.canonical_equations:
+            sc_bits.append("equations=[" + "; ".join(shared_continuity.canonical_equations) + "]")
+        if shared_continuity.key_values:
+            sc_bits.append(
+                "key_values=[" + ", ".join(f"{k}={v}" for k, v in shared_continuity.key_values.items()) + "]"
+            )
+        if shared_continuity.axes_range:
+            sc_bits.append(f"axes_range={shared_continuity.axes_range}")
+        if shared_continuity.entity_roles:
+            sc_bits.append(
+                "entity_roles=[" + ", ".join(f"{k}:{v}" for k, v in shared_continuity.entity_roles.items()) + "]"
+            )
+        if sc_bits:
+            parts.append(
+                "Shared Continuity Contract (keep these exact equations, values, and roles across scenes): "
+                + "; ".join(sc_bits)
+            )
+    if previous_summaries:
+        ledger_lines = "\n".join(f"- {item}" for item in previous_summaries)
+        parts.append(f"Prior Scenes Ledger:\n{ledger_lines}")
+    elif previous_summary:
         parts.append(f"Context from previous scene: {previous_summary}")
     if target_duration_seconds is not None:
         parts.append(
@@ -329,6 +379,7 @@ class ManimAgent:
         response_format: dict[str, Any] | None = None,
         strip_code: bool = True,
         model_override: str | None = None,
+        timeout_override: float | None = None,
     ) -> str:
         last_exc: Exception | None = None
         active_response_format = response_format
@@ -343,6 +394,8 @@ class ManimAgent:
                 }
                 if active_response_format is not None:
                     kwargs["response_format"] = active_response_format
+                if timeout_override is not None:
+                    kwargs["timeout"] = timeout_override
 
                 response = self.client.chat.completions.create(**kwargs)
                 content = response.choices[0].message.content or ""
@@ -366,6 +419,50 @@ class ManimAgent:
         assert last_exc is not None
         raise last_exc
 
+    def _complete_with_fallback(
+        self,
+        candidates: list[str | None],
+        messages: list[dict[str, str]],
+        *,
+        role_label: str,
+        temperature: float,
+        response_format: dict[str, Any] | None = None,
+        strip_code: bool = True,
+    ) -> str:
+        """Try ordered candidate models, failing fast on transient errors before the final fallback."""
+        chain: list[str] = []
+        for cand in candidates:
+            if cand and cand not in chain:
+                chain.append(cand)
+        assert chain, "Model candidate chain must not be empty."
+
+        for idx, candidate in enumerate(chain):
+            is_last = idx == len(chain) - 1
+            try:
+                return self._complete(
+                    messages=messages,
+                    temperature=temperature,
+                    max_retries=4 if is_last else 1,
+                    response_format=response_format,
+                    strip_code=strip_code,
+                    model_override=candidate,
+                    timeout_override=None if is_last else 25.0,
+                )
+            except (RateLimitError, APITimeoutError, NotFoundError, APIStatusError) as exc:
+                if is_last:
+                    raise
+                if isinstance(exc, APIStatusError) and exc.status_code < 500 and exc.status_code not in (404, 429):
+                    raise
+                logger.warning(
+                    "%s model '%s' unavailable (%s); falling back to '%s'.",
+                    role_label,
+                    candidate,
+                    type(exc).__name__,
+                    chain[idx + 1],
+                )
+
+        raise RuntimeError(f"Exhausted {role_label} candidate chain: {chain}")
+
     def plan_lesson(
         self,
         topic: str,
@@ -380,7 +477,7 @@ class ManimAgent:
             f"Topic: {topic}\n"
             f"Subject: {subject}\n"
             f"Target Grade: {grade_display}\n\n"
-            "Split this topic into 3 to 4 sequential visual scenes with a shared `style_guide` and `visual_archetype`. "
+            "Split this topic into 3 to 4 sequential visual scenes with a shared `style_guide`, `shared_continuity`, and `visual_archetype`. "
             "Output ONLY valid JSON matching the schema."
         )
         if extra_context:
@@ -391,37 +488,21 @@ class ManimAgent:
             {"role": "user", "content": user_prompt},
         ]
 
-        preferred_planner = self.config.planner_model or self.config.model
+        planner_chain = [
+            self.config.planner_model,
+            self.config.planner_fallback_model,
+            self.config.model,
+        ]
         last_err: Exception | None = None
         for attempt in range(max_attempts):
-            try:
-                raw_json = self._complete(
-                    messages=messages,
-                    temperature=0.2,
-                    max_retries=2 if preferred_planner != self.config.model else 4,
-                    response_format={"type": "json_object"},
-                    strip_code=False,
-                    model_override=preferred_planner,
-                )
-            except (RateLimitError, APITimeoutError, NotFoundError, APIStatusError) as exc:
-                if preferred_planner == self.config.model:
-                    raise
-                if isinstance(exc, APIStatusError) and exc.status_code < 500 and exc.status_code not in (404, 429):
-                    raise
-                logger.warning(
-                    "Planner model '%s' unavailable (%s); falling back to coder model '%s'.",
-                    preferred_planner,
-                    type(exc).__name__,
-                    self.config.model,
-                )
-                preferred_planner = self.config.model
-                raw_json = self._complete(
-                    messages=messages,
-                    temperature=0.2,
-                    response_format={"type": "json_object"},
-                    strip_code=False,
-                    model_override=self.config.model,
-                )
+            raw_json = self._complete_with_fallback(
+                planner_chain,
+                messages,
+                role_label="Planner",
+                temperature=0.2,
+                response_format={"type": "json_object"},
+                strip_code=False,
+            )
 
             try:
                 return LessonPlan.model_validate_json(raw_json)
@@ -472,7 +553,7 @@ class ManimAgent:
         broken_code: str,
         error_feedback: str,
     ) -> str:
-        """Patch a broken Manim Scene script using line-numbered code and live API signatures."""
+        """Patch a broken Manim Scene script using tiered repair escalation with fallback."""
         smart_context = build_repair_context(broken_code, error_feedback)
         user_prompt = (
             f"Topic: {topic}\n\n"
@@ -480,10 +561,13 @@ class ManimAgent:
             "Fix ONLY the reported error while preserving all existing diagrams, axes, grids, vectors, "
             "and mathematical steps, and output ONLY the complete corrected raw Python script."
         )
-        return self._complete(
+        return self._complete_with_fallback(
+            [self.config.repair_model, self.config.model],
             messages=[
                 {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
+            role_label="Repair",
             temperature=0.1,
+            strip_code=True,
         )

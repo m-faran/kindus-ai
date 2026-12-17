@@ -67,7 +67,7 @@ def execute_lesson_scenes(
         "shape_overlap": 0,
     }
     used_fallback_scenes = 0
-    previous_summary: str | None = None
+    scene_ledger: list[str] = []
     has_audio = False
     total_scenes = len(plan.scenes)
 
@@ -97,9 +97,11 @@ def execute_lesson_scenes(
             lesson_topic=plan.topic,
             scene=scene,
             total_scenes=total_scenes,
-            previous_summary=previous_summary,
+            previous_summary=scene_ledger[-1] if scene_ledger else None,
             style_guide=plan.style_guide,
             target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
+            shared_continuity=plan.shared_continuity,
+            previous_summaries=list(scene_ledger),
         )
         render_res = render_with_self_healing(
             topic=scene_prompt,
@@ -129,7 +131,9 @@ def execute_lesson_scenes(
                 raise RuntimeError(
                     f"Scene {scene.scene_number} ({scene.scene_title}) failed: {err_msg}"
                 )
-            previous_summary = f"Scene {idx + 1} ({scene.scene_title}) visually covered: {scene.caption_summary}"
+            scene_ledger.append(
+                f"Scene {scene.scene_number} ({scene.scene_title}): {scene.caption_summary}"
+            )
             continue
 
         clip_path = Path(render_res.mp4_path)
@@ -140,7 +144,9 @@ def execute_lesson_scenes(
             has_audio = True
 
         scene_mp4s.append(clip_path)
-        previous_summary = f"{scene.scene_title}: {scene.caption_summary}"
+        scene_ledger.append(
+            f"Scene {scene.scene_number} ({scene.scene_title}): {scene.caption_summary}"
+        )
 
     all_scenes_ok = len(scene_mp4s) == total_scenes and total_scenes > 0
     partial_success = bool(scene_mp4s) and not all_scenes_ok

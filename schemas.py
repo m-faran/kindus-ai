@@ -40,10 +40,18 @@ class StyleGuide(BaseModel):
     notation_conventions: list[str] = Field(default_factory=list)
 
 
+class SharedContinuity(BaseModel):
+    canonical_equations: list[str] = Field(default_factory=list)
+    key_values: dict[str, str] = Field(default_factory=dict)
+    axes_range: str = ""
+    entity_roles: dict[str, str] = Field(default_factory=dict)
+
+
 class LessonPlan(BaseModel):
     topic: str = Field(min_length=2)
     target_grade: str = "high school"
     style_guide: StyleGuide = Field(default_factory=StyleGuide)
+    shared_continuity: SharedContinuity = Field(default_factory=SharedContinuity)
     scenes: list[SceneSpec] = Field(min_length=3, max_length=4)
 
 

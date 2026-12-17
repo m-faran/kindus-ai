@@ -10,7 +10,7 @@ import pytest
 from renderer import probe_mp4
 from tts import is_tts_available, synthesize_scene_audio
 from video_stitcher import mux_scene_audio, probe_media_streams, stitch_videos
-from visual_qa import extract_contact_sheet, inspect_video_keyframes
+from visual_qa import _pick_steady_timestamps, extract_contact_sheet, inspect_video_keyframes
 
 
 @pytest.mark.ffmpeg
@@ -24,7 +24,13 @@ def test_stitch_synthetic_clips_and_contact_sheet_fail_closed(
     info = stitch_videos([synthetic_mp4, synthetic_mp4], stitched, has_audio=False)
     assert info["codec_name"] == "h264"
     assert info["pix_fmt"] == "yuv420p"
-    assert float(info["duration"]) >= 1.8
+    dur = float(info["duration"])
+    assert dur >= 1.8
+
+    stamps = _pick_steady_timestamps(stitched, dur)
+    assert len(stamps) == 4
+    assert stamps == sorted(stamps)
+    assert all(0.05 <= t <= dur - 0.05 for t in stamps)
 
     sheet = extract_contact_sheet(stitched, tmp_path / "sheet.png")
     assert sheet.exists()

@@ -51,7 +51,7 @@ class GeneratedScene(Scene):
             Text("(2, 4)", font_size=20, color=ORANGE),
             dot,
             direction=UR,
-            obstacles=[axes, axis_labels, eq_box, dot],
+            obstacles=[axes, curve, axis_labels, eq_box, dot],
         )
         self.play(FadeIn(dot), Write(dot_lbl), run_time=0.8)
         self.wait(2.0)

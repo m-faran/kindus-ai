@@ -20,6 +20,7 @@ from manim import (
     Line,
     Mobject,
     ORANGE,
+    ParametricFunction,
     PINK,
     PURPLE,
     RED,
@@ -38,10 +39,10 @@ from manim import (
 
 SAFE_X_MAX = 6.2
 SAFE_Y_MAX = 3.4
-STAGE_TOP = 2.45
+STAGE_TOP = 2.30
 STAGE_BOTTOM = -2.35
 STAGE_MAX_WIDTH = 11.8
-STAGE_MAX_HEIGHT = 4.5
+STAGE_MAX_HEIGHT = 4.35
 DEFAULT_FONT = "DejaVu Sans"
 
 _COLOR_MAP: dict[str, Any] = {
@@ -154,7 +155,7 @@ def make_card(
 ) -> VGroup:
     """Create an auto-sized card with fitted title and optional body text inside."""
     col = resolve_color(color)
-    inner_max_w = max(1.2, width - 0.5)
+    inner_max_w = max(1.2, width - 0.65)
     title_mob = Text(title, font_size=22, color=col, font=font)
     if title_mob.width > inner_max_w:
         title_mob.scale_to_fit_width(inner_max_w)
@@ -169,7 +170,7 @@ def make_card(
     else:
         content = title_mob
 
-    box_w = max(width, content.width + 0.5)
+    box_w = max(width, content.width + 0.65)
     box_h = max(min_height, content.height + 0.45)
     box = RoundedRectangle(
         corner_radius=0.16,
@@ -196,12 +197,12 @@ def make_equation_box(
     """Create a fitted Unicode equation centered inside a rounded highlight box."""
     col = resolve_color(color)
     eq = Text(equation, font_size=font_size, color=col, font=font)
-    if eq.width > max_width - 0.7:
-        eq.scale_to_fit_width(max_width - 0.7)
+    if eq.width > max_width - 0.85:
+        eq.scale_to_fit_width(max_width - 0.85)
     eq.set_z_index(10)
     box = RoundedRectangle(
         corner_radius=0.14,
-        width=eq.width + 0.7,
+        width=eq.width + 0.85,
         height=eq.height + 0.42,
         color=col,
         fill_color=col,
@@ -222,6 +223,24 @@ def _bbox(mob: Mobject) -> tuple[float, float, float, float]:
     )
 
 
+def _padded_bbox(mob: Mobject, pad: float = 0.08) -> tuple[float, float, float, float]:
+    x0, y0, x1, y1 = _bbox(mob)
+    return (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+
+
+def _sample_curve_points(mob: Mobject, steps: int = 17) -> list[tuple[float, float]] | None:
+    if not hasattr(mob, "point_from_proportion"):
+        return None
+    pts: list[tuple[float, float]] = []
+    try:
+        for t in np.linspace(0.0, 1.0, steps):
+            pt = mob.point_from_proportion(float(t))
+            pts.append((float(pt[0]), float(pt[1])))
+    except Exception:  # noqa: BLE001
+        return None
+    return pts
+
+
 def _overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     dx = min(a[2], b[2]) - max(a[0], b[0])
     dy = min(a[3], b[3]) - max(a[1], b[1])
@@ -237,12 +256,22 @@ def place_label_with_clearance(
     obstacles: Iterable[Mobject] | None = None,
     buff: float = 0.28,
 ) -> Mobject:
-    """Place a label beside anchor avoiding obstacles and stage borders."""
+    """Place a label beside anchor avoiding obstacles, curves, and stage borders."""
     label.set_z_index(10)
-    obs_boxes = [_bbox(o) for o in (obstacles or []) if o is not label]
+    obs_boxes: list[tuple[float, float, float, float]] = []
+    curve_point_sets: list[list[tuple[float, float]]] = []
+    for o in obstacles or []:
+        if o is label:
+            continue
+        if isinstance(o, (ParametricFunction, Line, Arrow)):
+            pts = _sample_curve_points(o, steps=17)
+            if pts:
+                curve_point_sets.append(pts)
+                continue
+        obs_boxes.append(_padded_bbox(o, pad=0.08))
 
     candidate_dirs = [direction, UP, DOWN, RIGHT, LEFT, UR, UL, DR, DL]
-    candidate_buffs = [buff, buff + 0.16, buff + 0.34]
+    candidate_buffs = [buff, buff + 0.16, buff + 0.34, buff + 0.55]
 
     best_pos = None
     best_penalty: tuple[float, float] | None = None
@@ -258,18 +287,23 @@ def place_label_with_clearance(
                 out_pen += lx1 - SAFE_X_MAX
             if ly0 < STAGE_BOTTOM - 0.15:
                 out_pen += (STAGE_BOTTOM - 0.15) - ly0
-            if ly1 > STAGE_TOP + 0.15:
-                out_pen += ly1 - (STAGE_TOP + 0.15)
+            if ly1 > STAGE_TOP:
+                out_pen += ly1 - STAGE_TOP
             # Avoid top-right scene badge
             if lx1 > 4.9 and ly1 > 2.3:
                 out_pen += 5.0
 
             overlap_pen = sum(_overlap_area((lx0, ly0, lx1, ly1), ob) for ob in obs_boxes)
-            penalty = (round(out_pen + overlap_pen * 10.0, 5), b)
+            curve_hits = 0
+            px0, py0, px1, py1 = lx0 - 0.10, ly0 - 0.10, lx1 + 0.10, ly1 + 0.10
+            for pts in curve_point_sets:
+                curve_hits += sum(1 for px, py in pts if px0 <= px <= px1 and py0 <= py <= py1)
+            total_overlap = overlap_pen * 10.0 + curve_hits * 0.5
+            penalty = (round(out_pen + total_overlap, 5), b)
             if best_penalty is None or penalty < best_penalty:
                 best_penalty = penalty
                 best_pos = label.get_center().copy()
-            if out_pen == 0.0 and overlap_pen == 0.0:
+            if out_pen == 0.0 and total_overlap == 0.0:
                 return label
 
     if best_pos is not None:
@@ -307,12 +341,16 @@ def _layout_flow(
         arrows.append(arrow)
         if labels and idx < len(labels) and labels[idx].strip():
             lbl = Text(labels[idx].strip(), font_size=18, color=col, font=DEFAULT_FONT)
+            if horizontal:
+                max_lbl_w = max(0.85, buff - 0.14)
+                if lbl.width > max_lbl_w:
+                    lbl.scale_to_fit_width(max_lbl_w)
             place_label_with_clearance(
                 lbl,
                 arrow,
                 direction=label_dir,
                 obstacles=[*items, *arrows, *label_mobs],
-                buff=0.2,
+                buff=0.28,
             )
             label_mobs.append(lbl)
 

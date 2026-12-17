@@ -51,13 +51,65 @@ def _get_video_duration(mp4_path: Path) -> float:
     return duration
 
 
+def _pick_steady_timestamps(mp4_path: Path, duration: float) -> list[float]:
+    """Choose 4 quartile timestamps favoring steady, foreground-rich hold frames over mid-fade frames."""
+    fallback = [max(0.05, min(duration - 0.05, duration * pct)) for pct in (0.20, 0.45, 0.70, 0.90)]
+    if duration < 1.5:
+        return fallback
+
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="kindus_steady_") as scan_dir:
+            scan_path = Path(scan_dir)
+            scan_cmd = [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(mp4_path),
+                "-vf",
+                "fps=2,scale=160:90",
+                str(scan_path / "f_%04d.png"),
+            ]
+            proc = subprocess.run(scan_cmd, capture_output=True, text=True, timeout=20, check=False)
+            frame_files = sorted(scan_path.glob("f_*.png"))
+            if proc.returncode != 0 or len(frame_files) < 4:
+                return fallback
+
+            arrs = [np.asarray(Image.open(fp).convert("RGB"), dtype=np.float32) for fp in frame_files]
+            n = len(arrs)
+            bg_rgb = np.median(arrs[0].reshape(-1, 3), axis=0)
+            fg = [float(np.mean(np.abs(a - bg_rgb))) for a in arrs]
+            motion = [0.0] + [float(np.mean(np.abs(arrs[i] - arrs[i - 1]))) for i in range(1, n)]
+
+            windows = ((0.10, 0.32), (0.33, 0.58), (0.59, 0.82), (0.83, 0.98))
+            chosen: list[float] = []
+            for lo_pct, hi_pct in windows:
+                indices = [i for i in range(n) if lo_pct * duration <= (i + 0.5) * 0.5 <= hi_pct * duration]
+                if not indices:
+                    i_lo = max(0, min(n - 1, int(lo_pct * (n - 1))))
+                    i_hi = max(i_lo, min(n - 1, int(hi_pct * (n - 1))))
+                    indices = list(range(i_lo, i_hi + 1))
+                max_fg = max(fg[i] for i in indices)
+                rich = [i for i in indices if fg[i] >= 0.75 * max_fg] or indices
+                best_i = min(rich, key=lambda i: (round(motion[i], 3), -fg[i]))
+                ts = max(0.05, min(duration - 0.05, (best_i + 0.5) * 0.5))
+                chosen.append(round(ts, 2))
+            return chosen
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
 def extract_contact_sheet(mp4_path: Path, output_png: Path) -> Path:
-    """Extract 4 keyframes (20%, 45%, 70%, 90%) and stitch into a 2x2 1280x720 PNG."""
+    """Extract 4 steady keyframes (one per quartile) and stitch into a 2x2 1280x720 PNG."""
     if not mp4_path.exists():
         raise FileNotFoundError(f"MP4 not found for contact sheet: {mp4_path}")
 
     duration = _get_video_duration(mp4_path)
-    timestamps = [max(0.05, min(duration - 0.05, duration * pct)) for pct in (0.20, 0.45, 0.70, 0.90)]
+    timestamps = _pick_steady_timestamps(mp4_path, duration)
     output_png.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="kindus_qa_") as tmp_dir:
