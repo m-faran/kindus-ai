@@ -123,3 +123,19 @@ class GeneratedScene(Scene):
 
     curve_rep = run_guarded_scene(curve_hit, tmp_path / "curve_hit")
     assert curve_rep["prism_counts"]["shape_overlap"] >= 1
+
+
+def test_prism_counts_deduplicates_static_collisions_across_wait_checkpoints(tmp_path: Path) -> None:
+    static_collision = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        c = Circle(radius=1.2)
+        self.add(c, Text("Static Collision", font_size=24).move_to(c.get_top()))
+        self.wait(0.2)
+        self.wait(0.2)
+        self.wait(0.2)
+"""
+    rep = run_guarded_scene(static_collision, tmp_path / "dedup_waits")
+    assert rep["checkpoints"] >= 4
+    assert rep["prism_counts"]["shape_overlap"] == 1
+    assert len(rep["violations"]) >= 3

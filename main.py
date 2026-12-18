@@ -211,6 +211,7 @@ async def run_lesson_job(job_id: str, request: LessonRequest, config: LLMConfig)
                 video_url=f"/videos/{job_id}.mp4",
                 video_path=exec_res.mp4_path,
                 duration_seconds=exec_res.video_duration_seconds,
+                scene_durations=exec_res.scene_durations,
             )
     except Exception as exc:  # noqa: BLE001
         await asyncio.to_thread(_update_job, job, status="failed", error=str(exc))

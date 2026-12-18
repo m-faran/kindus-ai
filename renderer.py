@@ -121,6 +121,7 @@ def render_with_self_healing(
     enable_visual_qa: bool | None = None,
     style_guide: StyleGuide | None = None,
     scene_badge: str | None = None,
+    initial_code: str | None = None,
 ) -> RenderResult:
     """Generate, AST-validate, layout-guard, visual-QA, and render with self-healing."""
     start_time = time.monotonic()
@@ -176,7 +177,9 @@ def render_with_self_healing(
                 }
 
         for attempt in range(1, max_attempts + 1):
-            if attempt == 1:
+            if attempt == 1 and initial_code is not None:
+                code = initial_code
+            elif attempt == 1:
                 code = agent.generate_scene_code(topic, extra_context=extra_context)
             else:
                 code = agent.repair_scene_code(topic, code, last_error)

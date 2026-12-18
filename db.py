@@ -149,6 +149,7 @@ def init_db() -> None:
         video_url TEXT,
         video_path TEXT,
         duration_seconds DOUBLE PRECISION,
+        scene_durations JSONB NOT NULL DEFAULT '[]'::jsonb,
         error TEXT
     );
 
@@ -156,6 +157,7 @@ def init_db() -> None:
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS style_guide JSONB;
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS used_archetypes JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS rag_error TEXT;
+    ALTER TABLE jobs ADD COLUMN IF NOT EXISTS scene_durations JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE jobs ALTER COLUMN grade DROP NOT NULL;
 
     CREATE TABLE IF NOT EXISTS rag_metadata (
@@ -573,9 +575,9 @@ def save_job(job: LessonStatusResponse) -> None:
     INSERT INTO jobs (
         job_id, topic, subject, grade, provider, model, planner_model, status,
         created_at, updated_at, style_guide, scenes, retrieved_sources, used_archetypes,
-        rag_error, video_url, video_path, duration_seconds, error
+        rag_error, video_url, video_path, duration_seconds, scene_durations, error
     )
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s::jsonb, %s)
     ON CONFLICT (job_id) DO UPDATE SET
         planner_model = EXCLUDED.planner_model,
         status = EXCLUDED.status,
@@ -588,6 +590,7 @@ def save_job(job: LessonStatusResponse) -> None:
         video_url = EXCLUDED.video_url,
         video_path = EXCLUDED.video_path,
         duration_seconds = EXCLUDED.duration_seconds,
+        scene_durations = EXCLUDED.scene_durations,
         error = EXCLUDED.error;
     """
     style_json = (
@@ -612,6 +615,7 @@ def save_job(job: LessonStatusResponse) -> None:
         job.video_url,
         job.video_path,
         job.duration_seconds,
+        json.dumps(job.scene_durations),
         job.error,
     )
     with get_connection() as conn:
@@ -632,6 +636,12 @@ def _row_to_job(row: tuple[Any, ...]) -> LessonStatusResponse:
     scenes_data = row[11] if isinstance(row[11], list) else json.loads(row[11] or "[]")
     sources_data = row[12] if isinstance(row[12], list) else json.loads(row[12] or "[]")
     archetypes_data = row[13] if isinstance(row[13], list) else json.loads(row[13] or "[]")
+    scene_durs_raw = row[19] if len(row) > 19 else []
+    scene_durs_data = (
+        scene_durs_raw
+        if isinstance(scene_durs_raw, list)
+        else json.loads(scene_durs_raw or "[]")
+    )
     return LessonStatusResponse(
         job_id=row[0],
         topic=row[1],
@@ -651,6 +661,7 @@ def _row_to_job(row: tuple[Any, ...]) -> LessonStatusResponse:
         video_url=row[15],
         video_path=row[16],
         duration_seconds=row[17],
+        scene_durations=[float(x) for x in scene_durs_data],
         error=row[18],
     )
 
@@ -659,7 +670,7 @@ def get_job(job_id: str) -> LessonStatusResponse | None:
     sql = """
     SELECT job_id, topic, subject, grade, provider, model, planner_model, status,
            created_at, updated_at, style_guide, scenes, retrieved_sources, used_archetypes,
-           rag_error, video_url, video_path, duration_seconds, error
+           rag_error, video_url, video_path, duration_seconds, error, scene_durations
     FROM jobs
     WHERE job_id = %s;
     """
@@ -674,7 +685,7 @@ def list_jobs(limit: int = 50) -> list[LessonStatusResponse]:
     sql = """
     SELECT job_id, topic, subject, grade, provider, model, planner_model, status,
            created_at, updated_at, style_guide, scenes, retrieved_sources, used_archetypes,
-           rag_error, video_url, video_path, duration_seconds, error
+           rag_error, video_url, video_path, duration_seconds, error, scene_durations
     FROM jobs
     ORDER BY created_at DESC
     LIMIT %s;

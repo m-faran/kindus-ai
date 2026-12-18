@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -10,9 +11,21 @@ from pydantic import BaseModel, Field
 
 from agent import ManimAgent, build_scene_prompt
 from renderer import RenderResult, probe_mp4, render_with_self_healing
+from scene_compiler import compile_axes_plot_scene
 from schemas import LessonPlan, SceneSpec
 from templates.layout_skeletons import format_skeleton_context
 from video_stitcher import mux_scene_audio, stitch_videos
+
+logger = logging.getLogger(__name__)
+
+
+def _probe_clip_duration(clip_path: Path) -> float:
+    try:
+        meta = probe_mp4(clip_path)
+        return round(float(meta.get("duration", "0")), 2)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not probe clip duration for %s: %s", clip_path, exc)
+        return 0.0
 
 
 class LessonExecutionResult(BaseModel):
@@ -20,6 +33,7 @@ class LessonExecutionResult(BaseModel):
     partial_success: bool = False
     mp4_path: str | None = None
     video_duration_seconds: float = 0.0
+    scene_durations: list[float] = Field(default_factory=list)
     scenes_total: int = 0
     scenes_passed: int = 0
     used_fallback_scenes: int = 0
@@ -58,6 +72,7 @@ def execute_lesson_scenes(
             tts_active = False
 
     scene_mp4s: list[Path] = []
+    scene_durations: list[float] = []
     used_archetypes: list[str] = []
     prism_totals: dict[str, int] = {
         "overlap": 0,
@@ -103,6 +118,24 @@ def execute_lesson_scenes(
             shared_continuity=plan.shared_continuity,
             previous_summaries=list(scene_ledger),
         )
+        compiled_initial_code: str | None = None
+        if scene.visual_archetype == "axes_plot" and hasattr(coder, "generate_axes_plot_spec"):
+            try:
+                axes_spec = coder.generate_axes_plot_spec(scene_prompt, max_attempts=2)
+                compiled_initial_code = compile_axes_plot_scene(
+                    axes_spec,
+                    style_guide=plan.style_guide,
+                    target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "AxesPlotSpec compilation fallback for scene %d (%s): %s",
+                    scene.scene_number,
+                    scene.scene_title,
+                    exc,
+                )
+                compiled_initial_code = None
+
         render_res = render_with_self_healing(
             topic=scene_prompt,
             agent=coder,
@@ -115,6 +148,7 @@ def execute_lesson_scenes(
             enable_visual_qa=True,
             style_guide=plan.style_guide,
             scene_badge=f"{idx + 1} / {total_scenes}",
+            initial_code=compiled_initial_code,
         )
 
         for key in prism_totals:
@@ -144,6 +178,7 @@ def execute_lesson_scenes(
             has_audio = True
 
         scene_mp4s.append(clip_path)
+        scene_durations.append(_probe_clip_duration(clip_path))
         scene_ledger.append(
             f"Scene {scene.scene_number} ({scene.scene_title}): {scene.caption_summary}"
         )
@@ -166,6 +201,7 @@ def execute_lesson_scenes(
         partial_success=partial_success,
         mp4_path=out_mp4,
         video_duration_seconds=video_duration,
+        scene_durations=scene_durations,
         scenes_total=total_scenes,
         scenes_passed=len(scene_mp4s),
         used_fallback_scenes=used_fallback_scenes,

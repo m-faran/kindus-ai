@@ -51,9 +51,62 @@ def _get_video_duration(mp4_path: Path) -> float:
     return duration
 
 
-def _pick_steady_timestamps(mp4_path: Path, duration: float) -> list[float]:
-    """Choose 4 quartile timestamps favoring steady, foreground-rich hold frames over mid-fade frames."""
-    fallback = [max(0.05, min(duration - 0.05, duration * pct)) for pct in (0.20, 0.45, 0.70, 0.90)]
+def _build_time_windows(
+    duration: float,
+    scene_durations: list[float] | None = None,
+) -> list[tuple[float, float]]:
+    """Build 4 non-overlapping time windows covering recorded scenes or late-biased quartiles."""
+    valid_durs = [float(d) for d in (scene_durations or []) if float(d) > 0.0]
+    if len(valid_durs) >= 2:
+        total = sum(valid_durs)
+        scale = duration / total if total > 0.0 else 1.0
+        scaled = [d * scale for d in valid_durs]
+        segments: list[tuple[float, float]] = []
+        cursor = 0.0
+        for d in scaled:
+            segments.append((cursor, d))
+            cursor += d
+
+        n_scenes = len(segments)
+        if n_scenes == 2:
+            (s0, d0), (s1, d1) = segments
+            return [
+                (s0 + 0.45 * d0, s0 + 0.65 * d0),
+                (s0 + 0.75 * d0, s0 + 0.95 * d0),
+                (s1 + 0.45 * d1, s1 + 0.65 * d1),
+                (s1 + 0.75 * d1, s1 + 0.95 * d1),
+            ]
+        if n_scenes == 3:
+            (s0, d0), (s1, d1), (s2, d2) = segments
+            return [
+                (s0 + 0.70 * d0, s0 + 0.95 * d0),
+                (s1 + 0.70 * d1, s1 + 0.95 * d1),
+                (s2 + 0.45 * d2, s2 + 0.65 * d2),
+                (s2 + 0.80 * d2, s2 + 0.96 * d2),
+            ]
+        chosen_idxs = [0, 1, 2, 3] if n_scenes == 4 else [0, 1, n_scenes - 2, n_scenes - 1]
+        return [
+            (segments[i][0] + 0.70 * segments[i][1], segments[i][0] + 0.95 * segments[i][1])
+            for i in chosen_idxs
+        ]
+
+    return [
+        (lo * duration, hi * duration)
+        for lo, hi in ((0.15, 0.30), (0.40, 0.55), (0.65, 0.80), (0.85, 0.96))
+    ]
+
+
+def _pick_steady_timestamps(
+    mp4_path: Path,
+    duration: float,
+    scene_durations: list[float] | None = None,
+) -> list[float]:
+    """Choose 4 keyframes favoring late steady hold frames within scene or quartile windows."""
+    windows = _build_time_windows(duration, scene_durations)
+    fallback = [
+        round(max(0.05, min(duration - 0.05, 0.5 * (lo_t + hi_t))), 2)
+        for lo_t, hi_t in windows
+    ]
     if duration < 1.5:
         return fallback
 
@@ -85,31 +138,41 @@ def _pick_steady_timestamps(mp4_path: Path, duration: float) -> list[float]:
             fg = [float(np.mean(np.abs(a - bg_rgb))) for a in arrs]
             motion = [0.0] + [float(np.mean(np.abs(arrs[i] - arrs[i - 1]))) for i in range(1, n)]
 
-            windows = ((0.10, 0.32), (0.33, 0.58), (0.59, 0.82), (0.83, 0.98))
             chosen: list[float] = []
-            for lo_pct, hi_pct in windows:
-                indices = [i for i in range(n) if lo_pct * duration <= (i + 0.5) * 0.5 <= hi_pct * duration]
+            for lo_t, hi_t in windows:
+                win_lo = max(0.05, lo_t)
+                win_hi = min(duration - 0.05, hi_t)
+                indices = [i for i in range(n) if lo_t <= (i + 0.5) * 0.5 <= hi_t]
                 if not indices:
-                    i_lo = max(0, min(n - 1, int(lo_pct * (n - 1))))
-                    i_hi = max(i_lo, min(n - 1, int(hi_pct * (n - 1))))
-                    indices = list(range(i_lo, i_hi + 1))
-                max_fg = max(fg[i] for i in indices)
-                rich = [i for i in indices if fg[i] >= 0.75 * max_fg] or indices
-                best_i = min(rich, key=lambda i: (round(motion[i], 3), -fg[i]))
-                ts = max(0.05, min(duration - 0.05, (best_i + 0.5) * 0.5))
+                    target_t = 0.5 * (lo_t + hi_t)
+                    best_i = min(range(n), key=lambda i: abs((i + 0.5) * 0.5 - target_t))
+                    ts = max(0.05, min(duration - 0.05, (best_i + 0.5) * 0.5))
+                else:
+                    max_fg = max(fg[i] for i in indices)
+                    rich = [i for i in indices if fg[i] >= 0.75 * max_fg] or indices
+                    best_i = min(rich, key=lambda i: (round(motion[i], 3), -fg[i], -i))
+                    ts = (best_i + 0.5) * 0.5
+                    if win_lo <= win_hi:
+                        ts = max(win_lo, min(win_hi, ts))
+                    else:
+                        ts = max(0.05, min(duration - 0.05, ts))
                 chosen.append(round(ts, 2))
             return chosen
     except Exception:  # noqa: BLE001
         return fallback
 
 
-def extract_contact_sheet(mp4_path: Path, output_png: Path) -> Path:
-    """Extract 4 steady keyframes (one per quartile) and stitch into a 2x2 1280x720 PNG."""
+def extract_contact_sheet(
+    mp4_path: Path,
+    output_png: Path,
+    scene_durations: list[float] | None = None,
+) -> Path:
+    """Extract 4 steady keyframes (scene-aware when scene_durations is set) into a 1280x720 PNG."""
     if not mp4_path.exists():
         raise FileNotFoundError(f"MP4 not found for contact sheet: {mp4_path}")
 
     duration = _get_video_duration(mp4_path)
-    timestamps = _pick_steady_timestamps(mp4_path, duration)
+    timestamps = _pick_steady_timestamps(mp4_path, duration, scene_durations=scene_durations)
     output_png.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="kindus_qa_") as tmp_dir:
@@ -167,6 +230,7 @@ def inspect_video_keyframes(
     model: str | None = None,
     client: Any | None = None,
     contact_sheet_path: Path | None = None,
+    scene_durations: list[float] | None = None,
 ) -> VisualQAResult:
     """Run Vision QA on a 2x2 contact sheet to catch overlapping text, clipping, or blank frames."""
     api_key = (
@@ -179,7 +243,7 @@ def inspect_video_keyframes(
     try:
         with tempfile.TemporaryDirectory(prefix="kindus_vqa_") as tmp_dir:
             sheet = contact_sheet_path or (Path(tmp_dir) / "contact_sheet.png")
-            extract_contact_sheet(mp4_path, sheet)
+            extract_contact_sheet(mp4_path, sheet, scene_durations=scene_durations)
             b64_png = base64.b64encode(sheet.read_bytes()).decode("ascii")
 
             vision_client = client or OpenAI(base_url=VISION_BASE_URL, api_key=api_key, timeout=25)

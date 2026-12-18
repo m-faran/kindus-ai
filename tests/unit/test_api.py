@@ -119,6 +119,7 @@ def test_run_lesson_job_surfaces_rag_error_and_cleans_workdir(tmp_path: Path, mo
             success=True,
             mp4_path=str(out_mp4.resolve()),
             video_duration_seconds=24.0,
+            scene_durations=[7.5, 8.0, 8.5],
             scenes_total=3,
             scenes_passed=3,
             used_archetypes=["process_flow"],
@@ -139,4 +140,5 @@ def test_run_lesson_job_surfaces_rag_error_and_cleans_workdir(tmp_path: Path, mo
     assert job.status == "completed"
     assert job.rag_error == "db down"
     assert job.used_archetypes == ["process_flow"]
+    assert job.scene_durations == [7.5, 8.0, 8.5]
     assert not (jobs_dir / "job01").exists()

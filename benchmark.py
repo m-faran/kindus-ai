@@ -517,6 +517,7 @@ def _render_lesson_video(
         "partial_success": exec_res.partial_success,
         "mp4_path": exec_res.mp4_path,
         "video_duration_seconds": exec_res.video_duration_seconds,
+        "scene_durations": exec_res.scene_durations,
         "scenes_total": exec_res.scenes_total,
         "scenes_passed": exec_res.scenes_passed,
         "used_fallback_scenes": exec_res.used_fallback_scenes,

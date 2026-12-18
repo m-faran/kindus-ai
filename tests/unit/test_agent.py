@@ -146,7 +146,7 @@ def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) 
     assert cfg.model == "gemini-3.5-flash-lite"
     assert cfg.planner_model == "gemini-4-hydrogen"
     assert cfg.planner_fallback_model == "gemini-3.8-flash"
-    assert cfg.repair_model == "gemini-3.8-flash"
+    assert cfg.repair_model == "gemini-3.5-flash-lite"
 
     pinned = resolve_llm_config(provider="gemini", model="gemini-3.5-flash-lite")
     assert pinned.model == "gemini-3.5-flash-lite"
@@ -227,3 +227,178 @@ def test_build_scene_prompt_includes_shared_continuity_and_ledger() -> None:
     assert "y = -x + 3" in prompt
     assert "Prior Scenes Ledger" in prompt
     assert "Scene 1: Plotted y = -x + 3" in prompt
+
+
+def test_manim_agent_sets_sdk_max_retries_zero() -> None:
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid/v1",
+        api_key="test-key",
+        model="gemini-3.5-flash-lite",
+    )
+    agent = ManimAgent(cfg)
+    assert agent.client.max_retries == 0
+
+
+def test_planner_tier_timeouts_and_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    good_json = json.dumps(
+        {
+            "topic": "Hooks Law",
+            "target_grade": "10",
+            "scenes": [_sample_scene(i, "process_flow") for i in range(1, 4)],
+        }
+    )
+    observed_calls: list[dict] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            observed_calls.append(kwargs)
+            m = kwargs["model"]
+            req = httpx.Request("POST", "https://example.invalid/chat/completions")
+            if m in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+                raise APITimeoutError(request=req)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=good_json))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-4-hydrogen",
+        planner_fallback_model="gemini-3.8-flash",
+        repair_model="gemini-3.5-flash-lite",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+    agent.plan_lesson("Hooke's Law")
+    assert [(c["model"], c["timeout"]) for c in observed_calls] == [
+        ("gemini-4-hydrogen", 75.0),
+        ("gemini-3.8-flash", 60.0),
+        ("gemini-3.5-flash-lite", 45.0),
+    ]
+    assert all("reasoning_effort" not in c for c in observed_calls)
+
+    from agent import reset_model_cooldowns
+
+    reset_model_cooldowns()
+    observed_calls.clear()
+    monkeypatch.setenv("PLANNER_PRIMARY_TIMEOUT", "88")
+    monkeypatch.setenv("PLANNER_FALLBACK_TIMEOUT", "55")
+    monkeypatch.setenv("CODER_TIMEOUT", "42")
+    agent.plan_lesson("Hooke's Law")
+    assert [(c["model"], c["timeout"]) for c in observed_calls] == [
+        ("gemini-4-hydrogen", 88.0),
+        ("gemini-3.8-flash", 55.0),
+        ("gemini-3.5-flash-lite", 42.0),
+    ]
+    assert all("reasoning_effort" not in c for c in observed_calls)
+
+
+def test_circuit_breaker_skips_429_immediately_and_503_after_two_strikes() -> None:
+    good_json = json.dumps(
+        {
+            "topic": "Wave Interference",
+            "target_grade": "11",
+            "scenes": [_sample_scene(i, "process_flow") for i in range(1, 4)],
+        }
+    )
+    models_seen: list[str] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            m = kwargs["model"]
+            models_seen.append(m)
+            req = httpx.Request("POST", "https://example.invalid/chat/completions")
+            if m == "gemini-4-hydrogen":
+                raise RateLimitError("quota", response=httpx.Response(429, request=req), body=None)
+            if m == "gemini-3.8-flash":
+                raise APIStatusError("unavailable", response=httpx.Response(503, request=req), body=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=good_json))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-4-hydrogen",
+        planner_fallback_model="gemini-3.8-flash",
+        repair_model="gemini-3.5-flash-lite",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+
+    # Call 1: 429 trips Hydrogen immediately; 503 gives 3.8-flash strike 1.
+    agent.plan_lesson("Wave Interference")
+    assert models_seen == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+    # Call 2: Hydrogen is skipped in 0ms; 3.8-flash gets strike 2 (trips cooldown).
+    models_seen.clear()
+    agent.plan_lesson("Wave Interference")
+    assert models_seen == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+    # Call 3: both Hydrogen and 3.8-flash are skipped immediately.
+    models_seen.clear()
+    agent.plan_lesson("Wave Interference")
+    assert models_seen == ["gemini-3.5-flash-lite"]
+
+
+def test_storyboard_prompt_guardrails_and_untruncated_rag_context() -> None:
+    from agent import (
+        REPAIR_SYSTEM_PROMPT,
+        STORYBOARD_SYSTEM_PROMPT,
+        format_curriculum_context,
+    )
+
+    assert "Default to 3 scenes" in STORYBOARD_SYSTEM_PROMPT
+    assert "4 labeled visual elements" in STORYBOARD_SYSTEM_PROMPT
+    assert "clean small integer worked examples" in STORYBOARD_SYSTEM_PROMPT
+    assert "make_card" in REPAIR_SYSTEM_PROMPT
+    assert "make_equation_box" in REPAIR_SYSTEM_PROMPT
+
+    long_prose = " ".join(f"word{i}" for i in range(850))
+    trailing_eq = "E = h*f = h*c/λ = 1.986e-25 / λ"
+    chunk = SimpleNamespace(
+        source_title="OpenStax University Physics Vol 3",
+        section_heading="Photon Energy",
+        subject="physics",
+        grade="12",
+        content=f"{long_prose}\n\nKey equation: {trailing_eq}",
+    )
+    formatted = format_curriculum_context([chunk])
+    assert trailing_eq in formatted
+    assert "word849" in formatted
+
+
+def test_generate_axes_plot_spec_uses_coder_model_and_recovers_on_retry() -> None:
+    bad_spec = '{"title": "Bad", "x_range": [2, 2, 1], "y_range": [0, 5, 1], "curves": [{"expr": "x"}], "captions": ["c"]}'
+    good_spec = json.dumps(
+        {
+            "title": "Linear Plot",
+            "x_range": [-2, 4, 1],
+            "y_range": [-1, 5, 1],
+            "x_ticks": [0, 2],
+            "y_ticks": [1, 3],
+            "curves": [{"expr": "x + 1", "label": "y = x + 1", "color": "YELLOW"}],
+            "points": [{"x": 2, "y": 3, "label": "(2, 3)", "color": "ORANGE"}],
+            "captions": ["Linear slope stays constant."],
+        }
+    )
+    models_seen: list[str] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            models_seen.append(kwargs["model"])
+            content = bad_spec if len(models_seen) == 1 else good_spec
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-4-hydrogen",
+    )
+    spec = ManimAgent(cfg, client=fake_client).generate_axes_plot_spec("Plot y = x + 1")
+    assert models_seen == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert spec.curves[0].expr == "x + 1"

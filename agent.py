@@ -21,7 +21,7 @@ from openai import (
 from pydantic import BaseModel, ValidationError
 
 from repair_context import build_repair_context
-from schemas import LessonPlan, SceneSpec, SharedContinuity, StyleGuide
+from schemas import AxesPlotSpec, LessonPlan, SceneSpec, SharedContinuity, StyleGuide
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "default_model": "gemini-3.5-flash-lite",
         "default_planner_model": "gemini-4-hydrogen",
         "default_planner_fallback_model": "gemini-3.8-flash",
-        "default_repair_model": "gemini-3.8-flash",
+        "default_repair_model": "gemini-3.5-flash-lite",
         "key_env": "GEMINI_API_KEY",
     },
 }
@@ -81,24 +81,54 @@ Fix ONLY the exact error shown in the validation or Manim traceback while strict
 3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`. Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
 4. 3-ZONE SAFE FRAME & NO TEXT OVERLAP: Reserve Top Title `y ∈ [2.9, 3.4]` (`font_size <= 30`), Diagram `y ∈ [-2.2, 2.5]`, Bottom Caption `y ∈ [-3.4, -2.8]` (`font_size=22`, `to_edge(DOWN, buff=0.3)`), keep all `x ∈ [-6.2, 6.2]` using `.scale_to_fit_width(min(mob.width, 11.8))` on wide text, keep arrows/shapes out of Title/Caption/top-right badge zones, draw `Text` after filled shapes or `.set_z_index(10)` so shapes never cover text, ALWAYS `FadeOut` old captions sequentially (`run_time=0.35`) BEFORE `FadeIn` of the new caption, keep diagrams visible on opening/final frames (NEVER `FadeOut(*self.mobjects)` before final `self.wait`), and keep `self.wait(2)` pauses.
 5. PRESERVE ALL VISUALS: Fix layout/API errors by adjusting positions, font sizes, scale, or `FadeOut` timing. NEVER delete requested diagrams, axes, grids, vectors, equations, or mathematical steps to bypass a layout check.
+6. CONTAINER OVERFLOW (`Layout leakage`): If a `RoundedRectangle` or box has `Layout leakage`, wrap the label and box with `make_card(...)` or `make_equation_box(...)` from `manim_layout` instead of manually sizing a `RoundedRectangle`.
 
 Output ONLY the complete, fixed raw Python script (no markdown fences, no commentary).
 """
 
+AXES_PLOT_SPEC_SYSTEM_PROMPT = """You are an expert STEM visualization designer outputting a compact typed JSON specification for a deterministic Manim `axes_plot` compiler.
+
+Output ONLY valid JSON matching the exact schema below (no markdown fences, no Python code, no commentary).
+
+Rules:
+- `curves[].expr` must be a valid Python arithmetic expression in variable `x` using only `+`, `-`, `*`, `/`, `**`, `pi`, `e`, and math functions `sin`, `cos`, `tan`, `exp`, `log`, `log10`, `sqrt`, `abs` (e.g., `"0.5*x**2"`, `"-x + 3"`, `"2*sin(x)"`). Never write LaTeX or implicit `=` equations inside `expr`.
+- Keep `x_range` `[x_min, x_max, step]` and `y_range` `[y_min, y_max, step]` tight around the key curves and points so every listed point lies inside the range.
+- List clean key integers in `x_ticks` and `y_ticks` (<= 6 ticks per axis).
+- Include up to 2 curve formulas, up to 3 annotated `points`, optional `shaded_between`, optional concise Unicode `equation_box`, and 1 to 2 student-friendly `captions` (each <= 65 chars).
+- Use allowed Manim colors: `"BLUE"`, `"YELLOW"`, `"ORANGE"`, `"GREEN"`, `"RED"`, `"TEAL"`, `"PURPLE"`, `"GOLD"`, `"WHITE"`, `"GRAY_B"`.
+
+Schema:
+{
+  "title": "string",
+  "x_range": [-2, 4, 1],
+  "y_range": [-1, 6, 1],
+  "x_label": "x",
+  "y_label": "y",
+  "x_ticks": [0, 1, 2, 3],
+  "y_ticks": [1, 2, 3, 4],
+  "curves": [{"expr": "0.5*x**2", "label": "y = 0.5x²", "color": "YELLOW", "x_min": null, "x_max": null}],
+  "points": [{"x": 2, "y": 2, "label": "(2, 2)", "color": "ORANGE"}],
+  "shaded_between": {"curve_index": 0, "other_curve_index": null, "x_min": 0, "x_max": 2, "color": "BLUE", "opacity": 0.25, "label": "Area"},
+  "equation_box": "y = 0.5x²",
+  "captions": ["short takeaway <= 65 chars"]
+}
+"""
+
 STORYBOARD_SYSTEM_PROMPT = """You are an expert STEM curriculum designer and Manim storyboard planner.
 
-Split the requested math or science topic into 3 to 4 sequential, visually intuitive silent animation scenes suitable for Manim Community (Cairo/Pango only, ZERO LaTeX).
+Split the requested math or science topic into sequential, visually intuitive silent animation scenes suitable for Manim Community (Cairo/Pango only, ZERO LaTeX). Default to 3 scenes and add a 4th scene only when distinct physical stages genuinely require one.
 
 Design progression:
 - Scene 1: Immediate visual setup and core intuition — draw the primary geometric/physical diagram right alongside the title (NEVER a text-only title card).
 - Scene 2: Core animated mechanism (show movement, transformation, oscillation, or geometric relationship).
 - Scene 3: Key quantitative relationship, graph, or formula in Unicode (e.g., F = ma, a² + b² = c², T = 2π√(L/g)).
-- Optional Scene 4: Comparison, real-world summary, or takeaway — keep the culminating diagram and final takeaway visible on the ending frame.
+- Optional Scene 4: Comparison, real-world summary, or takeaway (include only when the physical process requires a 4th distinct stage) — keep the culminating diagram and final takeaway visible on the ending frame.
 
 STRICT OUTPUT RULES:
 - Output ONLY valid JSON matching the exact schema below (no markdown fences, no commentary).
+- Default to 3 scenes; cap each scene at 4 labeled visual elements in the center stage so diagrams stay clean and uncluttered.
 - Include a cohesive `style_guide` with `"background_color": "#0F172A"`, `"font_family": "DejaVu Sans"`, `"title_font_size": 28` (`<= 30`), `"caption_font_size": 22`, up to 3 accent Manim colors (`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, plus `GRAY_B` muted color), `entity_colors` mapping key concepts/objects to fixed colors across all scenes (e.g., `{"unit_circle": "BLUE", "sine_segment": "RED", "cosine_segment": "GREEN", "angle_arc": "YELLOW"}`), and concise `notation_conventions`.
-- Include `"shared_continuity"` locking ONE consistent worked example (`canonical_equations`, `key_values`, `axes_range`, `entity_roles`) reused unchanged across every scene so equations, numerical examples, and curve shapes never drift or contradict between scenes.
+- Include `"shared_continuity"` locking ONE consistent worked example (`canonical_equations`, `key_values`, `axes_range`, `entity_roles`) reused unchanged across every scene so equations, numerical examples, and curve shapes never drift or contradict between scenes. Prefer clean small integer worked examples in `shared_continuity` (such as intersections `(2, 1)` or `(4, -1)` instead of irrational bounds like `±√3`) unless the textbook question specifies exact constants.
 - Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations following the 3-zone canvas (Title `y ∈ [2.9, 3.4]`, Diagram `y ∈ [-2.2, 2.5]`, Caption `y ∈ [-3.4, -2.8]`) inside `x ∈ [-6.2, 6.2]`, with zero LaTeX and no blank ending frames.
 - Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
 - Each scene's `narration_script` must be 1 to 2 crisp spoken teacher sentences (~15-28 words) written for natural speech (e.g., "sine of two theta equals two sine theta cosine theta"), synchronized with the visual steps.
@@ -152,6 +182,32 @@ class LLMConfig(BaseModel):
     planner_model: str | None = None
     planner_fallback_model: str | None = None
     repair_model: str | None = None
+
+
+DEFAULT_PLANNER_PRIMARY_TIMEOUT = 75.0
+DEFAULT_PLANNER_FALLBACK_TIMEOUT = 60.0
+DEFAULT_CODER_TIMEOUT = 45.0
+DEFAULT_MODEL_COOLDOWN_SECONDS = 600.0
+
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+_MODEL_FAILURE_STREAK: dict[str, int] = {}
+
+
+def reset_model_cooldowns() -> None:
+    """Clear in-process per-model circuit breaker cooldown and failure streak state."""
+    _MODEL_COOLDOWN_UNTIL.clear()
+    _MODEL_FAILURE_STREAK.clear()
+
+
+def _parse_timeout_env(var_name: str, default: float) -> float:
+    raw = os.getenv(var_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
 
 
 def resolve_llm_config(
@@ -367,8 +423,8 @@ class ManimAgent:
         self.client = client or OpenAI(
             base_url=config.base_url,
             api_key=config.api_key,
-            timeout=45.0,
-            max_retries=1,
+            timeout=DEFAULT_CODER_TIMEOUT,
+            max_retries=0,
         )
 
     def _complete(
@@ -438,21 +494,68 @@ class ManimAgent:
 
         for idx, candidate in enumerate(chain):
             is_last = idx == len(chain) - 1
+            if not is_last and _MODEL_COOLDOWN_UNTIL.get(candidate, 0.0) > time.monotonic():
+                logger.warning(
+                    "%s model '%s' is in cooldown; skipping immediately to '%s'.",
+                    role_label,
+                    candidate,
+                    chain[idx + 1],
+                )
+                continue
+
+            if is_last:
+                tier_timeout = _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
+                tier_retries = 4
+            elif role_label == "Planner" and idx == 0:
+                tier_timeout = _parse_timeout_env(
+                    "PLANNER_PRIMARY_TIMEOUT", DEFAULT_PLANNER_PRIMARY_TIMEOUT
+                )
+                tier_retries = 1
+            elif role_label == "Planner":
+                tier_timeout = _parse_timeout_env(
+                    "PLANNER_FALLBACK_TIMEOUT", DEFAULT_PLANNER_FALLBACK_TIMEOUT
+                )
+                tier_retries = 1
+            else:
+                tier_timeout = _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
+                tier_retries = 1
+
             try:
-                return self._complete(
+                result = self._complete(
                     messages=messages,
                     temperature=temperature,
-                    max_retries=4 if is_last else 1,
+                    max_retries=tier_retries,
                     response_format=response_format,
                     strip_code=strip_code,
                     model_override=candidate,
-                    timeout_override=None if is_last else 25.0,
+                    timeout_override=tier_timeout,
                 )
+                _MODEL_FAILURE_STREAK.pop(candidate, None)
+                _MODEL_COOLDOWN_UNTIL.pop(candidate, None)
+                return result
             except (RateLimitError, APITimeoutError, NotFoundError, APIStatusError) as exc:
                 if is_last:
                     raise
                 if isinstance(exc, APIStatusError) and exc.status_code < 500 and exc.status_code not in (404, 429):
                     raise
+
+                if isinstance(exc, RateLimitError) or (
+                    isinstance(exc, APIStatusError) and exc.status_code == 429
+                ):
+                    _MODEL_COOLDOWN_UNTIL[candidate] = (
+                        time.monotonic() + DEFAULT_MODEL_COOLDOWN_SECONDS
+                    )
+                    _MODEL_FAILURE_STREAK[candidate] = 0
+                elif isinstance(exc, APITimeoutError) or (
+                    isinstance(exc, APIStatusError) and exc.status_code >= 500
+                ):
+                    streak = _MODEL_FAILURE_STREAK.get(candidate, 0) + 1
+                    _MODEL_FAILURE_STREAK[candidate] = streak
+                    if streak >= 2:
+                        _MODEL_COOLDOWN_UNTIL[candidate] = (
+                            time.monotonic() + DEFAULT_MODEL_COOLDOWN_SECONDS
+                        )
+
                 logger.warning(
                     "%s model '%s' unavailable (%s); falling back to '%s'.",
                     role_label,
@@ -524,6 +627,39 @@ class ManimAgent:
 
         assert last_err is not None
         raise ValueError(f"Failed to generate valid LessonPlan JSON: {last_err}") from last_err
+
+    def generate_axes_plot_spec(self, scene_prompt: str, max_attempts: int = 2) -> AxesPlotSpec:
+        """Compile a typed AxesPlotSpec JSON specification from a Stage B scene prompt."""
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": AXES_PLOT_SPEC_SYSTEM_PROMPT},
+            {"role": "user", "content": scene_prompt},
+        ]
+        last_err: Exception | None = None
+        for attempt in range(max_attempts):
+            raw_json = self._complete(
+                messages=messages,
+                temperature=0.2,
+                response_format={"type": "json_object"},
+                strip_code=False,
+                model_override=self.config.model,
+            )
+            try:
+                return AxesPlotSpec.model_validate_json(raw_json)
+            except (ValidationError, ValueError) as exc:
+                last_err = exc
+                if attempt < max_attempts - 1:
+                    messages = [
+                        {"role": "system", "content": AXES_PLOT_SPEC_SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Fix this AxesPlotSpec JSON so it satisfies the schema.\n"
+                                f"Validation error:\n{exc}\n\nInvalid JSON:\n{raw_json}"
+                            ),
+                        },
+                    ]
+        assert last_err is not None
+        raise ValueError(f"Failed to generate valid AxesPlotSpec JSON: {last_err}") from last_err
 
     def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
         """Generate initial Manim Scene code for a math/science topic."""

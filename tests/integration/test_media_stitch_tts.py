@@ -61,3 +61,59 @@ def test_kokoro_synthesis_and_zero_drift_mux(synthetic_mp4: Path, tmp_path: Path
     assert streams["audio"]["codec_name"] == "aac"
     meta = probe_mp4(muxed)
     assert float(meta["duration"]) >= audio_dur
+
+
+@pytest.mark.ffmpeg
+def test_scene_aware_and_quartile_band_steady_timestamps(tmp_path: Path) -> None:
+    import subprocess
+
+    clip_12s = tmp_path / "twelve.mp4"
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#0F172A:s=640x360:d=12.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip_12s),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ffmpeg failed: {proc.stderr}"
+
+    stamps_4 = _pick_steady_timestamps(clip_12s, 12.0, scene_durations=[3.0, 3.0, 3.0, 3.0])
+    assert len(stamps_4) == 4
+    assert 2.10 <= stamps_4[0] <= 2.85
+    assert 5.10 <= stamps_4[1] <= 5.85
+    assert 8.10 <= stamps_4[2] <= 8.85
+    assert 11.10 <= stamps_4[3] <= 11.85
+
+    stamps_3 = _pick_steady_timestamps(clip_12s, 12.0, scene_durations=[4.0, 4.0, 4.0])
+    assert len(stamps_3) == 4
+    assert 2.80 <= stamps_3[0] <= 3.80
+    assert 6.80 <= stamps_3[1] <= 7.80
+    assert 9.80 <= stamps_3[2] <= 10.60
+    assert 11.20 <= stamps_3[3] <= 11.84
+
+    stamps_none = _pick_steady_timestamps(clip_12s, 12.0, scene_durations=None)
+    assert len(stamps_none) == 4
+    assert 1.80 <= stamps_none[0] <= 3.60
+    assert 4.80 <= stamps_none[1] <= 6.60
+    assert 7.80 <= stamps_none[2] <= 9.60
+    assert 10.20 <= stamps_none[3] <= 11.52
+    assert min(stamps_none[i + 1] - stamps_none[i] for i in range(3)) >= 0.6
+
+    sheet = extract_contact_sheet(
+        clip_12s,
+        tmp_path / "scene_aware_sheet.png",
+        scene_durations=[3.0, 3.0, 3.0, 3.0],
+    )
+    assert sheet.exists() and sheet.stat().st_size > 100

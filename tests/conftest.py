@@ -28,6 +28,11 @@ _ISOLATED_ENV_VARS = (
     "GROQ_API_KEY",
     "CODER_MODEL",
     "PLANNER_MODEL",
+    "PLANNER_FALLBACK_MODEL",
+    "REPAIR_MODEL",
+    "PLANNER_PRIMARY_TIMEOUT",
+    "PLANNER_FALLBACK_TIMEOUT",
+    "CODER_TIMEOUT",
     "LLM_MODEL",
     "JUDGE_MODEL",
     "JUDGE_BASE_URL",
@@ -48,6 +53,9 @@ _ISOLATED_ENV_VARS = (
 @pytest.fixture(autouse=True)
 def _isolate_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host .env values out of unit tests so tests never depend on local secrets."""
+    from agent import reset_model_cooldowns
+
+    reset_model_cooldowns()
     if request.node.get_closest_marker("db") or request.node.get_closest_marker("tts"):
         return
     for key in _ISOLATED_ENV_VARS:

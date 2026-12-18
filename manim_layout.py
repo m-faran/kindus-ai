@@ -7,10 +7,12 @@ from typing import Any, Iterable
 import numpy as np
 from manim import (
     Arrow,
+    Axes,
     BLUE,
     DOWN,
     DR,
     DL,
+    Dot,
     FadeIn,
     FadeOut,
     GOLD,
@@ -19,6 +21,7 @@ from manim import (
     LEFT,
     Line,
     Mobject,
+    NumberLine,
     ORANGE,
     ParametricFunction,
     PINK,
@@ -249,6 +252,87 @@ def _overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, f
     return dx * dy
 
 
+def _segment_intersects_rect(
+    p0: Iterable[float],
+    p1: Iterable[float],
+    rx0: float,
+    ry0: float,
+    rx1: float,
+    ry1: float,
+) -> bool:
+    p0_list = list(p0)
+    p1_list = list(p1)
+    dx = float(p1_list[0]) - float(p0_list[0])
+    dy = float(p1_list[1]) - float(p0_list[1])
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, float(p0_list[0]) - rx0),
+        (dx, rx1 - float(p0_list[0])),
+        (-dy, float(p0_list[1]) - ry0),
+        (dy, ry1 - float(p0_list[1])),
+    ):
+        if abs(p) < 1e-9:
+            if q < 0:
+                return False
+        else:
+            r = q / p
+            if p < 0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _collect_obstacle_geometry(
+    mob: Mobject,
+    skip: Mobject,
+    obs_boxes: list[tuple[float, float, float, float]],
+    segment_sets: list[list[tuple[float, float]]],
+) -> None:
+    if mob is skip:
+        return
+    if isinstance(mob, Axes):
+        _collect_obstacle_geometry(mob.x_axis, skip, obs_boxes, segment_sets)
+        _collect_obstacle_geometry(mob.y_axis, skip, obs_boxes, segment_sets)
+        return
+    if isinstance(mob, NumberLine):
+        try:
+            p0 = mob.get_start()
+            p1 = mob.get_end()
+            segment_sets.append([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))])
+        except Exception:  # noqa: BLE001
+            pass
+        ticks = getattr(mob, "ticks", None)
+        if ticks is not None:
+            for tick in ticks:
+                _collect_obstacle_geometry(tick, skip, obs_boxes, segment_sets)
+        return
+    if isinstance(mob, (Line, Arrow)):
+        try:
+            p0 = mob.get_start()
+            p1 = mob.get_end()
+            segment_sets.append([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))])
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(mob, ParametricFunction):
+        pts = _sample_curve_points(mob, steps=25)
+        if pts:
+            segment_sets.append(pts)
+            return
+    if isinstance(mob, VGroup) and getattr(mob, "submobjects", None):
+        for sub in mob.submobjects:
+            _collect_obstacle_geometry(sub, skip, obs_boxes, segment_sets)
+        return
+    obs_boxes.append(_padded_bbox(mob, pad=0.08))
+
+
 def place_label_with_clearance(
     label: Mobject,
     anchor: Mobject,
@@ -256,22 +340,15 @@ def place_label_with_clearance(
     obstacles: Iterable[Mobject] | None = None,
     buff: float = 0.28,
 ) -> Mobject:
-    """Place a label beside anchor avoiding obstacles, curves, and stage borders."""
+    """Place a label beside anchor avoiding obstacles, curves, axes, and stage borders."""
     label.set_z_index(10)
     obs_boxes: list[tuple[float, float, float, float]] = []
-    curve_point_sets: list[list[tuple[float, float]]] = []
+    segment_sets: list[list[tuple[float, float]]] = []
     for o in obstacles or []:
-        if o is label:
-            continue
-        if isinstance(o, (ParametricFunction, Line, Arrow)):
-            pts = _sample_curve_points(o, steps=17)
-            if pts:
-                curve_point_sets.append(pts)
-                continue
-        obs_boxes.append(_padded_bbox(o, pad=0.08))
+        _collect_obstacle_geometry(o, label, obs_boxes, segment_sets)
 
     candidate_dirs = [direction, UP, DOWN, RIGHT, LEFT, UR, UL, DR, DL]
-    candidate_buffs = [buff, buff + 0.16, buff + 0.34, buff + 0.55]
+    candidate_buffs = [buff, buff + 0.16, buff + 0.34, buff + 0.55, buff + 0.80]
 
     best_pos = None
     best_penalty: tuple[float, float] | None = None
@@ -294,17 +371,193 @@ def place_label_with_clearance(
                 out_pen += 5.0
 
             overlap_pen = sum(_overlap_area((lx0, ly0, lx1, ly1), ob) for ob in obs_boxes)
-            curve_hits = 0
-            px0, py0, px1, py1 = lx0 - 0.10, ly0 - 0.10, lx1 + 0.10, ly1 + 0.10
-            for pts in curve_point_sets:
-                curve_hits += sum(1 for px, py in pts if px0 <= px <= px1 and py0 <= py <= py1)
-            total_overlap = overlap_pen * 10.0 + curve_hits * 0.5
+            seg_hits = 0
+            px0, py0, px1, py1 = lx0 - 0.09, ly0 - 0.09, lx1 + 0.09, ly1 + 0.09
+            for pts in segment_sets:
+                for idx in range(len(pts) - 1):
+                    if _segment_intersects_rect(pts[idx], pts[idx + 1], px0, py0, px1, py1):
+                        seg_hits += 1
+            total_overlap = overlap_pen * 10.0 + seg_hits * 0.5
             penalty = (round(out_pen + total_overlap, 5), b)
             if best_penalty is None or penalty < best_penalty:
                 best_penalty = penalty
                 best_pos = label.get_center().copy()
             if out_pen == 0.0 and total_overlap == 0.0:
                 return label
+
+    if best_pos is not None:
+        label.move_to(best_pos)
+    return label
+
+
+def _format_tick_number(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def make_labeled_axes(
+    x_range: tuple[float, float, float] | list[float],
+    y_range: tuple[float, float, float] | list[float],
+    x_label: str = "x",
+    y_label: str = "y",
+    x_ticks: list[float] | None = None,
+    y_ticks: list[float] | None = None,
+    x_length: float = 5.6,
+    y_length: float = 3.3,
+    axis_color: Any = GRAY_B,
+    label_color: Any = WHITE,
+    tick_color: Any = GRAY_B,
+    label_font_size: int = 20,
+    tick_font_size: int = 15,
+    font: str = DEFAULT_FONT,
+) -> tuple[Axes, VGroup, VGroup]:
+    """Build Axes with non-LaTeX labels and numeric ticks placed strictly clear of axis strokes."""
+    xr = [float(x_range[0]), float(x_range[1]), float(x_range[2])]
+    yr = [float(y_range[0]), float(y_range[1]), float(y_range[2])]
+    axes = Axes(
+        x_range=xr,
+        y_range=yr,
+        x_length=x_length,
+        y_length=y_length,
+        axis_config={"include_numbers": False, "color": resolve_color(axis_color)},
+        tips=True,
+    )
+
+    x_lbl = Text(x_label, font_size=label_font_size, color=resolve_color(label_color), font=font).set_z_index(10)
+    x_lbl.next_to(axes.x_axis.get_right(), RIGHT, buff=0.20)
+    y_lbl = Text(y_label, font_size=label_font_size, color=resolve_color(label_color), font=font).set_z_index(10)
+    y_lbl.next_to(axes.y_axis.get_top(), UP, buff=0.20)
+
+    tick_mobs: list[Text] = []
+    placed_boxes: list[tuple[float, float, float, float]] = [
+        _padded_bbox(x_lbl, pad=0.08),
+        _padded_bbox(y_lbl, pad=0.08),
+    ]
+
+    y_axis_x = float(axes.y_axis.get_center()[0])
+    x_axis_y = float(axes.x_axis.get_center()[1])
+    x_axis_bot = float(axes.x_axis.get_bottom()[1])
+    y_axis_left = float(axes.y_axis.get_left()[0])
+
+    for xv in x_ticks or []:
+        xv_f = float(xv)
+        if not (xr[0] - 1e-6 <= xv_f <= xr[1] + 1e-6):
+            continue
+        x_px = float(axes.x_axis.n2p(xv_f)[0])
+        t = Text(_format_tick_number(xv_f), font_size=tick_font_size, color=resolve_color(tick_color), font=font)
+        t.set_z_index(10)
+        t.next_to(np.array([x_px, x_axis_bot, 0.0]), DOWN, buff=0.18)
+        tb = _padded_bbox(t, pad=0.08)
+        # Keep clear of the vertical y-axis stroke and other placed labels
+        if (tb[0] - 0.06) <= y_axis_x <= (tb[2] + 0.06):
+            continue
+        if any(_overlap_area(tb, pb) > 0.0 for pb in placed_boxes):
+            continue
+        placed_boxes.append(tb)
+        tick_mobs.append(t)
+
+    for yv in y_ticks or []:
+        yv_f = float(yv)
+        if not (yr[0] - 1e-6 <= yv_f <= yr[1] + 1e-6):
+            continue
+        y_py = float(axes.y_axis.n2p(yv_f)[1])
+        t = Text(_format_tick_number(yv_f), font_size=tick_font_size, color=resolve_color(tick_color), font=font)
+        t.set_z_index(10)
+        t.next_to(np.array([y_axis_left, y_py, 0.0]), LEFT, buff=0.18)
+        tb = _padded_bbox(t, pad=0.08)
+        if (tb[1] - 0.06) <= x_axis_y <= (tb[3] + 0.06):
+            continue
+        if any(_overlap_area(tb, pb) > 0.0 for pb in placed_boxes):
+            continue
+        placed_boxes.append(tb)
+        tick_mobs.append(t)
+
+    return axes, VGroup(x_lbl, y_lbl), VGroup(*tick_mobs)
+
+
+def _score_label_placement(
+    label: Mobject,
+    obs_boxes: list[tuple[float, float, float, float]],
+    segment_sets: list[list[tuple[float, float]]],
+) -> float:
+    lx0, ly0, lx1, ly1 = _bbox(label)
+    out_pen = 0.0
+    if lx0 < -SAFE_X_MAX:
+        out_pen += -SAFE_X_MAX - lx0
+    if lx1 > SAFE_X_MAX:
+        out_pen += lx1 - SAFE_X_MAX
+    if ly0 < STAGE_BOTTOM - 0.15:
+        out_pen += (STAGE_BOTTOM - 0.15) - ly0
+    if ly1 > STAGE_TOP:
+        out_pen += ly1 - STAGE_TOP
+    if lx1 > 4.9 and ly1 > 2.3:
+        out_pen += 5.0
+
+    overlap_pen = sum(_overlap_area((lx0, ly0, lx1, ly1), ob) for ob in obs_boxes)
+    seg_hits = 0
+    px0, py0, px1, py1 = lx0 - 0.09, ly0 - 0.09, lx1 + 0.09, ly1 + 0.09
+    for pts in segment_sets:
+        for idx in range(len(pts) - 1):
+            if _segment_intersects_rect(pts[idx], pts[idx + 1], px0, py0, px1, py1):
+                seg_hits += 1
+    return out_pen + overlap_pen * 10.0 + seg_hits * 0.5
+
+
+def prune_overlapping_ticks(tick_labels: VGroup, obstacles: Iterable[Mobject]) -> VGroup:
+    """Drop individual numeric ticks if a plotted curve or shaded area passes over them."""
+    obs_boxes: list[tuple[float, float, float, float]] = []
+    segment_sets: list[list[tuple[float, float]]] = []
+    for o in obstacles:
+        _collect_obstacle_geometry(o, tick_labels, obs_boxes, segment_sets)
+
+    kept: list[Mobject] = []
+    for tick in list(tick_labels.submobjects):
+        tx0, ty0, tx1, ty1 = _bbox(tick)
+        tbox = (tx0 - 0.05, ty0 - 0.05, tx1 + 0.05, ty1 + 0.05)
+        box_hit = any(_overlap_area(tbox, ob) > 0.0 for ob in obs_boxes)
+        seg_hit = False
+        for pts in segment_sets:
+            for idx in range(len(pts) - 1):
+                if _segment_intersects_rect(pts[idx], pts[idx + 1], tbox[0], tbox[1], tbox[2], tbox[3]):
+                    seg_hit = True
+                    break
+            if seg_hit:
+                break
+        if not box_hit and not seg_hit:
+            kept.append(tick)
+
+    tick_labels.submobjects = kept
+    return tick_labels
+
+
+def place_curve_label(
+    label: Mobject,
+    curve: ParametricFunction,
+    obstacles: Iterable[Mobject] | None = None,
+    proportions: tuple[float, ...] = (0.78, 0.28, 0.88, 0.18, 0.55),
+    buff: float = 0.26,
+) -> Mobject:
+    """Place a curve label beside the cleanest point along the plotted curve."""
+    label.set_z_index(10)
+    obs_list = list(obstacles or [])
+    obs_boxes: list[tuple[float, float, float, float]] = []
+    segment_sets: list[list[tuple[float, float]]] = []
+    for o in obs_list:
+        _collect_obstacle_geometry(o, label, obs_boxes, segment_sets)
+
+    best_pos = None
+    best_score: float | None = None
+    for prop in proportions:
+        pt = curve.point_from_proportion(float(prop))
+        anchor = Dot(pt, radius=0.01)
+        place_label_with_clearance(label, anchor, direction=UR, obstacles=obs_list, buff=buff)
+        score = _score_label_placement(label, obs_boxes, segment_sets)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_pos = label.get_center().copy()
+        if score == 0.0:
+            return label
 
     if best_pos is not None:
         label.move_to(best_pos)

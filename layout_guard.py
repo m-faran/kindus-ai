@@ -164,6 +164,8 @@ class GuardedGeneratedScene(_UserScene):
             self._layout_checkpoints = 0
         if not hasattr(self, "_layout_violations"):
             self._layout_violations = []
+        if not hasattr(self, "_prism_seen"):
+            self._prism_seen = set()
         if not hasattr(self, "_prism_counts"):
             self._prism_counts = {{
                 "overlap": 0,
@@ -172,6 +174,12 @@ class GuardedGeneratedScene(_UserScene):
                 "occlusion": 0,
                 "shape_overlap": 0,
             }}
+
+    def _record_prism(self, category, text_snippet, target_type):
+        key = (category, text_snippet, target_type)
+        if key not in self._prism_seen:
+            self._prism_seen.add(key)
+            self._prism_counts[category] += 1
 
     def _check_layout(self, label):
         self._ensure_layout_state()
@@ -204,7 +212,7 @@ class GuardedGeneratedScene(_UserScene):
             if (gw <= 0.01 and gh <= 0.01) or (gw >= 12.5 and gh >= 7.0):
                 continue
             if isinstance(g, _CONTAINER_TYPES) and gw > 0.05 and gh > 0.05:
-                container_boxes.append((gx0, gy0, gx1, cy1 := gy1))
+                container_boxes.append((gx0, gy0, gx1, gy1, type(g).__name__))
             visible_geoms.append((g_order, g_z, g, g_fill, gx0, gy0, gx1, gy1, gw, gh))
 
         badge_box = None
@@ -246,7 +254,7 @@ class GuardedGeneratedScene(_UserScene):
             boxes.append((snippet, x0, y0, x1, y1, area))
 
             if x0 < -SAFE_X or x1 > SAFE_X or y0 < -SAFE_Y or y1 > SAFE_Y:
-                self._prism_counts["out_of_bounds"] += 1
+                self._record_prism("out_of_bounds", snippet, "frame")
                 self._layout_violations.append(
                     f"Out-of-bounds Text {{snippet}} at {{label}}: "
                     f"x=[{{x0:.2f}}, {{x1:.2f}}], y=[{{y0:.2f}}, {{y1:.2f}}] "
@@ -258,7 +266,7 @@ class GuardedGeneratedScene(_UserScene):
                 bdx = min(x1, bx1) - max(x0, bx0)
                 bdy = min(y1, by1) - max(y0, by0)
                 if bdx > 0.05 and bdy > 0.05:
-                    self._prism_counts["overlap"] += 1
+                    self._record_prism("overlap", snippet, "scene_badge")
                     self._layout_violations.append(
                         f"Overlapping Text {{snippet}} at {{label}}: collides with top-right scene badge "
                         f"(keep text away from UR corner)."
@@ -266,10 +274,10 @@ class GuardedGeneratedScene(_UserScene):
 
             cx = (x0 + x1) / 2.0
             cy = (y0 + y1) / 2.0
-            for cx0, cy0, cx1, cy1 in container_boxes:
+            for cx0, cy0, cx1, cy1, ctype in container_boxes:
                 if (cx0 - 0.15) <= cx <= (cx1 + 0.15) and (cy0 - 0.15) <= cy <= (cy1 + 0.15):
                     if x0 < (cx0 - 0.08) or x1 > (cx1 + 0.08) or y0 < (cy0 - 0.08) or y1 > (cy1 + 0.08):
-                        self._prism_counts["leakage"] += 1
+                        self._record_prism("leakage", snippet, ctype)
                         self._layout_violations.append(
                             f"Layout leakage at {{label}}: Text {{snippet}} overflows its enclosing container "
                             f"(scale down text or widen box)."
@@ -281,7 +289,7 @@ class GuardedGeneratedScene(_UserScene):
                 dy = min(y1, gy1) - max(y0, gy0)
                 if g_fill >= 0.45 and ((g_z > t_z) or (g_z == t_z and g_order > t_order)):
                     if dx > 0.05 and dy > 0.05 and ((dx * dy) / area) >= 0.35:
-                        self._prism_counts["occlusion"] += 1
+                        self._record_prism("occlusion", snippet, type(g).__name__)
                         self._layout_violations.append(
                             f"Occluded Text {{snippet}} at {{label}}: covered by filled {{type(g).__name__}} "
                             f"drawn on top (draw Text after shapes or set_z_index(10))."
@@ -290,7 +298,7 @@ class GuardedGeneratedScene(_UserScene):
 
                 if isinstance(g, _CURVE_TYPES):
                     if _curve_intersects_rect(g, x0 - 0.04, y0 - 0.04, x1 + 0.04, y1 + 0.04):
-                        self._prism_counts["shape_overlap"] += 1
+                        self._record_prism("shape_overlap", snippet, type(g).__name__)
                         self._layout_violations.append(
                             f"Geometry collision at {{label}}: {{type(g).__name__}} intersects Text {{snippet}} "
                             f"(reposition curve/arrow or move label away)."
@@ -302,7 +310,7 @@ class GuardedGeneratedScene(_UserScene):
                     except Exception:
                         continue
                     if _segment_intersects_rect(p0, p1, x0 - 0.04, y0 - 0.04, x1 + 0.04, y1 + 0.04):
-                        self._prism_counts["shape_overlap"] += 1
+                        self._record_prism("shape_overlap", snippet, type(g).__name__)
                         self._layout_violations.append(
                             f"Geometry collision at {{label}}: {{type(g).__name__}} intersects Text {{snippet}} "
                             f"(reposition arrow/line outside title/caption/label zone)."
@@ -318,7 +326,7 @@ class GuardedGeneratedScene(_UserScene):
                         if not inside_cleanly:
                             is_small_dot = gw < 0.6 and gh < 0.6
                             if (is_small_dot and dx > 0.04 and dy > 0.04) or ((dx * dy) / area > 0.08):
-                                self._prism_counts["shape_overlap"] += 1
+                                self._record_prism("shape_overlap", snippet, type(g).__name__)
                                 self._layout_violations.append(
                                     f"Geometry collision at {{label}}: Text {{snippet}} collides with {{type(g).__name__}} border "
                                     f"(increase buff or move label cleanly outside/inside)."
@@ -333,7 +341,8 @@ class GuardedGeneratedScene(_UserScene):
                 if dx > 0.05 and dy > 0.05:
                     min_area = min(area1, area2)
                     if min_area > 0 and ((dx * dy) / min_area) > 0.05:
-                        self._prism_counts["overlap"] += 1
+                        a_sn, b_sn = sorted((s1, s2))
+                        self._record_prism("overlap", a_sn, b_sn)
                         self._layout_violations.append(
                             f"Overlapping Text at {{label}}: {{s1}} overlaps {{s2}} "
                             f"(FadeOut old text or reposition cleanly)."

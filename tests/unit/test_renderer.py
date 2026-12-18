@@ -181,3 +181,31 @@ def test_used_fallback_true_when_final_attempt_keeps_vqa_failure(tmp_path: Path)
     assert res.success is True
     assert res.used_fallback is True
     assert res.visual_qa_passed is False
+
+
+def test_initial_code_bypasses_llm_generation_on_first_attempt(tmp_path: Path) -> None:
+    class _ForbiddenAgent:
+        config = LLMConfig(provider="gemini", base_url="https://example.invalid", api_key="k", model="coder-m")
+
+        def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
+            raise AssertionError("generate_scene_code should not be called when initial_code is supplied")
+
+        def repair_scene_code(self, topic: str, broken_code: str, error_feedback: str) -> str:
+            raise AssertionError("repair_scene_code should not be called when compiled code passes")
+
+    def _fake_run(cmd, **kwargs):
+        return _write_fake_mp4_in_media(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}})
+
+    with patch("renderer.subprocess.run", side_effect=_fake_run):
+        res = render_with_self_healing(
+            topic="Compiled axes scene",
+            agent=_ForbiddenAgent(),
+            output_dir=tmp_path,
+            enable_layout_guard=True,
+            enable_visual_qa=False,
+            initial_code=VALID_SCENE_A,
+        )
+
+    assert res.success is True
+    assert res.attempts == 1
+    assert "Attempt A" in res.final_code
