@@ -333,18 +333,115 @@ def _collect_obstacle_geometry(
     obs_boxes.append(_padded_bbox(mob, pad=0.08))
 
 
+def _closest_bbox_points(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Return shortest Euclidean gap and closest points between two 2D bounding boxes."""
+    acx, acy = 0.5 * (a[0] + a[2]), 0.5 * (a[1] + a[3])
+    bcx, bcy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
+
+    px_a = float(np.clip(bcx, a[0], a[2]))
+    py_a = float(np.clip(bcy, a[1], a[3]))
+    px_b = float(np.clip(acx, b[0], b[2]))
+    py_b = float(np.clip(acy, b[1], b[3]))
+
+    # Refine for diagonally separated boxes using true box-to-box closest corners.
+    if a[2] < b[0]:
+        px_a, px_b = a[2], b[0]
+    elif b[2] < a[0]:
+        px_a, px_b = a[0], b[2]
+    if a[3] < b[1]:
+        py_a, py_b = a[3], b[1]
+    elif b[3] < a[1]:
+        py_a, py_b = a[1], b[3]
+
+    pa = np.array([px_a, py_a, 0.0])
+    pb = np.array([px_b, py_b, 0.0])
+    return float(np.linalg.norm(pb - pa)), pa, pb
+
+
+def _collect_text_boxes(mob: Mobject, skip: Mobject, out: list[tuple[float, float, float, float]]) -> None:
+    if mob is skip:
+        return
+    if isinstance(mob, Text):
+        out.append(_padded_bbox(mob, pad=0.06))
+        return
+    if isinstance(mob, VGroup) and getattr(mob, "submobjects", None):
+        for sub in mob.submobjects:
+            _collect_text_boxes(sub, skip, out)
+
+
+def _build_leader_line(
+    anchor: Mobject | np.ndarray,
+    label: Mobject,
+    *,
+    color: Any,
+    obstacles: Iterable[Mobject] | None,
+    min_gap: float = 0.55,
+) -> Line | None:
+    """Create a thin leader line when label shifts more than `min_gap` units from anchor."""
+    if isinstance(anchor, Mobject):
+        a_box = _bbox(anchor)
+    else:
+        ax, ay = float(anchor[0]), float(anchor[1])
+        a_box = (ax, ay, ax, ay)
+    l_box = _bbox(label)
+    gap, pa, pb = _closest_bbox_points(a_box, l_box)
+    if gap <= min_gap:
+        return None
+
+    vec = pb - pa
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        return None
+    unit = vec / norm
+
+    # Trim endpoints slightly outside both anchor and label so layout_guard's 0.04 text pad stays clear.
+    start = pa + unit * 0.08
+    end = pb - unit * 0.12
+    if float(np.linalg.norm(end - start)) < 0.14:
+        return None
+
+    text_boxes: list[tuple[float, float, float, float]] = []
+    for o in obstacles or []:
+        _collect_text_boxes(o, label, text_boxes)
+    for tx0, ty0, tx1, ty1 in text_boxes:
+        if _segment_intersects_rect(start, end, tx0, ty0, tx1, ty1):
+            return None
+
+    line = Line(
+        start,
+        end,
+        color=resolve_color(color),
+        stroke_width=1.4,
+        stroke_opacity=0.65,
+    )
+    line.set_z_index(2)
+    return line
+
+
 def place_label_with_clearance(
     label: Mobject,
     anchor: Mobject,
     direction: np.ndarray = UP,
     obstacles: Iterable[Mobject] | None = None,
     buff: float = 0.28,
+    attach_leader: bool = True,
+    leader_threshold: float = 0.55,
+    leader_color: Any = None,
+    leaders_out: list[Mobject] | None = None,
 ) -> Mobject:
-    """Place a label beside anchor avoiding obstacles, curves, axes, and stage borders."""
+    """Place a label beside anchor avoiding obstacles, curves, axes, and stage borders.
+
+    When `attach_leader` is True and the edge-to-edge gap exceeds `leader_threshold`
+    world units, attaches a thin `Line` to `label.leader_line`; otherwise sets it to `None`.
+    """
     label.set_z_index(10)
+    obs_list = list(obstacles or [])
     obs_boxes: list[tuple[float, float, float, float]] = []
     segment_sets: list[list[tuple[float, float]]] = []
-    for o in obstacles or []:
+    for o in obs_list:
         _collect_obstacle_geometry(o, label, obs_boxes, segment_sets)
 
     candidate_dirs = [direction, UP, DOWN, RIGHT, LEFT, UR, UL, DR, DL]
@@ -383,10 +480,33 @@ def place_label_with_clearance(
                 best_penalty = penalty
                 best_pos = label.get_center().copy()
             if out_pen == 0.0 and total_overlap == 0.0:
-                return label
+                best_pos = label.get_center().copy()
+                break
+        if best_penalty is not None and best_penalty[0] == 0.0:
+            break
 
     if best_pos is not None:
         label.move_to(best_pos)
+
+    if attach_leader:
+        lcol = leader_color
+        if lcol is None:
+            try:
+                lcol = label.get_color()
+            except Exception:  # noqa: BLE001
+                lcol = GRAY_B
+        leader = _build_leader_line(
+            anchor,
+            label,
+            color=lcol,
+            obstacles=obs_list,
+            min_gap=leader_threshold,
+        )
+        label.leader_line = leader  # type: ignore[attr-defined]
+        if leader is not None and leaders_out is not None:
+            leaders_out.append(leader)
+    else:
+        label.leader_line = None  # type: ignore[attr-defined]
     return label
 
 
@@ -551,7 +671,14 @@ def place_curve_label(
     for prop in proportions:
         pt = curve.point_from_proportion(float(prop))
         anchor = Dot(pt, radius=0.01)
-        place_label_with_clearance(label, anchor, direction=UR, obstacles=obs_list, buff=buff)
+        place_label_with_clearance(
+            label,
+            anchor,
+            direction=UR,
+            obstacles=obs_list,
+            buff=buff,
+            attach_leader=False,
+        )
         score = _score_label_placement(label, obs_boxes, segment_sets)
         if best_score is None or score < best_score:
             best_score = score

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from pathlib import Path
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field
 from agent import ManimAgent, build_scene_prompt, format_failure_ledger
 from renderer import RenderResult, probe_mp4, render_with_self_healing
 from scene_compiler import compile_axes_plot_scene
-from schemas import LessonPlan, SceneSpec, StyleGuide
+from schemas import AxesPlotSpec, LessonPlan, SceneSpec, StyleGuide
 from templates.layout_skeletons import format_skeleton_context
 from video_stitcher import mux_scene_audio, stitch_videos
 
@@ -26,16 +27,29 @@ def _maybe_compile_axes_plot(
     coder: Any,
     style_guide: StyleGuide | None,
     audio_dur: float | None,
-) -> str | None:
+    feedback: str | None = None,
+    previous_spec: AxesPlotSpec | None = None,
+) -> tuple[str | None, AxesPlotSpec | None]:
     if scene.visual_archetype != "axes_plot" or not hasattr(coder, "generate_axes_plot_spec"):
-        return None
+        return None, None
     try:
-        axes_spec = coder.generate_axes_plot_spec(scene_prompt, max_attempts=2)
-        return compile_axes_plot_scene(
+        try:
+            params = inspect.signature(coder.generate_axes_plot_spec).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        gen_kwargs: dict[str, Any] = {"max_attempts": 2}
+        if feedback is not None and (has_varkw or "feedback" in params):
+            gen_kwargs["feedback"] = feedback
+        if previous_spec is not None and (has_varkw or "previous_spec" in params):
+            gen_kwargs["previous_spec"] = previous_spec
+        axes_spec = coder.generate_axes_plot_spec(scene_prompt, **gen_kwargs)
+        code = compile_axes_plot_scene(
             axes_spec,
             style_guide=style_guide,
             target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
         )
+        return code, axes_spec
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "AxesPlotSpec compilation fallback for scene %d (%s): %s",
@@ -43,7 +57,7 @@ def _maybe_compile_axes_plot(
             scene.scene_title,
             exc,
         )
-        return None
+        return None, None
 
 
 def _probe_clip_duration(clip_path: Path) -> float:
@@ -145,7 +159,7 @@ def execute_lesson_scenes(
             shared_continuity=plan.shared_continuity,
             previous_summaries=list(scene_ledger),
         )
-        compiled_initial_code = _maybe_compile_axes_plot(
+        compiled_initial_code, compiled_spec = _maybe_compile_axes_plot(
             scene=scene,
             scene_prompt=scene_prompt,
             coder=coder,
@@ -153,20 +167,46 @@ def execute_lesson_scenes(
             audio_dur=audio_dur,
         )
 
-        render_res = render_with_self_healing(
-            topic=scene_prompt,
-            agent=coder,
-            output_dir=work_dir,
-            output_name=f"scene_{scene.scene_number:02d}",
-            max_attempts=max_attempts,
-            timeout_seconds=timeout_seconds,
-            extra_context=skeleton_ctx,
-            enable_layout_guard=True,
-            enable_visual_qa=True,
-            style_guide=plan.style_guide,
-            scene_badge=f"{idx + 1} / {total_scenes}",
-            initial_code=compiled_initial_code,
-        )
+        recompile_fn: Callable[[str], str | None] | None = None
+        if compiled_initial_code is not None:
+            def _recompile_axes(
+                feedback: str,
+                *,
+                _scene: SceneSpec = scene,
+                _prompt: str = scene_prompt,
+                _prev: AxesPlotSpec | None = compiled_spec,
+                _audio_dur: float | None = audio_dur,
+            ) -> str | None:
+                code_retry, _spec_retry = _maybe_compile_axes_plot(
+                    scene=_scene,
+                    scene_prompt=_prompt,
+                    coder=coder,
+                    style_guide=plan.style_guide,
+                    audio_dur=_audio_dur,
+                    feedback=feedback,
+                    previous_spec=_prev,
+                )
+                return code_retry
+
+            recompile_fn = _recompile_axes
+
+        render_kwargs: dict[str, Any] = {
+            "topic": scene_prompt,
+            "agent": coder,
+            "output_dir": work_dir,
+            "output_name": f"scene_{scene.scene_number:02d}",
+            "max_attempts": max_attempts,
+            "timeout_seconds": timeout_seconds,
+            "extra_context": skeleton_ctx,
+            "enable_layout_guard": True,
+            "enable_visual_qa": True,
+            "style_guide": plan.style_guide,
+            "scene_badge": f"{idx + 1} / {total_scenes}",
+            "initial_code": compiled_initial_code,
+        }
+        if recompile_fn is not None:
+            render_kwargs["recompile_fn"] = recompile_fn
+        render_res = render_with_self_healing(**render_kwargs)
 
         if not render_res.success and hasattr(coder, "replan_scene"):
             original_arch = scene.visual_archetype
@@ -213,7 +253,7 @@ def execute_lesson_scenes(
                     shared_continuity=plan.shared_continuity,
                     previous_summaries=list(scene_ledger),
                 )
-                replan_initial_code = _maybe_compile_axes_plot(
+                replan_initial_code, _replan_spec = _maybe_compile_axes_plot(
                     scene=scene,
                     scene_prompt=replan_prompt,
                     coder=coder,

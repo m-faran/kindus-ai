@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -149,6 +149,7 @@ def render_with_self_healing(
     style_guide: StyleGuide | None = None,
     scene_badge: str | None = None,
     initial_code: str | None = None,
+    recompile_fn: Callable[[str], str | None] | None = None,
 ) -> RenderResult:
     """Generate, AST-validate, layout-guard, visual-QA, and render with self-healing."""
     start_time = time.monotonic()
@@ -209,6 +210,25 @@ def render_with_self_healing(
                 code = initial_code
             elif attempt == 1:
                 code = agent.generate_scene_code(topic, extra_context=extra_context)
+            elif attempt == 2 and recompile_fn is not None:
+                recompiled: str | None = None
+                try:
+                    recompiled = recompile_fn(last_error)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"Attempt {attempt}: AxesPlotSpec recompile failed: {exc}")
+                    recompiled = None
+                if isinstance(recompiled, str) and recompiled.strip():
+                    code = recompiled
+                else:
+                    code = _invoke_repair(
+                        agent,
+                        topic,
+                        code,
+                        last_error,
+                        attempt=attempt,
+                        failure_history=list(repair_history),
+                        skeleton_ctx=extra_context,
+                    )
             else:
                 code = _invoke_repair(
                     agent,

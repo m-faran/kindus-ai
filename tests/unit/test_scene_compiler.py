@@ -2,22 +2,69 @@
 
 from __future__ import annotations
 
+import json
+import math
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
-from scene_compiler import _compute_in_bounds_x_range, compile_axes_plot_scene
-from schemas import AxesPlotSpec, PlotCurveSpec, PlotPointSpec, ShadedRegionSpec, validate_safe_math_expr
+from agent import LLMConfig
+from lesson_runner import execute_lesson_scenes
+from renderer import render_with_self_healing
+from scene_compiler import (
+    _compute_in_bounds_x_range,
+    _compute_in_bounds_x_ranges,
+    compile_axes_plot_scene,
+)
+from schemas import (
+    AxesPlotSpec,
+    LessonPlan,
+    PlotCurveSpec,
+    PlotPointSpec,
+    PointOnCurve,
+    SceneSpec,
+    ShadedRegionSpec,
+    validate_safe_math_expr,
+)
 from tests.conftest import run_guarded_scene
 from validator import validate_manim_code
+from visual_qa import VisualQAResult
+
+VALID_FALLBACK_SCENE = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        t = Text("Clean", font_size=24)
+        self.add(t)
+        self.wait(1.0)
+"""
+
+
+def _fake_manim_proc(cmd: list[str], report: dict) -> subprocess.CompletedProcess:
+    media_dir = Path(cmd[cmd.index("--media_dir") + 1])
+    out_mp4 = media_dir / "videos" / "_runner_scene" / "480p15" / "GuardedGeneratedScene.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_mp4.write_bytes(b"fake-mp4")
+    (media_dir.parent / "layout_report.json").write_text(json.dumps(report), encoding="utf-8")
+    return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
 
 @pytest.mark.unit
 def test_safe_math_expr_normalization_and_rejection() -> None:
     assert validate_safe_math_expr("0.5x^2 − 2x + 1") == "0.5*x**2 - 2*x + 1"
     assert validate_safe_math_expr("2*sin(x) + cos(pi*x)") == "2*sin(x) + cos(pi*x)"
+    assert validate_safe_math_expr("log10(x)") == "log10(x)"
+    assert validate_safe_math_expr("3*cos(t)", var="t") == "3*cos(t)"
+    assert validate_safe_math_expr("2t + 1", var="t") == "2*t + 1"
 
+    with pytest.raises(ValueError):
+        validate_safe_math_expr("x + 1", var="t")
+    with pytest.raises(ValueError):
+        validate_safe_math_expr("t + 1", var="x")
+    with pytest.raises(ValueError):
+        validate_safe_math_expr("x + 1", var="z")
     with pytest.raises(ValueError):
         validate_safe_math_expr("__import__('os').system('echo hi')")
     with pytest.raises(ValueError):
@@ -27,10 +74,17 @@ def test_safe_math_expr_normalization_and_rejection() -> None:
 
 
 @pytest.mark.unit
-def test_in_bounds_clamping_and_validation_rules() -> None:
+def test_in_bounds_clamping_multi_branch_and_validation_rules() -> None:
     lo, hi = _compute_in_bounds_x_range("x**2", -5.0, 5.0, 0.0, 9.0)
     assert lo == pytest.approx(-3.0, abs=0.1)
     assert hi == pytest.approx(3.0, abs=0.1)
+
+    branches = _compute_in_bounds_x_ranges("1/x", -4.0, 4.0, -4.0, 4.0)
+    assert len(branches) == 2
+    assert branches[0][0] == pytest.approx(-4.0, abs=0.05)
+    assert branches[0][1] < -0.2
+    assert branches[1][0] > 0.2
+    assert branches[1][1] == pytest.approx(4.0, abs=0.05)
 
     with pytest.raises(ValidationError):
         AxesPlotSpec(
@@ -40,6 +94,26 @@ def test_in_bounds_clamping_and_validation_rules() -> None:
             curves=[PlotCurveSpec(expr="x**2 + 50")],
             captions=["Completely off screen"],
         )
+
+    with pytest.raises(ValidationError):
+        PlotCurveSpec(expr="x**2", x_expr="cos(t)", y_expr="sin(t)", t_min=0.0, t_max=3.0)
+    with pytest.raises(ValidationError):
+        PlotCurveSpec(x_expr="cos(t)", y_expr="sin(t)", t_min=0.0)
+    with pytest.raises(ValidationError):
+        PlotCurveSpec(x_expr="cos(x)", y_expr="sin(t)", t_min=0.0, t_max=3.0)
+    with pytest.raises(ValidationError):
+        AxesPlotSpec(
+            title="Point on parametric curve",
+            x_range=[-4, 4, 1],
+            y_range=[-3, 3, 1],
+            curves=[PlotCurveSpec(x_expr="3*cos(t)", y_expr="2*sin(t)", t_min=0.0, t_max=6.2832)],
+            points_on_curve=[PointOnCurve(curve_index=0, x=0.0, label="Top")],
+            captions=["Parametric curve rejects PointOnCurve."],
+        )
+    with pytest.raises(ValidationError):
+        ShadedRegionSpec(orientation="horizontal", y_min=10.0, y_max=8.0)
+    with pytest.raises(ValidationError):
+        ShadedRegionSpec(orientation="horizontal", curve_index=0, y_min=1.0, y_max=2.0)
 
 
 @pytest.mark.unit
@@ -75,22 +149,327 @@ def test_compiled_axes_specs_pass_ast_validation() -> None:
                 PlotPointSpec(x=0.0, y=2.0, label="(0, 2)", color="ORANGE"),
                 PlotPointSpec(x=2.0, y=4.0, label="(2, 4)", color="GREEN"),
             ],
-            shaded_between=ShadedRegionSpec(
-                curve_index=0,
-                other_curve_index=1,
-                x_min=0.0,
-                x_max=2.0,
-                color="TEAL",
-                opacity=0.25,
-                label="Area = 8/3",
-            ),
+            shaded_regions=[
+                ShadedRegionSpec(
+                    curve_index=0,
+                    other_curve_index=1,
+                    x_min=0.0,
+                    x_max=2.0,
+                    color="TEAL",
+                    opacity=0.25,
+                    label="Area = 8/3",
+                )
+            ],
             captions=["Integrate upper minus lower curve from x = 0 to 2."],
+        ),
+        AxesPlotSpec(
+            title="Closed Ellipse and Vertical Line",
+            x_range=[-4, 4, 1],
+            y_range=[-3, 3, 1],
+            curves=[
+                PlotCurveSpec(
+                    x_expr="3*cos(t)",
+                    y_expr="2*sin(t)",
+                    t_min=0.0,
+                    t_max=round(2.0 * math.pi, 4),
+                    label="Ellipse",
+                    color="BLUE",
+                ),
+                PlotCurveSpec(
+                    x_expr="2",
+                    y_expr="t",
+                    t_min=-2.5,
+                    t_max=2.5,
+                    label="x = 2",
+                    color="YELLOW",
+                ),
+            ],
+            points=[PlotPointSpec(x=2.236, y=0.0, label="Focus", color="ORANGE")],
+            captions=["Parametric form draws closed ellipses and vertical lines."],
+        ),
+        AxesPlotSpec(
+            title="Acid-Base Titration Curve",
+            x_range=[0, 50, 10],
+            y_range=[0, 14, 2],
+            x_label="mL",
+            y_label="pH",
+            x_ticks=[10, 25, 40],
+            y_ticks=[2, 7, 12],
+            curves=[
+                PlotCurveSpec(
+                    expr="1 + 12 / (1 + exp(-0.8*(x - 25)))",
+                    label="pH curve",
+                    color="BLUE",
+                )
+            ],
+            points_on_curve=[
+                PointOnCurve(curve_index=0, x=25.0, label="Equivalence", color="ORANGE")
+            ],
+            shaded_regions=[
+                ShadedRegionSpec(
+                    orientation="horizontal",
+                    y_min=8.2,
+                    y_max=10.0,
+                    color="PINK",
+                    opacity=0.22,
+                    label="pH 8.2-10",
+                )
+            ],
+            captions=["Equivalence point computes y = f(25) = 7.0."],
         ),
     ]
     for spec in specs:
         code = compile_axes_plot_scene(spec)
         ast_res = validate_manim_code(code)
         assert ast_res.valid, f"Compiled scene failed AST guard: {ast_res.errors}"
+
+    titration_code = compile_axes_plot_scene(specs[-1])
+    assert "axes.c2p(25.0, 7.0)" in titration_code
+    assert "Polygon(" in titration_code
+
+    hyperbola_spec = AxesPlotSpec(
+        title="Hyperbola Branches",
+        x_range=[-4, 4, 1],
+        y_range=[-4, 4, 1],
+        curves=[PlotCurveSpec(expr="1/x", label="y = 1/x", color="TEAL")],
+        captions=["Both branches of y = 1/x render cleanly."],
+    )
+    hyperbola_code = compile_axes_plot_scene(hyperbola_spec)
+    assert "curve_0_0" in hyperbola_code and "curve_0_1" in hyperbola_code
+    assert validate_manim_code(hyperbola_code).valid
+
+
+@pytest.mark.unit
+def test_renderer_recompiles_axes_plot_before_raw_repair(tmp_path: Path) -> None:
+    repair_calls: list[int] = []
+    recompile_feedbacks: list[str] = []
+
+    class _FakeAgent:
+        config = LLMConfig(
+            provider="gemini",
+            base_url="https://example.invalid",
+            api_key="k",
+            model="gemini-3.5-flash-lite",
+        )
+
+        def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
+            raise AssertionError("generate_scene_code should not run when initial_code is supplied")
+
+        def repair_scene_code(self, topic: str, broken_code: str, error_feedback: str, **kwargs) -> str:
+            repair_calls.append(kwargs.get("attempt", 0))
+            return VALID_FALLBACK_SCENE
+
+    def _recompile(feedback: str) -> str:
+        recompile_feedbacks.append(feedback)
+        return VALID_FALLBACK_SCENE
+
+    reports = [
+        {"checkpoints": 1, "violations": ["Overlapping Text at wait #1"], "prism_counts": {"overlap": 1}},
+        {"checkpoints": 1, "violations": [], "prism_counts": {}},
+    ]
+    with (
+        patch("renderer.subprocess.run", side_effect=lambda cmd, **kw: _fake_manim_proc(cmd, reports.pop(0))),
+        patch("renderer.inspect_video_keyframes", return_value=VisualQAResult(passed=True)),
+    ):
+        res = render_with_self_healing(
+            topic="Ellipse",
+            agent=_FakeAgent(),
+            output_dir=tmp_path,
+            max_attempts=3,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+            initial_code=VALID_FALLBACK_SCENE,
+            recompile_fn=_recompile,
+        )
+
+    assert res.success is True
+    assert res.attempts == 2
+    assert repair_calls == []
+    assert len(recompile_feedbacks) == 1
+    assert "Overlapping Text at wait #1" in recompile_feedbacks[0]
+
+
+@pytest.mark.unit
+def test_vqa_transport_skip_does_not_trigger_recompile(tmp_path: Path) -> None:
+    recompile_called = False
+
+    class _FakeAgent:
+        config = LLMConfig(
+            provider="gemini",
+            base_url="https://example.invalid",
+            api_key="k",
+            model="gemini-3.5-flash-lite",
+        )
+
+        def repair_scene_code(self, *args, **kwargs) -> str:
+            raise AssertionError("repair_scene_code should not run on VQA transport skip")
+
+    def _recompile(_feedback: str) -> str:
+        nonlocal recompile_called
+        recompile_called = True
+        return VALID_FALLBACK_SCENE
+
+    with (
+        patch(
+            "renderer.subprocess.run",
+            side_effect=lambda cmd, **kw: _fake_manim_proc(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}}),
+        ),
+        patch("renderer.inspect_video_keyframes", return_value=VisualQAResult(passed=None, skipped_reason="HTTP 503")),
+    ):
+        res = render_with_self_healing(
+            topic="Ellipse",
+            agent=_FakeAgent(),
+            output_dir=tmp_path,
+            max_attempts=3,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+            initial_code=VALID_FALLBACK_SCENE,
+            recompile_fn=_recompile,
+        )
+
+    assert res.success is True
+    assert res.attempts == 1
+    assert recompile_called is False
+
+
+@pytest.mark.unit
+def test_renderer_falls_back_to_raw_repair_when_recompile_fails(tmp_path: Path) -> None:
+    repair_calls: list[int] = []
+
+    class _FakeAgent:
+        config = LLMConfig(
+            provider="gemini",
+            base_url="https://example.invalid",
+            api_key="k",
+            model="gemini-3.5-flash-lite",
+        )
+
+        def repair_scene_code(self, topic: str, broken_code: str, error_feedback: str, **kwargs) -> str:
+            repair_calls.append(kwargs.get("attempt", 0))
+            return VALID_FALLBACK_SCENE
+
+    with (
+        patch(
+            "renderer.subprocess.run",
+            side_effect=lambda cmd, **kw: _fake_manim_proc(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}}),
+        ),
+        patch(
+            "renderer.inspect_video_keyframes",
+            side_effect=[
+                VisualQAResult(passed=False, issues=["Label clipped"], suggested_fix="Move left"),
+                VisualQAResult(passed=True),
+            ],
+        ),
+    ):
+        res = render_with_self_healing(
+            topic="Ellipse",
+            agent=_FakeAgent(),
+            output_dir=tmp_path,
+            max_attempts=3,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+            initial_code=VALID_FALLBACK_SCENE,
+            recompile_fn=lambda _fb: None,
+        )
+
+    assert res.success is True
+    assert res.attempts == 2
+    assert repair_calls == [2]
+
+
+@pytest.mark.unit
+def test_lesson_runner_wires_axes_spec_recompile_with_feedback(tmp_path: Path) -> None:
+    spec_calls: list[dict] = []
+    repair_calls: list[int] = []
+
+    class _SpecCoder:
+        config = LLMConfig(
+            provider="gemini",
+            base_url="https://example.invalid",
+            api_key="k",
+            model="gemini-3.5-flash-lite",
+        )
+
+        def generate_axes_plot_spec(
+            self,
+            scene_prompt: str,
+            max_attempts: int = 2,
+            *,
+            feedback: str | None = None,
+            previous_spec: AxesPlotSpec | None = None,
+        ) -> AxesPlotSpec:
+            spec_calls.append({"feedback": feedback, "has_prev": previous_spec is not None})
+            return AxesPlotSpec(
+                title="Linear Plot",
+                x_range=[-1, 4, 1],
+                y_range=[-1, 5, 1],
+                curves=[PlotCurveSpec(expr="x + 1", label="y = x + 1", color="YELLOW")],
+                captions=["Slope is one."],
+            )
+
+        def repair_scene_code(self, *args, **kwargs) -> str:
+            repair_calls.append(kwargs.get("attempt", 0))
+            return VALID_FALLBACK_SCENE
+
+    plan = LessonPlan(
+        topic="Linear functions",
+        target_grade="9",
+        scenes=[
+            SceneSpec(
+                scene_number=1,
+                scene_title="Line Graph",
+                visual_archetype="axes_plot",
+                visual_instructions="Plot y = x + 1 cleanly on labeled axes.",
+                caption_summary="Constant slope line.",
+            ),
+            SceneSpec(
+                scene_number=2,
+                scene_title="Line Slope",
+                visual_archetype="axes_plot",
+                visual_instructions="Highlight rise over run on y = x + 1.",
+                caption_summary="Rise equals run.",
+            ),
+            SceneSpec(
+                scene_number=3,
+                scene_title="Line Intercept",
+                visual_archetype="axes_plot",
+                visual_instructions="Show y-intercept at (0, 1) on y = x + 1.",
+                caption_summary="Crosses y-axis at 1.",
+            ),
+        ],
+    )
+
+    vqa_seq = [
+        VisualQAResult(passed=False, issues=["Label clipped"], suggested_fix="Tighten label"),
+        VisualQAResult(passed=True),
+        VisualQAResult(passed=True),
+        VisualQAResult(passed=True),
+    ]
+    with (
+        patch(
+            "renderer.subprocess.run",
+            side_effect=lambda cmd, **kw: _fake_manim_proc(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}}),
+        ),
+        patch("renderer.inspect_video_keyframes", side_effect=vqa_seq),
+        patch("lesson_runner.stitch_videos"),
+        patch("lesson_runner.probe_mp4", return_value={"duration": "9.0"}),
+    ):
+        res = execute_lesson_scenes(
+            plan=plan,
+            work_dir=tmp_path / "work",
+            final_mp4_path=tmp_path / "final.mp4",
+            coder=_SpecCoder(),
+            max_attempts=3,
+            enable_tts=False,
+            strict=True,
+        )
+
+    assert res.success is True
+    assert repair_calls == []
+    assert len(spec_calls) == 4
+    assert spec_calls[0] == {"feedback": None, "has_prev": False}
+    assert spec_calls[1]["has_prev"] is True
+    assert "Label clipped" in (spec_calls[1]["feedback"] or "")
 
 
 @pytest.mark.manim
@@ -125,15 +504,17 @@ def test_compiled_axes_fixtures_have_zero_layout_violations(tmp_path: Path) -> N
         points=[
             PlotPointSpec(x=2.0, y=4.0, label="(2, 4)", color="ORANGE"),
         ],
-        shaded_between=ShadedRegionSpec(
-            curve_index=0,
-            other_curve_index=1,
-            x_min=0.0,
-            x_max=2.0,
-            color="TEAL",
-            opacity=0.25,
-            label="Area = 8/3",
-        ),
+        shaded_regions=[
+            ShadedRegionSpec(
+                curve_index=0,
+                other_curve_index=1,
+                x_min=0.0,
+                x_max=2.0,
+                color="TEAL",
+                opacity=0.25,
+                label="Area = 8/3",
+            )
+        ],
         equation_box="A = ∫₀² (x + 2 - 0.5x²) dx",
         captions=["Shaded region tracks the area between both curves."],
     )
@@ -155,8 +536,109 @@ def test_compiled_axes_fixtures_have_zero_layout_violations(tmp_path: Path) -> N
         captions=["Amplitude sets the peak height at 1.5 units."],
     )
 
-    for idx, spec in enumerate((multi_curve, shaded, trig_ticked)):
+    closed_ellipse = AxesPlotSpec(
+        title="Ellipse Conic Section",
+        x_range=[-4, 4, 1],
+        y_range=[-3, 3, 1],
+        x_ticks=[-3, 3],
+        y_ticks=[-2, 2],
+        curves=[
+            PlotCurveSpec(
+                x_expr="3*cos(t)",
+                y_expr="2*sin(t)",
+                t_min=0.0,
+                t_max=round(2.0 * math.pi, 4),
+                label="x²/9 + y²/4 = 1",
+                color="BLUE",
+            ),
+        ],
+        points=[
+            PlotPointSpec(x=-2.236, y=0.0, label="F₁", color="ORANGE"),
+            PlotPointSpec(x=2.236, y=0.0, label="F₂", color="ORANGE"),
+        ],
+        captions=["Closed ellipse with foci along the major axis."],
+    )
+
+    hyperbola = AxesPlotSpec(
+        title="Two-Branch Hyperbola",
+        x_range=[-4, 4, 1],
+        y_range=[-4, 4, 1],
+        x_ticks=[-3, -1, 1, 3],
+        y_ticks=[-3, -1, 1, 3],
+        curves=[
+            PlotCurveSpec(expr="1/x", label="y = 1/x", color="TEAL"),
+        ],
+        points_on_curve=[
+            PointOnCurve(curve_index=0, x=1.0, label="(1, 1)", color="YELLOW"),
+        ],
+        captions=["Both branches render across the asymptote at x = 0."],
+    )
+
+    titration = AxesPlotSpec(
+        title="Acid-Base Titration Curve",
+        x_range=[0, 50, 10],
+        y_range=[0, 14, 2],
+        x_label="mL",
+        y_label="pH",
+        x_ticks=[10, 25, 40],
+        y_ticks=[2, 7, 12],
+        curves=[
+            PlotCurveSpec(
+                expr="1 + 12 / (1 + exp(-0.8*(x - 25)))",
+                label="pH curve",
+                color="BLUE",
+            )
+        ],
+        points_on_curve=[
+            PointOnCurve(curve_index=0, x=25.0, label="Eq (25, 7)", color="ORANGE"),
+        ],
+        shaded_regions=[
+            ShadedRegionSpec(
+                orientation="horizontal",
+                y_min=8.2,
+                y_max=10.0,
+                color="PINK",
+                opacity=0.22,
+                label="pH 8.2-10",
+            )
+        ],
+        captions=["Equivalence dot lies directly on the pH curve."],
+    )
+
+    normal_curve = AxesPlotSpec(
+        title="Normal Distribution 68-95-99.7",
+        x_range=[-3.5, 3.5, 1],
+        y_range=[0, 0.5, 0.1],
+        x_label="z",
+        y_label="f(z)",
+        x_ticks=[-3, -2, -1, 1, 2, 3],
+        y_ticks=[0.2, 0.4],
+        curves=[
+            PlotCurveSpec(
+                expr="exp(-0.5*x**2)/sqrt(2*pi)",
+                label="Normal PDF",
+                color="YELLOW",
+            )
+        ],
+        shaded_regions=[
+            ShadedRegionSpec(curve_index=0, x_min=-3.0, x_max=3.0, color="PURPLE", opacity=0.14, label="99.7%"),
+            ShadedRegionSpec(curve_index=0, x_min=-2.0, x_max=2.0, color="TEAL", opacity=0.18, label="95%"),
+            ShadedRegionSpec(curve_index=0, x_min=-1.0, x_max=1.0, color="BLUE", opacity=0.24, label="68%"),
+        ],
+        captions=["Empirical rule spans 1, 2, and 3 standard deviations."],
+    )
+
+    fixtures = (
+        multi_curve,
+        shaded,
+        trig_ticked,
+        closed_ellipse,
+        hyperbola,
+        titration,
+        normal_curve,
+    )
+    for idx, spec in enumerate(fixtures):
         code = compile_axes_plot_scene(spec)
-        rep = run_guarded_scene(code, tmp_path / f"fixture_{idx}", scene_badge=f"{idx + 1} / 3")
-        assert rep["violations"] == [], f"Fixture {idx} violations: {rep['violations']}"
-        assert sum(rep["prism_counts"].values()) == 0, f"Fixture {idx} counts: {rep['prism_counts']}"
+        rep = run_guarded_scene(code, tmp_path / f"fixture_{idx}", scene_badge=f"{idx + 1} / {len(fixtures)}")
+        assert rep["violations"] == [], f"Fixture {idx} ({spec.title}) violations: {rep['violations']}"
+        assert sum(rep["prism_counts"].values()) == 0, f"Fixture {idx} ({spec.title}) counts: {rep['prism_counts']}"

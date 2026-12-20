@@ -137,16 +137,20 @@ _SAFE_AST_NODES = (
 )
 
 
-def normalize_math_expr(expr: str) -> str:
+def normalize_math_expr(expr: str, var: str = "x") -> str:
     """Normalize common Unicode minus, caret power, and implicit digit-variable syntax."""
+    if var not in ("x", "t"):
+        raise ValueError(f"Unsupported math variable {var!r}; expected 'x' or 't'.")
     cleaned = expr.strip().replace("\u2212", "-").replace("^", "**")
-    cleaned = re.sub(r"(\d)(x\b|\()", r"\1*\2", cleaned)
+    cleaned = re.sub(rf"(?<![A-Za-z_\d])(\d+(?:\.\d+)?)({re.escape(var)}\b|\()", r"\1*\2", cleaned)
     return cleaned
 
 
-def validate_safe_math_expr(expr: str) -> str:
-    """Validate that a math expression uses only safe arithmetic in variable `x`."""
-    normalized = normalize_math_expr(expr)
+def validate_safe_math_expr(expr: str, *, var: str = "x") -> str:
+    """Validate that a math expression uses only safe arithmetic in variable `var`."""
+    if var not in ("x", "t"):
+        raise ValueError(f"Unsupported math variable {var!r}; expected 'x' or 't'.")
+    normalized = normalize_math_expr(expr, var=var)
     if not normalized:
         raise ValueError("Curve expression must not be empty.")
     try:
@@ -166,30 +170,54 @@ def validate_safe_math_expr(expr: str) -> str:
             if node.keywords:
                 raise ValueError(f"Keyword arguments not allowed in expression {expr!r}.")
         elif isinstance(node, ast.Name):
-            allowed = {"x", *_SAFE_MATH_FUNCS.keys(), *_SAFE_MATH_CONSTS.keys()}
+            allowed = {var, *_SAFE_MATH_FUNCS.keys(), *_SAFE_MATH_CONSTS.keys()}
             if node.id not in allowed:
                 raise ValueError(f"Disallowed identifier {node.id!r} in expression {expr!r}.")
     return normalized
 
 
-def eval_safe_math_expr(expr: str, x_val: float) -> float:
-    """Safely evaluate a validated univariate expression in `x`."""
-    normalized = validate_safe_math_expr(expr)
-    env: dict[str, object] = {"x": float(x_val), **_SAFE_MATH_CONSTS, **_SAFE_MATH_FUNCS}
+def eval_safe_math_expr(expr: str, x_val: float, *, var: str = "x") -> float:
+    """Safely evaluate a validated univariate expression in `var`."""
+    normalized = validate_safe_math_expr(expr, var=var)
+    env: dict[str, object] = {var: float(x_val), **_SAFE_MATH_CONSTS, **_SAFE_MATH_FUNCS}
     val = eval(compile(normalized, "<axes_expr>", "eval"), {"__builtins__": {}}, env)  # noqa: S307
     return float(val)
 
 
 class PlotCurveSpec(BaseModel):
-    expr: str = Field(min_length=1, max_length=120)
+    expr: str | None = Field(default=None, max_length=120)
+    x_expr: str | None = Field(default=None, max_length=120)
+    y_expr: str | None = Field(default=None, max_length=120)
+    t_min: float | None = None
+    t_max: float | None = None
     label: str = Field(default="", max_length=50)
     color: str = Field(default="YELLOW", max_length=30)
     x_min: float | None = None
     x_max: float | None = None
 
+    @property
+    def is_parametric(self) -> bool:
+        return self.x_expr is not None
+
     @model_validator(mode="after")
     def _validate_curve(self) -> "PlotCurveSpec":
-        self.expr = validate_safe_math_expr(self.expr)
+        has_param = any(v is not None for v in (self.x_expr, self.y_expr, self.t_min, self.t_max))
+        if has_param:
+            if self.expr is not None:
+                raise ValueError("Specify either explicit `expr` or parametric (`x_expr`, `y_expr`, `t_min`, `t_max`), not both.")
+            if self.x_min is not None or self.x_max is not None:
+                raise ValueError("Parametric curves use `t_min`/`t_max`, not `x_min`/`x_max`.")
+            if self.x_expr is None or self.y_expr is None or self.t_min is None or self.t_max is None:
+                raise ValueError("Parametric curves require all of `x_expr`, `y_expr`, `t_min`, and `t_max`.")
+            self.x_expr = validate_safe_math_expr(self.x_expr, var="t")
+            self.y_expr = validate_safe_math_expr(self.y_expr, var="t")
+            if self.t_min >= self.t_max:
+                raise ValueError("Parametric curve t_min must be strictly less than t_max.")
+            return self
+
+        if self.expr is None:
+            raise ValueError("Curve requires either `expr` or parametric (`x_expr`, `y_expr`, `t_min`, `t_max`).")
+        self.expr = validate_safe_math_expr(self.expr, var="x")
         if self.x_min is not None and self.x_max is not None and self.x_min >= self.x_max:
             raise ValueError("Curve x_min must be strictly less than x_max.")
         return self
@@ -202,19 +230,51 @@ class PlotPointSpec(BaseModel):
     color: str = Field(default="ORANGE", max_length=30)
 
 
-class ShadedRegionSpec(BaseModel):
+class PointOnCurve(BaseModel):
+    """Curve-bound point whose y-coordinate is computed as y = f(x) from curves[curve_index]."""
+
     curve_index: int = Field(ge=0, le=2)
+    x: float
+    label: str = Field(default="", max_length=40)
+    color: str = Field(default="ORANGE", max_length=30)
+
+
+class ShadedRegionSpec(BaseModel):
+    orientation: Literal["vertical", "horizontal"] | None = None
+    curve_index: int | None = Field(default=None, ge=0, le=2)
     other_curve_index: int | None = Field(default=None, ge=0, le=2)
-    x_min: float
-    x_max: float
+    x_min: float | None = None
+    x_max: float | None = None
+    y_min: float | None = None
+    y_max: float | None = None
     color: str = Field(default="BLUE", max_length=30)
     opacity: float = Field(default=0.25, ge=0.05, le=0.35)
     label: str = Field(default="", max_length=40)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> "ShadedRegionSpec":
+        has_y = self.y_min is not None or self.y_max is not None
+        has_x_or_curve = any(
+            v is not None for v in (self.curve_index, self.other_curve_index, self.x_min, self.x_max)
+        )
+        if self.orientation is None:
+            self.orientation = "horizontal" if (has_y and not has_x_or_curve) else "vertical"
+
+        if self.orientation == "horizontal":
+            if has_x_or_curve:
+                raise ValueError("Horizontal shaded region uses `y_min`/`y_max` only (no curve_index or x_min/x_max).")
+            if self.y_min is None or self.y_max is None:
+                raise ValueError("Horizontal shaded region requires both `y_min` and `y_max`.")
+            if self.y_min >= self.y_max:
+                raise ValueError("shaded_regions.y_min must be strictly less than y_max.")
+            return self
+
+        if has_y:
+            raise ValueError("Vertical shaded region uses `curve_index` and `x_min`/`x_max` (no y_min/y_max).")
+        if self.curve_index is None or self.x_min is None or self.x_max is None:
+            raise ValueError("Vertical shaded region requires `curve_index`, `x_min`, and `x_max`.")
         if self.x_min >= self.x_max:
-            raise ValueError("shaded_between.x_min must be strictly less than x_max.")
+            raise ValueError("shaded_regions.x_min must be strictly less than x_max.")
         return self
 
 
@@ -228,7 +288,8 @@ class AxesPlotSpec(BaseModel):
     y_ticks: list[float] = Field(default_factory=list, max_length=8)
     curves: list[PlotCurveSpec] = Field(min_length=1, max_length=3)
     points: list[PlotPointSpec] = Field(default_factory=list, max_length=4)
-    shaded_between: ShadedRegionSpec | None = None
+    points_on_curve: list[PointOnCurve] = Field(default_factory=list, max_length=4)
+    shaded_regions: list[ShadedRegionSpec] = Field(default_factory=list, max_length=6)
     equation_box: str = Field(default="", max_length=90)
     captions: list[str] = Field(min_length=1, max_length=3)
 
@@ -242,6 +303,27 @@ class AxesPlotSpec(BaseModel):
             raise ValueError("y_range must be [y_min, y_max, step] with y_min < y_max and step > 0.")
 
         for idx, curve in enumerate(self.curves):
+            if curve.is_parametric:
+                assert curve.x_expr is not None and curve.y_expr is not None
+                assert curve.t_min is not None and curve.t_max is not None
+                finite_pts = 0
+                for step in range(81):
+                    tv = curve.t_min + (curve.t_max - curve.t_min) * (step / 80.0)
+                    try:
+                        xv = eval_safe_math_expr(curve.x_expr, tv, var="t")
+                        yv = eval_safe_math_expr(curve.y_expr, tv, var="t")
+                    except (ValueError, ZeroDivisionError, OverflowError):
+                        continue
+                    if math.isfinite(xv) and math.isfinite(yv) and x_lo <= xv <= x_hi and y_lo <= yv <= y_hi:
+                        finite_pts += 1
+                if finite_pts < 2:
+                    raise ValueError(
+                        f"Parametric curve {idx} ({curve.x_expr}, {curve.y_expr}) has fewer than 2 "
+                        f"in-bounds points in [{x_lo}, {x_hi}] x [{y_lo}, {y_hi}]."
+                    )
+                continue
+
+            assert curve.expr is not None
             c_lo = max(x_lo, curve.x_min) if curve.x_min is not None else x_lo
             c_hi = min(x_hi, curve.x_max) if curve.x_max is not None else x_hi
             if c_lo >= c_hi:
@@ -261,12 +343,51 @@ class AxesPlotSpec(BaseModel):
                     f"[{c_lo}, {c_hi}] x [{y_lo}, {y_hi}]."
                 )
 
-        if self.shaded_between is not None:
-            sb = self.shaded_between
-            if sb.curve_index >= len(self.curves):
-                raise ValueError("shaded_between.curve_index exceeds number of curves.")
-            if sb.other_curve_index is not None and sb.other_curve_index >= len(self.curves):
-                raise ValueError("shaded_between.other_curve_index exceeds number of curves.")
-            if sb.other_curve_index == sb.curve_index:
-                raise ValueError("shaded_between.other_curve_index must differ from curve_index.")
+        for pt_idx, pt in enumerate(self.points_on_curve):
+            if pt.curve_index >= len(self.curves):
+                raise ValueError(f"points_on_curve[{pt_idx}].curve_index exceeds number of curves.")
+            target_curve = self.curves[pt.curve_index]
+            if target_curve.is_parametric or target_curve.expr is None:
+                raise ValueError(
+                    f"points_on_curve[{pt_idx}] requires an explicit y = f(x) curve, not parametric."
+                )
+            try:
+                yv = eval_safe_math_expr(target_curve.expr, pt.x)
+            except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                raise ValueError(
+                    f"points_on_curve[{pt_idx}] failed to evaluate at x={pt.x}: {exc}"
+                ) from exc
+            if not math.isfinite(yv):
+                raise ValueError(
+                    f"points_on_curve[{pt_idx}] evaluates to non-finite value at x={pt.x}."
+                )
+
+        for r_idx, region in enumerate(self.shaded_regions):
+            if region.orientation == "horizontal":
+                assert region.y_min is not None and region.y_max is not None
+                if max(region.y_min, y_lo) >= min(region.y_max, y_hi):
+                    raise ValueError(
+                        f"shaded_regions[{r_idx}] horizontal band [{region.y_min}, {region.y_max}] "
+                        f"does not overlap axes y_range [{y_lo}, {y_hi}]."
+                    )
+                continue
+
+            assert region.curve_index is not None
+            if region.curve_index >= len(self.curves):
+                raise ValueError(f"shaded_regions[{r_idx}].curve_index exceeds number of curves.")
+            if self.curves[region.curve_index].is_parametric:
+                raise ValueError(
+                    f"shaded_regions[{r_idx}] vertical band requires an explicit y = f(x) curve."
+                )
+            if region.other_curve_index is not None:
+                if region.other_curve_index >= len(self.curves):
+                    raise ValueError(f"shaded_regions[{r_idx}].other_curve_index exceeds number of curves.")
+                if region.other_curve_index == region.curve_index:
+                    raise ValueError(
+                        f"shaded_regions[{r_idx}].other_curve_index must differ from curve_index."
+                    )
+                if self.curves[region.other_curve_index].is_parametric:
+                    raise ValueError(
+                        f"shaded_regions[{r_idx}].other_curve_index requires an explicit y = f(x) curve."
+                    )
         return self

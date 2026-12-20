@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import get_args
 
-from manim import Axes, Dot, RIGHT, Text, UP
+from manim import Axes, Dot, Line, RIGHT, Text, UP
 import numpy as np
 import pytest
 
@@ -69,3 +69,45 @@ def test_make_labeled_axes_places_z10_ticks_clear_of_strokes() -> None:
         ty0, ty1 = float(tick.get_bottom()[1]), float(tick.get_top()[1])
         # Tick labels must not cross the axes lines
         assert not (tx0 <= y_axis_x <= tx1 and ty0 <= x_axis_y <= ty1)
+
+
+def test_place_label_with_clearance_attaches_leader_only_when_shifted_past_threshold() -> None:
+    dot = Dot(np.array([0.0, 0.0, 0.0]), radius=0.075)
+    lbl = Text("(-1, 0)", font_size=18)
+
+    place_label_with_clearance(lbl, dot, direction=UP, buff=0.28)
+    assert getattr(lbl, "leader_line", None) is None
+
+    place_label_with_clearance(lbl, dot, direction=UP, buff=0.80)
+    leader = getattr(lbl, "leader_line", None)
+    assert isinstance(leader, Line)
+    assert leader.get_stroke_width() < 2.0
+    assert leader.z_index == 2
+    # Endpoints must remain strictly outside label bbox (clearing layout_guard's 0.04 pad).
+    lx0, ly0 = float(lbl.get_left()[0]) - 0.04, float(lbl.get_bottom()[1]) - 0.04
+    lx1, ly1 = float(lbl.get_right()[0]) + 0.04, float(lbl.get_top()[1]) + 0.04
+    end_x, end_y = float(leader.get_end()[0]), float(leader.get_end()[1])
+    assert not (lx0 <= end_x <= lx1 and ly0 <= end_y <= ly1)
+
+    # Re-placing close to the anchor clears any stale leader line.
+    place_label_with_clearance(lbl, dot, direction=UP, buff=0.25)
+    assert getattr(lbl, "leader_line", None) is None
+
+    # Coordinate-array anchors (used by geometric_diagram skeleton) also work cleanly.
+    place_label_with_clearance(lbl, np.array([1.0, 0.0, 0.0]), direction=UP, buff=0.80)
+    assert isinstance(getattr(lbl, "leader_line", None), Line)
+
+
+def test_place_label_with_clearance_skips_leader_when_crossing_other_text() -> None:
+    dot = Dot(np.array([0.0, 0.0, 0.0]), radius=0.075)
+    blocker = Text("BLOCKER", font_size=22).move_to(np.array([0.0, 0.55, 0.0]))
+    lbl = Text("(-1, 0)", font_size=18)
+
+    place_label_with_clearance(lbl, dot, direction=UP, obstacles=[blocker], buff=0.95)
+    # Leader must either be omitted (if blocked) or never cut through blocker text.
+    leader = getattr(lbl, "leader_line", None)
+    if leader is not None:
+        from manim_layout import _padded_bbox, _segment_intersects_rect
+
+        bx0, by0, bx1, by1 = _padded_bbox(blocker, pad=0.04)
+        assert not _segment_intersects_rect(leader.get_start(), leader.get_end(), bx0, by0, bx1, by1)

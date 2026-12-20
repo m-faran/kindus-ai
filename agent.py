@@ -127,10 +127,13 @@ AXES_PLOT_SPEC_SYSTEM_PROMPT = """You are an expert STEM visualization designer 
 Output ONLY valid JSON matching the exact schema below (no markdown fences, no Python code, no commentary).
 
 Rules:
-- `curves[].expr` must be a valid Python arithmetic expression in variable `x` using only `+`, `-`, `*`, `/`, `**`, `pi`, `e`, and math functions `sin`, `cos`, `tan`, `exp`, `log`, `log10`, `sqrt`, `abs` (e.g., `"0.5*x**2"`, `"-x + 3"`, `"2*sin(x)"`). Never write LaTeX or implicit `=` equations inside `expr`.
+- Explicit curves use `expr` in variable `x` (`+`, `-`, `*`, `/`, `**`, `pi`, `e`, `sin`, `cos`, `tan`, `exp`, `log`, `log10`, `sqrt`, `abs`, e.g., `"0.5*x**2"`, `"-x + 3"`). Never write LaTeX or implicit `=` equations inside expressions.
+- Parametric curves (closed ellipses, circles, vertical lines) omit `expr` and set `x_expr`, `y_expr` in variable `t` plus `t_min`, `t_max` (e.g., `{"x_expr": "3*cos(t)", "y_expr": "2*sin(t)", "t_min": 0, "t_max": 6.2832, "label": "Ellipse", "color": "BLUE"}`).
 - Keep `x_range` `[x_min, x_max, step]` and `y_range` `[y_min, y_max, step]` tight around the key curves and points so every listed point lies inside the range.
 - List clean key integers in `x_ticks` and `y_ticks` (<= 6 ticks per axis).
-- Include up to 2 curve formulas, up to 3 annotated `points`, optional `shaded_between`, optional concise Unicode `equation_box`, and 1 to 2 student-friendly `captions` (each <= 65 chars).
+- Prefer `points_on_curve` (`curve_index`, `x`) for dots lying on an explicit `y = f(x)` curve so `y = f(x)` is computed automatically; use standalone `points` (`x`, `y`) only for foci, intercepts, or parametric points.
+- Use `shaded_regions` (list, up to 6) for vertical under/between-curve bands (`curve_index`, optional `other_curve_index`, `x_min`, `x_max`) and horizontal y-interval bands (`orientation: "horizontal"`, `y_min`, `y_max`).
+- Include optional concise Unicode `equation_box` and 1 to 2 student-friendly `captions` (each <= 65 chars).
 - Use allowed Manim colors: `"BLUE"`, `"YELLOW"`, `"ORANGE"`, `"GREEN"`, `"RED"`, `"TEAL"`, `"PURPLE"`, `"GOLD"`, `"WHITE"`, `"GRAY_B"`.
 
 Schema:
@@ -144,7 +147,11 @@ Schema:
   "y_ticks": [1, 2, 3, 4],
   "curves": [{"expr": "0.5*x**2", "label": "y = 0.5x²", "color": "YELLOW", "x_min": null, "x_max": null}],
   "points": [{"x": 2, "y": 2, "label": "(2, 2)", "color": "ORANGE"}],
-  "shaded_between": {"curve_index": 0, "other_curve_index": null, "x_min": 0, "x_max": 2, "color": "BLUE", "opacity": 0.25, "label": "Area"},
+  "points_on_curve": [{"curve_index": 0, "x": 2, "label": "(2, 2)", "color": "ORANGE"}],
+  "shaded_regions": [
+    {"orientation": "vertical", "curve_index": 0, "other_curve_index": null, "x_min": 0, "x_max": 2, "color": "BLUE", "opacity": 0.25, "label": "Area"},
+    {"orientation": "horizontal", "y_min": 3, "y_max": 4, "color": "PINK", "opacity": 0.2, "label": "Band"}
+  ],
   "equation_box": "y = 0.5x²",
   "captions": ["short takeaway <= 65 chars"]
 }
@@ -816,11 +823,31 @@ class ManimAgent:
         assert last_err is not None
         raise ValueError(f"Failed to generate valid LessonPlan JSON: {last_err}") from last_err
 
-    def generate_axes_plot_spec(self, scene_prompt: str, max_attempts: int = 2) -> AxesPlotSpec:
+    def generate_axes_plot_spec(
+        self,
+        scene_prompt: str,
+        max_attempts: int = 2,
+        *,
+        feedback: str | None = None,
+        previous_spec: AxesPlotSpec | None = None,
+    ) -> AxesPlotSpec:
         """Compile a typed AxesPlotSpec JSON specification from a Stage B scene prompt."""
+        user_content = scene_prompt
+        if feedback and feedback.strip():
+            parts = [scene_prompt.strip()]
+            if previous_spec is not None:
+                parts.append(f"Previous AxesPlotSpec JSON:\n{previous_spec.model_dump_json()}")
+            parts.append(
+                "Attempt 1 compiled scene failed with the following feedback. "
+                "Update the AxesPlotSpec JSON (ranges, curves, points, shaded_regions, or labels) "
+                "to resolve every issue:\n"
+                f"{feedback.strip()}"
+            )
+            user_content = "\n\n".join(parts)
+
         messages: list[dict[str, str]] = [
             {"role": "system", "content": AXES_PLOT_SPEC_SYSTEM_PROMPT},
-            {"role": "user", "content": scene_prompt},
+            {"role": "user", "content": user_content},
         ]
         last_err: Exception | None = None
         for attempt in range(max_attempts):
