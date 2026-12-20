@@ -36,7 +36,8 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "default_model": "gemini-3.5-flash-lite",
         "default_planner_model": "gemini-4-hydrogen",
-        "default_planner_fallback_model": "gemini-3.8-flash",
+        "default_planner_fallback_model": "gemini-helium",
+        "default_planner_tertiary_model": "gemini-3.8-flash",
         "default_repair_model": "gemini-3.5-flash-lite",
         "key_env": "GEMINI_API_KEY",
     },
@@ -181,11 +182,12 @@ class LLMConfig(BaseModel):
     model: str
     planner_model: str | None = None
     planner_fallback_model: str | None = None
+    planner_tertiary_model: str | None = None
     repair_model: str | None = None
 
 
-DEFAULT_PLANNER_PRIMARY_TIMEOUT = 75.0
-DEFAULT_PLANNER_FALLBACK_TIMEOUT = 60.0
+DEFAULT_PLANNER_PRIMARY_TIMEOUT = 600.0
+DEFAULT_PLANNER_FALLBACK_TIMEOUT = 600.0
 DEFAULT_CODER_TIMEOUT = 45.0
 DEFAULT_MODEL_COOLDOWN_SECONDS = 600.0
 
@@ -222,6 +224,7 @@ def resolve_llm_config(
     )
     explicit_planner_model = os.getenv("PLANNER_MODEL", "").strip()
     explicit_planner_fallback = os.getenv("PLANNER_FALLBACK_MODEL", "").strip()
+    explicit_planner_tertiary = os.getenv("PLANNER_TERTIARY_MODEL", "").strip()
     explicit_repair_model = os.getenv("REPAIR_MODEL", "").strip()
 
     if provider is None and explicit_base_url:
@@ -238,6 +241,7 @@ def resolve_llm_config(
             model=resolved_model,
             planner_model=explicit_planner_model or resolved_model,
             planner_fallback_model=explicit_planner_fallback or None,
+            planner_tertiary_model=explicit_planner_tertiary or None,
             repair_model=explicit_repair_model or resolved_model,
         )
 
@@ -266,6 +270,10 @@ def resolve_llm_config(
         explicit_planner_fallback
         or (None if model else preset.get("default_planner_fallback_model"))
     )
+    resolved_planner_tertiary = (
+        explicit_planner_tertiary
+        or (None if model else preset.get("default_planner_tertiary_model"))
+    )
     resolved_repair = (
         explicit_repair_model
         or (None if model else preset.get("default_repair_model"))
@@ -278,6 +286,7 @@ def resolve_llm_config(
         model=resolved_model,
         planner_model=resolved_planner,
         planner_fallback_model=resolved_planner_fallback,
+        planner_tertiary_model=resolved_planner_tertiary,
         repair_model=resolved_repair,
     )
 
@@ -594,6 +603,7 @@ class ManimAgent:
         planner_chain = [
             self.config.planner_model,
             self.config.planner_fallback_model,
+            self.config.planner_tertiary_model,
             self.config.model,
         ]
         last_err: Exception | None = None

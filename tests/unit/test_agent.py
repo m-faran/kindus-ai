@@ -139,19 +139,28 @@ def test_build_scene_prompt_includes_archetype_and_duration() -> None:
 
 def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
-    for env_key in ("LLM_MODEL", "CODER_MODEL", "PLANNER_MODEL", "PLANNER_FALLBACK_MODEL", "REPAIR_MODEL"):
+    for env_key in (
+        "LLM_MODEL",
+        "CODER_MODEL",
+        "PLANNER_MODEL",
+        "PLANNER_FALLBACK_MODEL",
+        "PLANNER_TERTIARY_MODEL",
+        "REPAIR_MODEL",
+    ):
         monkeypatch.delenv(env_key, raising=False)
 
     cfg = resolve_llm_config(provider="gemini")
     assert cfg.model == "gemini-3.5-flash-lite"
     assert cfg.planner_model == "gemini-4-hydrogen"
-    assert cfg.planner_fallback_model == "gemini-3.8-flash"
+    assert cfg.planner_fallback_model == "gemini-helium"
+    assert cfg.planner_tertiary_model == "gemini-3.8-flash"
     assert cfg.repair_model == "gemini-3.5-flash-lite"
 
     pinned = resolve_llm_config(provider="gemini", model="gemini-3.5-flash-lite")
     assert pinned.model == "gemini-3.5-flash-lite"
     assert pinned.planner_model == "gemini-3.5-flash-lite"
     assert pinned.planner_fallback_model is None
+    assert pinned.planner_tertiary_model is None
     assert pinned.repair_model == "gemini-3.5-flash-lite"
 
 
@@ -178,7 +187,7 @@ def test_planner_three_tier_fallback_and_repair_escalation() -> None:
             req = httpx.Request("POST", "https://example.invalid/chat/completions")
             if m == "gemini-4-hydrogen":
                 raise APITimeoutError(request=req)
-            if m == "gemini-3.8-flash":
+            if m in ("gemini-helium", "gemini-3.8-flash"):
                 resp = httpx.Response(503, request=req)
                 raise APIStatusError("unavailable", response=resp, body=None)
             if "Fix ONLY the reported error" in kwargs["messages"][1]["content"]:
@@ -194,12 +203,18 @@ def test_planner_three_tier_fallback_and_repair_escalation() -> None:
         api_key="k",
         model="gemini-3.5-flash-lite",
         planner_model="gemini-4-hydrogen",
-        planner_fallback_model="gemini-3.8-flash",
+        planner_fallback_model="gemini-helium",
+        planner_tertiary_model="gemini-3.8-flash",
         repair_model="gemini-3.8-flash",
     )
     agent = ManimAgent(cfg, client=fake_client)
     plan = agent.plan_lesson("Alkenes vs Alkanes")
-    assert models_seen[:3] == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert models_seen[:4] == [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
     assert plan.shared_continuity.canonical_equations == ["C2H4 + Br2 -> C2H4Br2"]
 
     models_seen.clear()
@@ -255,7 +270,7 @@ def test_planner_tier_timeouts_and_env_overrides(monkeypatch: pytest.MonkeyPatch
             observed_calls.append(kwargs)
             m = kwargs["model"]
             req = httpx.Request("POST", "https://example.invalid/chat/completions")
-            if m in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+            if m in ("gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash"):
                 raise APITimeoutError(request=req)
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=good_json))])
 
@@ -266,14 +281,16 @@ def test_planner_tier_timeouts_and_env_overrides(monkeypatch: pytest.MonkeyPatch
         api_key="k",
         model="gemini-3.5-flash-lite",
         planner_model="gemini-4-hydrogen",
-        planner_fallback_model="gemini-3.8-flash",
+        planner_fallback_model="gemini-helium",
+        planner_tertiary_model="gemini-3.8-flash",
         repair_model="gemini-3.5-flash-lite",
     )
     agent = ManimAgent(cfg, client=fake_client)
     agent.plan_lesson("Hooke's Law")
     assert [(c["model"], c["timeout"]) for c in observed_calls] == [
-        ("gemini-4-hydrogen", 75.0),
-        ("gemini-3.8-flash", 60.0),
+        ("gemini-4-hydrogen", 600.0),
+        ("gemini-helium", 600.0),
+        ("gemini-3.8-flash", 600.0),
         ("gemini-3.5-flash-lite", 45.0),
     ]
     assert all("reasoning_effort" not in c for c in observed_calls)
@@ -282,13 +299,14 @@ def test_planner_tier_timeouts_and_env_overrides(monkeypatch: pytest.MonkeyPatch
 
     reset_model_cooldowns()
     observed_calls.clear()
-    monkeypatch.setenv("PLANNER_PRIMARY_TIMEOUT", "88")
-    monkeypatch.setenv("PLANNER_FALLBACK_TIMEOUT", "55")
+    monkeypatch.setenv("PLANNER_PRIMARY_TIMEOUT", "420")
+    monkeypatch.setenv("PLANNER_FALLBACK_TIMEOUT", "360")
     monkeypatch.setenv("CODER_TIMEOUT", "42")
     agent.plan_lesson("Hooke's Law")
     assert [(c["model"], c["timeout"]) for c in observed_calls] == [
-        ("gemini-4-hydrogen", 88.0),
-        ("gemini-3.8-flash", 55.0),
+        ("gemini-4-hydrogen", 420.0),
+        ("gemini-helium", 360.0),
+        ("gemini-3.8-flash", 360.0),
         ("gemini-3.5-flash-lite", 42.0),
     ]
     assert all("reasoning_effort" not in c for c in observed_calls)
