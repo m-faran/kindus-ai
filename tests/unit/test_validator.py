@@ -1,9 +1,14 @@
-"""Unit tests for static AST pre-validation and sandbox bypass blocking."""
+"""Unit tests for static AST pre-validation, live API introspection, and sandbox blocking."""
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
+import manim_layout
+from repair_context import format_helper_signatures
+from templates.layout_skeletons import LAYOUT_SKELETONS
 from validator import validate_manim_code
 
 pytestmark = pytest.mark.unit
@@ -24,6 +29,44 @@ class GeneratedScene(Scene):
         self.play(Write(title), Create(ax), Write(labels))
         captions.show("Motion continues at constant velocity.")
         self.wait(2)
+"""
+    res = validate_manim_code(code)
+    assert res.valid, res.errors
+
+
+def test_all_layout_skeletons_pass_validation() -> None:
+    assert len(LAYOUT_SKELETONS) == 6
+    for archetype, skeleton in LAYOUT_SKELETONS.items():
+        res = validate_manim_code(skeleton.code)
+        assert res.valid, f"Skeleton `{archetype}` failed validation: {res.errors}"
+
+
+def test_valid_edge_cases_have_zero_false_positives() -> None:
+    code = """from manim import *
+from manim_layout import fit_to_stage, make_labeled_axes
+
+class GeneratedScene(Scene):
+    def helper(self, msg):
+        idx = msg.find("=")
+        return msg if idx >= 0 else msg
+
+    def construct(self):
+        axes, labels, ticks = make_labeled_axes(
+            x_range=[-2, 3, 1],
+            y_range=[-1, 5, 1],
+            x_ticks=[-1, 1, 2],
+            y_ticks=[1, 2, 4],
+        )
+        c1 = axes.plot(lambda x: x + 2, x_range=[0, 2], color=BLUE, use_smoothing=True)
+        c2 = axes.plot(lambda x: 0.5 * x ** 2, x_range=[0, 2], color=YELLOW)
+        area = axes.get_area(c1, x_range=[0, 2], bounded_graph=c2, color=TEAL, opacity=0.3, fill_opacity=0.25)
+        tri = Polygon(ORIGIN, RIGHT, UP, color=GREEN, fill_opacity=0.2, stroke_width=2.0)
+        dots = [Dot(axes.c2p(i, i), color=ORANGE) for i in range(3)]
+        note = Text(self.helper("y = x"), font_size=20)
+        fit_to_stage(VGroup(axes, labels, ticks, c1, c2, area, tri, note, *dots))
+        self.play(GrowFromEdge(tri, DOWN), FadeIn(area))
+        self.play(dots[0].animate.shift(RIGHT * 0.2))
+        self.wait(1)
 """
     res = validate_manim_code(code)
     assert res.valid, res.errors
@@ -59,3 +102,146 @@ def test_adversarial_bypasses_and_banned_apis_rejected(code: str) -> None:
     res = validate_manim_code(code)
     assert not res.valid
     assert res.errors
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_substrings"),
+    [
+        # Polygon invalid curve kwargs (direct and aliased)
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        c = Axes().plot(lambda x: x)\n        Polygon(ORIGIN, RIGHT, bottom_curve=c)\n",
+            ("bottom_curve", "axes.get_area"),
+        ),
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        c = Axes().plot(lambda x: x)\n        Polygon(ORIGIN, RIGHT, lower_curve=c)\n",
+            ("lower_curve", "axes.get_area"),
+        ),
+        (
+            "from manim import Polygon as Poly, ORIGIN, RIGHT, Scene\nclass GeneratedScene(Scene):\n    def construct(self):\n        Poly(ORIGIN, RIGHT, bottom_curve=None)\n",
+            ("bottom_curve", "axes.get_area"),
+        ),
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        Polygon(ORIGIN, RIGHT, bogus_arg=1)\n",
+            ("bogus_arg", "axes.get_area"),
+        ),
+        # Nonexistent Axes.get_under_graph (call and attr reference)
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        ax = Axes()\n        c = ax.plot(lambda x: x)\n        ax.get_under_graph(c, x_range=[0, 1])\n",
+            ("get_under_graph", "axes.get_area"),
+        ),
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        ax = Axes()\n        fn = ax.get_under_graph\n",
+            ("get_under_graph", "axes.get_area"),
+        ),
+        # Banned/nonexistent GrowFromBottom animation
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        self.play(GrowFromBottom(Square()))\n",
+            ("GrowFromBottom", "GrowFromEdge(mobject, DOWN)"),
+        ),
+        (
+            "from manim import Scene, GrowFromBottom\nclass GeneratedScene(Scene):\n    def construct(self): pass\n",
+            ("GrowFromBottom", "GrowFromEdge(mobject, DOWN)"),
+        ),
+        (
+            "import manim\nclass GeneratedScene(manim.Scene):\n    def construct(self):\n        manim.GrowFromBottom(manim.Square())\n",
+            ("GrowFromBottom", "GrowFromEdge(mobject, DOWN)"),
+        ),
+        # Nonexistent Text.find (direct, via variable, via make_title, via place_label_with_clearance)
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        Text('hello').find('e')\n",
+            ("Text", "find", "str"),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import make_title\nclass GeneratedScene(Scene):\n    def construct(self):\n        t = make_title('hello')\n        t.find('e')\n",
+            ("Text", "find", "str"),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import place_label_with_clearance\nclass GeneratedScene(Scene):\n    def construct(self):\n        lbl = place_label_with_clearance(Text('hi'), Dot())\n        lbl.find('h')\n",
+            ("Text", "find", "str"),
+        ),
+        # Guessed kwargs on manim_layout helpers
+        (
+            "from manim import *\nfrom manim_layout import fit_to_stage\nclass GeneratedScene(Scene):\n    def construct(self):\n        fit_to_stage(Square(), max_width=10.0)\n",
+            ("max_width", "max_w="),
+        ),
+        (
+            "from manim import *\nimport manim_layout as ml\nclass GeneratedScene(Scene):\n    def construct(self):\n        ml.fit_to_stage(Square(), max_height=3.0)\n",
+            ("max_height", "max_h="),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import make_equation_box\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_equation_box(text='E = mc^2')\n",
+            ("text", "equation"),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import make_card\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_card('Step 1', subtitle='Details')\n",
+            ("subtitle", "body="),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import place_label_with_clearance\nclass GeneratedScene(Scene):\n    def construct(self):\n        place_label_with_clearance(Text('x'), Dot(), offset=0.3)\n",
+            ("offset", "buff="),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import CaptionManager\nclass GeneratedScene(Scene):\n    def construct(self):\n        caps = CaptionManager(self)\n        caps.show('hi', duration=1.0)\n",
+            ("duration", "run_time="),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import layout_two_panels\nclass GeneratedScene(Scene):\n    def construct(self):\n        layout_two_panels(Square(), Circle(), spacing=0.5)\n",
+            ("spacing", "buff="),
+        ),
+        # Undefined Manim class / import / method
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        RoundedBox(width=2)\n",
+            ("RoundedBox",),
+        ),
+        (
+            "from manim import Scene, TotallyFakeShape\nclass GeneratedScene(Scene):\n    def construct(self): pass\n",
+            ("TotallyFakeShape",),
+        ),
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        ax = Axes()\n        ax.plot_tangent_line(None)\n",
+            ("plot_tangent_line",),
+        ),
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        ax = Axes()\n        c = ax.plot(lambda x: x)\n        ax.get_area(c, bottom_curve=c)\n",
+            ("bottom_curve", "Axes.get_area"),
+        ),
+        (
+            "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        d = Dot()\n        self.play(d.animate.set_glow(True))\n",
+            ("set_glow",),
+        ),
+        (
+            "from manim import *\nfrom manim_layout import make_labeled_axes\nclass GeneratedScene(Scene):\n    def construct(self):\n        ax, lbls, ticks = make_labeled_axes(x_range=[0, 2, 1], y_range=[0, 2, 1])\n        ax.get_under_graph(None)\n",
+            ("get_under_graph", "axes.get_area"),
+        ),
+    ],
+)
+def test_v3_crash_classes_rejected_with_hints(
+    code: str, expected_substrings: tuple[str, ...]
+) -> None:
+    res = validate_manim_code(code)
+    assert not res.valid, f"Expected failure for:\n{code}"
+    joined = "\n".join(res.errors)
+    for substr in expected_substrings:
+        assert substr in joined, f"Expected {substr!r} in errors:\n{joined}"
+
+
+def test_repair_context_helper_signatures_reflect_live_introspection() -> None:
+    summary = format_helper_signatures()
+    public_funcs = [
+        name
+        for name, obj in vars(manim_layout).items()
+        if not name.startswith("_")
+        and inspect.isfunction(obj)
+        and obj.__module__ == "manim_layout"
+    ]
+    assert public_funcs
+    for name in public_funcs:
+        assert f"- {name}(" in summary
+        sig = inspect.signature(getattr(manim_layout, name))
+        for param_name in sig.parameters:
+            assert param_name in summary
+    assert "- CaptionManager(" in summary
+    assert "- CaptionManager.build(text)" in summary
+    assert "- CaptionManager.show(text," in summary
+    assert "- Axes.get_area(" in summary
+    assert "bounded_graph=" in summary

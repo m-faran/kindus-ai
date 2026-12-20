@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import inspect
 import re
 from typing import Any
 
 MANIM_SYMBOLS: tuple[str, ...] = (
     "Axes.plot",
+    "Axes.get_area",
     "Axes.get_axis_labels",
     "Axes.c2p",
     "Axes",
@@ -133,6 +135,97 @@ def extract_manim_signatures(
             break
 
     return "\n".join(sig_lines)
+
+
+def _color_name_lookup() -> dict[str, str]:
+    try:
+        import manim_layout
+    except Exception:  # noqa: BLE001
+        return {}
+    mapping: dict[str, str] = {}
+    for name, color in manim_layout._COLOR_MAP.items():
+        if name == "GREY_B":
+            continue
+        hex_val = getattr(color, "to_hex", None)
+        if callable(hex_val):
+            mapping[hex_val().upper()] = name
+    return mapping
+
+
+def _format_default(value: Any, color_names: dict[str, str]) -> str:
+    hex_fn = getattr(value, "to_hex", None)
+    if callable(hex_fn):
+        hex_key = hex_fn().upper()
+        if hex_key in color_names:
+            return color_names[hex_key]
+    if isinstance(value, tuple) and value and all(callable(getattr(v, "to_hex", None)) for v in value):
+        inner = ", ".join(color_names.get(v.to_hex().upper(), repr(v)) for v in value)
+        return f"({inner})"
+    shape = getattr(value, "shape", None)
+    if shape == (3,):
+        try:
+            import manim
+
+            coords = tuple(round(float(x), 4) for x in value)
+            for cname in ("UP", "DOWN", "LEFT", "RIGHT", "UR", "UL", "DR", "DL", "ORIGIN"):
+                vec = getattr(manim, cname, None)
+                if vec is not None and tuple(round(float(x), 4) for x in vec) == coords:
+                    return cname
+        except Exception:  # noqa: BLE001
+            pass
+    return repr(value)
+
+
+def format_callable_signature(
+    name: str,
+    obj: Any,
+    *,
+    drop_self: bool = False,
+) -> str:
+    """Format a compact Python signature string derived live via `inspect.signature`."""
+    sig = inspect.signature(obj)
+    color_names = _color_name_lookup()
+    parts: list[str] = []
+    for idx, param in enumerate(sig.parameters.values()):
+        if drop_self and idx == 0 and param.name == "self":
+            continue
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            parts.append(f"*{param.name}")
+        elif param.kind == inspect.Parameter.VAR_KEYWORD:
+            parts.append(f"**{param.name}")
+        elif param.default is inspect.Parameter.empty:
+            parts.append(param.name)
+        else:
+            parts.append(f"{param.name}={_format_default(param.default, color_names)}")
+    return f"{name}({', '.join(parts)})"
+
+
+@lru_cache(maxsize=2)
+def format_helper_signatures(include_axes_get_area: bool = True) -> str:
+    """Return a compact signature summary for all public `manim_layout` helpers and `Axes.get_area`."""
+    lines: list[str] = []
+    try:
+        import manim_layout
+    except Exception:  # noqa: BLE001
+        return ""
+
+    for name, obj in vars(manim_layout).items():
+        if name.startswith("_"):
+            continue
+        if inspect.isfunction(obj) and obj.__module__ == "manim_layout":
+            lines.append(f"- {format_callable_signature(name, obj)}")
+        elif inspect.isclass(obj) and obj.__module__ == "manim_layout":
+            lines.append(f"- {format_callable_signature(name, obj)}")
+            for mname, mobj in vars(obj).items():
+                if not mname.startswith("_") and inspect.isfunction(mobj):
+                    lines.append(f"- {format_callable_signature(f'{name}.{mname}', mobj, drop_self=True)}")
+
+    if include_axes_get_area:
+        axes_get_area = _resolve_manim_symbol("Axes.get_area")
+        if axes_get_area is not None:
+            lines.append(f"- {format_callable_signature('Axes.get_area', axes_get_area, drop_self=True)}")
+
+    return "\n".join(lines)
 
 
 def build_repair_context(broken_code: str, error_feedback: str) -> str:
