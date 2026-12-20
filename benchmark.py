@@ -115,7 +115,7 @@ def fetch_teb_theorems(limit: int = 4) -> list[dict[str, Any]]:
     if limit <= 0 or limit >= len(rows):
         return list(rows)
 
-    target_subjects = ["math", "physics", "chemistry", "computer science"]
+    target_subjects = ["math", "physics", "chemistry", "comp_sci"]
     selected: list[dict[str, Any]] = []
     used_uids: set[str] = set()
 
@@ -634,7 +634,7 @@ def run_teb(
         "render_errors": sum(1 for r in results if not r["success"]),
         "judge_errors": sum(1 for r in results if r["success"] and r.get("judge_failed")),
         "provider": planner_cfg.provider,
-        "planner_model": planner_cfg.model,
+        "planner_model": planner_cfg.planner_model or planner_cfg.model,
         "coder_model": coder_cfg.model,
         "judge_model": jcfg["model"],
         "cross_family_judge": jcfg["cross_family"],
@@ -861,6 +861,29 @@ def _evaluate_ablation_arm(
     }
 
 
+_CURR_ABLATION_KEYS: tuple[str, ...] = (
+    "curriculum_overall",
+    "curriculum_alignment",
+    "grade_appropriateness",
+    "visual_pedagogy",
+)
+_TEB_ABLATION_KEYS: tuple[str, ...] = (
+    "teb_overall",
+    "eduvis_overall",
+    "eduvis_clarity",
+    "eduvis_scaffolding",
+    "accuracy",
+    "depth",
+    "logical_flow",
+    "visual_relevance",
+    "element_layout",
+)
+
+
+def _curr_score_key(metric_key: str) -> str:
+    return "overall" if metric_key == "curriculum_overall" else metric_key
+
+
 def run_rag_ablation(
     topics: list[dict[str, Any]] | None = None,
     provider: str = "gemini",
@@ -916,6 +939,20 @@ def run_rag_ablation(
             enable_tts=enable_tts,
         )
 
+        delta = {
+            k: round(
+                rag_on["curriculum_scores"][_curr_score_key(k)]
+                - rag_off["curriculum_scores"][_curr_score_key(k)],
+                2,
+            )
+            for k in _CURR_ABLATION_KEYS
+        }
+        for k in _TEB_ABLATION_KEYS:
+            delta[k] = round(
+                rag_on["teb_scores"][k] - rag_off["teb_scores"][k],
+                2,
+            )
+
         pairs.append(
             {
                 "uid": uid,
@@ -924,33 +961,7 @@ def run_rag_ablation(
                 "grade": grade,
                 "rag_on": rag_on,
                 "rag_off": rag_off,
-                "delta": {
-                    "curriculum_overall": round(
-                        rag_on["curriculum_scores"]["overall"]
-                        - rag_off["curriculum_scores"]["overall"],
-                        2,
-                    ),
-                    "curriculum_alignment": round(
-                        rag_on["curriculum_scores"]["curriculum_alignment"]
-                        - rag_off["curriculum_scores"]["curriculum_alignment"],
-                        2,
-                    ),
-                    "grade_appropriateness": round(
-                        rag_on["curriculum_scores"]["grade_appropriateness"]
-                        - rag_off["curriculum_scores"]["grade_appropriateness"],
-                        2,
-                    ),
-                    "visual_pedagogy": round(
-                        rag_on["curriculum_scores"]["visual_pedagogy"]
-                        - rag_off["curriculum_scores"]["visual_pedagogy"],
-                        2,
-                    ),
-                    "teb_overall": round(
-                        rag_on["teb_scores"]["teb_overall"]
-                        - rag_off["teb_scores"]["teb_overall"],
-                        2,
-                    ),
-                },
+                "delta": delta,
             }
         )
 
@@ -967,23 +978,15 @@ def run_rag_ablation(
         ]
         cn = max(len(curr_rows), 1)
         tn = max(len(teb_rows), 1)
-        return {
-            "curriculum_overall": round(
-                sum(arm["curriculum_scores"]["overall"] for arm in curr_rows) / cn, 2
-            ),
-            "curriculum_alignment": round(
-                sum(arm["curriculum_scores"]["curriculum_alignment"] for arm in curr_rows) / cn, 2
-            ),
-            "grade_appropriateness": round(
-                sum(arm["curriculum_scores"]["grade_appropriateness"] for arm in curr_rows) / cn, 2
-            ),
-            "visual_pedagogy": round(
-                sum(arm["curriculum_scores"]["visual_pedagogy"] for arm in curr_rows) / cn, 2
-            ),
-            "teb_overall": round(
-                sum(arm["teb_scores"]["teb_overall"] for arm in teb_rows) / tn, 2
-            ),
+        avg = {
+            k: round(
+                sum(arm["curriculum_scores"][_curr_score_key(k)] for arm in curr_rows) / cn, 2
+            )
+            for k in _CURR_ABLATION_KEYS
         }
+        for k in _TEB_ABLATION_KEYS:
+            avg[k] = round(sum(arm["teb_scores"][k] for arm in teb_rows) / tn, 2)
+        return avg
 
     on_avg = _avg_arm("rag_on")
     off_avg = _avg_arm("rag_off")
@@ -1008,33 +1011,24 @@ def run_rag_ablation(
     paired_delta = {
         k: round(
             sum(
-                p["rag_on"]["curriculum_scores"][
-                    "overall" if k == "curriculum_overall" else k
-                ]
-                - p["rag_off"]["curriculum_scores"][
-                    "overall" if k == "curriculum_overall" else k
-                ]
+                p["rag_on"]["curriculum_scores"][_curr_score_key(k)]
+                - p["rag_off"]["curriculum_scores"][_curr_score_key(k)]
                 for p in valid_curr_pairs
             )
             / vpn_c,
             2,
         )
-        for k in (
-            "curriculum_overall",
-            "curriculum_alignment",
-            "grade_appropriateness",
-            "visual_pedagogy",
-        )
+        for k in _CURR_ABLATION_KEYS
     }
-    paired_delta["teb_overall"] = round(
-        sum(
-            p["rag_on"]["teb_scores"]["teb_overall"]
-            - p["rag_off"]["teb_scores"]["teb_overall"]
-            for p in valid_teb_pairs
+    for k in _TEB_ABLATION_KEYS:
+        paired_delta[k] = round(
+            sum(
+                p["rag_on"]["teb_scores"][k] - p["rag_off"]["teb_scores"][k]
+                for p in valid_teb_pairs
+            )
+            / vpn_t,
+            2,
         )
-        / vpn_t,
-        2,
-    )
     return {
         "count": len(pairs),
         "valid_pairs": len(valid_curr_pairs),
@@ -1053,7 +1047,7 @@ def run_rag_ablation(
             and (p["rag_off"].get("curr_judge_failed") or p["rag_off"].get("teb_judge_failed"))
         ),
         "provider": planner_cfg.provider,
-        "planner_model": planner_cfg.model,
+        "planner_model": planner_cfg.planner_model or planner_cfg.model,
         "coder_model": coder_cfg.model,
         "judge_model": jcfg["model"],
         "cross_family_judge": jcfg["cross_family"],
@@ -1220,9 +1214,12 @@ def write_benchmark_markdown(
                 f"- **Visual Pedagogy:** RAG-ON `{on['visual_pedagogy']:.2f}` vs. RAG-OFF `{off['visual_pedagogy']:.2f}` (**Δ {d['visual_pedagogy']:+.2f}**)",
                 f"- **Curriculum Overall (1-5):** RAG-ON **`{on['curriculum_overall']:.2f}`** vs. RAG-OFF **`{off['curriculum_overall']:.2f}`** (**Δ {d['curriculum_overall']:+.2f}**)",
                 f"- **TEB Overall (1-5):** RAG-ON `{on['teb_overall']:.2f}` vs. RAG-OFF `{off['teb_overall']:.2f}` (**Δ {d['teb_overall']:+.2f}**)",
+                f"- **EduVis Overall (1-5):** RAG-ON `{on.get('eduvis_overall', 0.0):.2f}` vs. RAG-OFF `{off.get('eduvis_overall', 0.0):.2f}` (**Δ {d.get('eduvis_overall', 0.0):+.2f}**)",
+                f"- **EduVis Clarity / Scaffolding:** Clarity `{on.get('eduvis_clarity', 0.0):.2f}` vs. `{off.get('eduvis_clarity', 0.0):.2f}` (**Δ {d.get('eduvis_clarity', 0.0):+.2f}**), Scaffolding `{on.get('eduvis_scaffolding', 0.0):.2f}` vs. `{off.get('eduvis_scaffolding', 0.0):.2f}` (**Δ {d.get('eduvis_scaffolding', 0.0):+.2f}**)",
+                f"- **TEB Axes (RAG-ON vs. RAG-OFF, Δ):** Accuracy `{on.get('accuracy', 0.0):.2f}` vs. `{off.get('accuracy', 0.0):.2f}` (`{d.get('accuracy', 0.0):+.2f}`), Depth `{on.get('depth', 0.0):.2f}` vs. `{off.get('depth', 0.0):.2f}` (`{d.get('depth', 0.0):+.2f}`), Logical Flow `{on.get('logical_flow', 0.0):.2f}` vs. `{off.get('logical_flow', 0.0):.2f}` (`{d.get('logical_flow', 0.0):+.2f}`), Visual Relevance `{on.get('visual_relevance', 0.0):.2f}` vs. `{off.get('visual_relevance', 0.0):.2f}` (`{d.get('visual_relevance', 0.0):+.2f}`), Element Layout `{on.get('element_layout', 0.0):.2f}` vs. `{off.get('element_layout', 0.0):.2f}` (`{d.get('element_layout', 0.0):+.2f}`)",
                 "",
-                "| Topic | Grade | Subject | RAG-ON Curr (/5) | RAG-OFF Curr (/5) | Δ Curr | RAG-ON TEB | RAG-OFF TEB | Chunk IDs Used |",
-                "|---|---|---|---|---|---|---|---|---|",
+                "| Topic | Grade | Subject | RAG-ON Curr (/5) | RAG-OFF Curr (/5) | Δ Curr | RAG-ON TEB | RAG-OFF TEB | RAG-ON EduVis | Δ EduVis | Δ Layout | Chunk IDs Used |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|",
             ]
         )
         for p in rag_ablation_summary["results"]:
@@ -1234,6 +1231,9 @@ def write_benchmark_markdown(
                 f"{p['delta']['curriculum_overall']:+.2f} | "
                 f"{p['rag_on']['teb_scores']['teb_overall']:.2f} | "
                 f"{p['rag_off']['teb_scores']['teb_overall']:.2f} | "
+                f"{p['rag_on']['teb_scores'].get('eduvis_overall', 0.0):.2f} | "
+                f"{p['delta'].get('eduvis_overall', 0.0):+.2f} | "
+                f"{p['delta'].get('element_layout', 0.0):+.2f} | "
                 f"`{cids}` |"
             )
         lines.append("")

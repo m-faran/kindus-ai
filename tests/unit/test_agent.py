@@ -146,6 +146,7 @@ def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) 
         "PLANNER_FALLBACK_MODEL",
         "PLANNER_TERTIARY_MODEL",
         "REPAIR_MODEL",
+        "REPAIR_ESCALATION_MODEL",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
@@ -155,6 +156,7 @@ def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) 
     assert cfg.planner_fallback_model == "gemini-helium"
     assert cfg.planner_tertiary_model == "gemini-3.8-flash"
     assert cfg.repair_model == "gemini-3.5-flash-lite"
+    assert cfg.repair_escalation_model == "gemini-helium"
 
     pinned = resolve_llm_config(provider="gemini", model="gemini-3.5-flash-lite")
     assert pinned.model == "gemini-3.5-flash-lite"
@@ -162,6 +164,7 @@ def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) 
     assert pinned.planner_fallback_model is None
     assert pinned.planner_tertiary_model is None
     assert pinned.repair_model == "gemini-3.5-flash-lite"
+    assert pinned.repair_escalation_model is None
 
 
 def test_planner_three_tier_fallback_and_repair_escalation() -> None:
@@ -360,18 +363,23 @@ def test_circuit_breaker_skips_429_immediately_and_503_after_two_strikes() -> No
     assert models_seen == ["gemini-3.5-flash-lite"]
 
 
-def test_storyboard_prompt_guardrails_and_untruncated_rag_context() -> None:
+def test_storyboard_prompt_guardrails_and_compact_rag_fact_block() -> None:
     from agent import (
         REPAIR_SYSTEM_PROMPT,
         STORYBOARD_SYSTEM_PROMPT,
+        SYSTEM_PROMPT,
         format_curriculum_context,
     )
+    from repair_context import format_helper_signatures
 
     assert "Default to 3 scenes" in STORYBOARD_SYSTEM_PROMPT
     assert "4 labeled visual elements" in STORYBOARD_SYSTEM_PROMPT
     assert "clean small integer worked examples" in STORYBOARD_SYSTEM_PROMPT
     assert "make_card" in REPAIR_SYSTEM_PROMPT
     assert "make_equation_box" in REPAIR_SYSTEM_PROMPT
+    helper_sigs = format_helper_signatures()
+    assert helper_sigs
+    assert helper_sigs in SYSTEM_PROMPT
 
     long_prose = " ".join(f"word{i}" for i in range(850))
     trailing_eq = "E = h*f = h*c/λ = 1.986e-25 / λ"
@@ -380,11 +388,182 @@ def test_storyboard_prompt_guardrails_and_untruncated_rag_context() -> None:
         section_heading="Photon Energy",
         subject="physics",
         grade="12",
-        content=f"{long_prose}\n\nKey equation: {trailing_eq}",
+        content=(
+            f"{long_prose}\n\n"
+            "**Photon energy** is defined as the energy carried by a single quantum of light. "
+            "At pH 8.2, energy shifts by 2.5 eV.\n"
+            f"Key equation: {trailing_eq}"
+        ),
     )
     formatted = format_curriculum_context([chunk])
+    assert "OpenStax Curriculum Fact Block" in formatted
+    assert "narration_script" in formatted
+    assert "3 to 4 clean labeled elements" in formatted
+    assert "Canonical equations:" in formatted
     assert trailing_eq in formatted
-    assert "word849" in formatted
+    assert "Key grade terms:" in formatted
+    assert "Photon energy" in formatted
+    assert "Worked-example constants:" in formatted
+    assert "pH 8.2" in formatted
+    assert "2.5 eV" in formatted
+    assert "word849" not in formatted
+    assert len(formatted) < 1100
+
+
+def test_repair_memory_signatures_and_attempt3_helium_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent import format_failure_ledger
+    from repair_context import format_helper_signatures
+
+    calls: list[dict] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): pass\n"
+                        )
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        repair_model="gemini-3.5-flash-lite",
+        repair_escalation_model="gemini-helium",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+
+    history = [
+        "Attempt 1: AST validation failed:\n- Unknown kwarg 'bad_arg' on make_card",
+        "Attempt 2: Visual QA skipped: HTTP 503",
+        "Attempt 2: Programmatic layout check failed:\n- Text overlap between label and axis",
+    ]
+    ledger = format_failure_ledger(history)
+    assert "Attempt 1:" in ledger
+    assert "Attempt 2: Programmatic layout check failed" in ledger
+    assert "Visual QA skipped" not in ledger
+    tb_ledger = format_failure_ledger(
+        ["Attempt 1: Manim failed (exit 1):\nTraceback\nframe1\nframe2\nframe3\nframe4\nTypeError: bad kwarg"]
+    )
+    assert "Manim failed (exit 1):" in tb_ledger
+    assert "TypeError: bad kwarg" in tb_ledger
+
+    # Attempt 2 stays on gemini-3.5-flash-lite.
+    agent.repair_scene_code(
+        "Parabola",
+        "bad code",
+        "overlap error",
+        attempt=2,
+        failure_history=history[:1],
+        skeleton_ctx="Skeleton axes_plot",
+    )
+    assert calls[-1]["model"] == "gemini-3.5-flash-lite"
+    assert "reasoning_effort" not in calls[-1]
+    prompt_2 = calls[-1]["messages"][1]["content"]
+    assert "Prior Attempts Failure Ledger" in prompt_2
+    assert "Attempt 1:" in prompt_2
+    assert "Skeleton axes_plot" in prompt_2
+    assert format_helper_signatures() in prompt_2
+
+    # Attempt 3 escalates to gemini-helium.
+    agent.repair_scene_code(
+        "Parabola",
+        "bad code",
+        "still overlapping",
+        attempt=3,
+        failure_history=history,
+        skeleton_ctx="Skeleton axes_plot",
+    )
+    assert calls[-1]["model"] == "gemini-helium"
+    assert "reasoning_effort" not in calls[-1]
+    prompt_3 = calls[-1]["messages"][1]["content"]
+    assert "Attempt 1:" in prompt_3
+    assert "Attempt 2: Programmatic layout check failed" in prompt_3
+    assert "Visual QA skipped" not in prompt_3
+
+
+def test_complete_503_retry_uses_5_attempts_and_capped_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    attempts_seen = 0
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            nonlocal attempts_seen
+            attempts_seen += 1
+            req = httpx.Request("POST", "https://example.invalid/chat/completions")
+            raise APIStatusError("unavailable", response=httpx.Response(503, request=req), body=None)
+
+    monkeypatch.setattr("agent.time.sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr("agent.random.uniform", lambda a, b: 1.0)
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        repair_model="gemini-3.5-flash-lite",
+        repair_escalation_model="gemini-helium",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+    with pytest.raises(APIStatusError):
+        agent._complete_with_fallback(
+            [cfg.repair_model, cfg.model],
+            [{"role": "user", "content": "hi"}],
+            role_label="Repair",
+            temperature=0.1,
+        )
+
+    assert attempts_seen == 5
+    # (2**attempt) * 1.5 + 1.0 for attempt in 0..3 -> 2.5, 4.0, 7.0, 13.0
+    assert sleeps == [2.5, 4.0, 7.0, 13.0]
+
+
+def test_replan_scene_calls_helium_and_preserves_scene_number() -> None:
+    seen_models: list[str] = []
+    replanned_json = json.dumps(
+        {
+            "scene_number": 99,
+            "scene_title": "Simplified Torque",
+            "visual_archetype": "two_panel_comparison",
+            "visual_instructions": "Compare balanced left and right torque cards clearly.",
+            "caption_summary": "Balanced torque means zero rotation.",
+            "narration_script": "When clockwise and counterclockwise torques match, the beam balances.",
+        }
+    )
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=replanned_json))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        planner_fallback_model="gemini-helium",
+        repair_escalation_model="gemini-helium",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+    original = SceneSpec(**_sample_scene(2, "geometric_diagram"))
+    out = agent.replan_scene(
+        lesson_topic="Statics and torque equilibrium",
+        scene=original,
+        failure_summary="Attempt 1: overlap | Attempt 2: overlap | Attempt 3: overlap",
+    )
+    assert seen_models == ["gemini-helium"]
+    assert out.scene_number == 2
+    assert out.visual_archetype == "two_panel_comparison"
+    assert agent.last_model_used == "gemini-helium"
 
 
 def test_generate_axes_plot_spec_uses_coder_model_and_recovers_on_retry() -> None:

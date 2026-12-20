@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import re
 import shutil
@@ -109,6 +110,32 @@ def _find_rendered_mp4(
     return fallback[0] if fallback else None
 
 
+def _invoke_repair(
+    agent: ManimAgent,
+    topic: str,
+    broken_code: str,
+    error_feedback: str,
+    *,
+    attempt: int,
+    failure_history: list[str],
+    skeleton_ctx: str | None,
+) -> str:
+    """Pass repair memory and skeleton context when supported by the agent signature."""
+    try:
+        params = inspect.signature(agent.repair_scene_code).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if has_varkw or "attempt" in params:
+        kwargs["attempt"] = attempt
+    if has_varkw or "failure_history" in params:
+        kwargs["failure_history"] = failure_history
+    if has_varkw or "skeleton_ctx" in params:
+        kwargs["skeleton_ctx"] = skeleton_ctx
+    return agent.repair_scene_code(topic, broken_code, error_feedback, **kwargs)
+
+
 def render_with_self_healing(
     topic: str,
     agent: ManimAgent,
@@ -132,6 +159,7 @@ def render_with_self_healing(
         enable_visual_qa = os.getenv("ENABLE_VISUAL_QA", "true").strip().lower() == "true"
 
     errors: list[str] = []
+    repair_history: list[str] = []
     layout_issues: list[str] = []
     prism_counts: dict[str, int] = {
         "overlap": 0,
@@ -182,14 +210,24 @@ def render_with_self_healing(
             elif attempt == 1:
                 code = agent.generate_scene_code(topic, extra_context=extra_context)
             else:
-                code = agent.repair_scene_code(topic, code, last_error)
+                code = _invoke_repair(
+                    agent,
+                    topic,
+                    code,
+                    last_error,
+                    attempt=attempt,
+                    failure_history=list(repair_history),
+                    skeleton_ctx=extra_context,
+                )
 
             validation = validate_manim_code(code)
             if not validation.valid:
                 last_error = "AST validation failed:\n" + "\n".join(
                     f"- {err}" for err in validation.errors
                 )
-                errors.append(f"Attempt {attempt}: {last_error}")
+                entry = f"Attempt {attempt}: {last_error}"
+                errors.append(entry)
+                repair_history.append(entry)
                 continue
 
             with tempfile.TemporaryDirectory(prefix="kindus_render_") as tmp_dir:
@@ -250,13 +288,17 @@ def render_with_self_healing(
                         f"Manim render timed out after {timeout_seconds}s. "
                         "Simplify animations or reduce animation count."
                     )
-                    errors.append(f"Attempt {attempt}: {last_error}")
+                    entry = f"Attempt {attempt}: {last_error}"
+                    errors.append(entry)
+                    repair_history.append(entry)
                     continue
 
                 if proc.returncode != 0:
                     tail = extract_stderr_tail(proc.stderr, proc.stdout, max_lines=25)
                     last_error = f"Manim failed (exit {proc.returncode}):\n{tail}"
-                    errors.append(f"Attempt {attempt}: {last_error}")
+                    entry = f"Attempt {attempt}: {last_error}"
+                    errors.append(entry)
+                    repair_history.append(entry)
                     continue
 
                 rendered_mp4 = _find_rendered_mp4(
@@ -264,7 +306,9 @@ def render_with_self_healing(
                 )
                 if rendered_mp4 is None:
                     last_error = "Manim exited 0, but rendered MP4 was not found."
-                    errors.append(f"Attempt {attempt}: {last_error}")
+                    entry = f"Attempt {attempt}: {last_error}"
+                    errors.append(entry)
+                    repair_history.append(entry)
                     continue
 
                 layout_issues = []
@@ -292,7 +336,9 @@ def render_with_self_healing(
                             "Programmatic layout check failed (bounding-box / overlap / leakage):\n"
                             + "\n".join(f"- {issue}" for issue in layout_issues)
                         )
-                        errors.append(f"Attempt {attempt}: {last_error}")
+                        entry = f"Attempt {attempt}: {last_error}"
+                        errors.append(entry)
+                        repair_history.append(entry)
                         continue
 
                 if enable_visual_qa:
@@ -309,7 +355,9 @@ def render_with_self_healing(
                         issues_txt = "\n".join(f"- {issue}" for issue in qa_res.issues) or "- Visual layout defect detected."
                         fix_txt = f"\nSuggested fix: {qa_res.suggested_fix}" if qa_res.suggested_fix else ""
                         last_error = f"Multimodal Visual QA rejected keyframes:\n{issues_txt}{fix_txt}"
-                        errors.append(f"Attempt {attempt}: {last_error}")
+                        entry = f"Attempt {attempt}: {last_error}"
+                        errors.append(entry)
+                        repair_history.append(entry)
                         continue
                     if qa_res.passed is None and qa_res.skipped_reason:
                         errors.append(f"Attempt {attempt}: Visual QA skipped: {qa_res.skipped_reason}")

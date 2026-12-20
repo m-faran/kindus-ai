@@ -20,7 +20,7 @@ from openai import (
 )
 from pydantic import BaseModel, ValidationError
 
-from repair_context import build_repair_context
+from repair_context import build_repair_context, format_helper_signatures
 from schemas import AxesPlotSpec, LessonPlan, SceneSpec, SharedContinuity, StyleGuide
 
 logger = logging.getLogger(__name__)
@@ -39,11 +39,12 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "default_planner_fallback_model": "gemini-helium",
         "default_planner_tertiary_model": "gemini-3.8-flash",
         "default_repair_model": "gemini-3.5-flash-lite",
+        "default_repair_escalation_model": "gemini-helium",
         "key_env": "GEMINI_API_KEY",
     },
 }
 
-SYSTEM_PROMPT = """You are an expert Manim Community (v0.18+) Python developer who creates clear, silent math and science animations.
+_BASE_SYSTEM_PROMPT = """You are an expert Manim Community (v0.18+) Python developer who creates clear, silent math and science animations.
 
 Output ONLY raw, valid Python code defining a Manim Scene subclass named `GeneratedScene`.
 Do NOT wrap your output in markdown code fences (no ```python or ```), and do NOT include any prose, explanations, or commentary outside the Python code.
@@ -72,6 +73,40 @@ STRICT RULES (NON-NEGOTIABLE):
    - STRICT ANTI-OVERLAP CAPTION & Z-ORDER DISCIPLINE: ALWAYS fade out the old caption BEFORE fading in the new one sequentially (`CaptionManager.show(...)`, or `self.play(FadeOut(current_caption), run_time=0.35)` then `self.play(FadeIn(new_cap), run_time=0.35)` — NEVER pass `FadeOut(old)` and `FadeIn(new)` to the same `self.play(...)` call). Always draw `Text` labels AFTER filled shapes or call `.set_z_index(10)` on text so filled shapes never occlude text, and keep arrows, lines, and curves clear of labels.
    - NO EMPTY OPENING CARDS OR BLANK ENDING FRAMES: In Scene 1 (and standalone scenes), draw the primary geometric/physical diagram immediately alongside the title (never a text-only title slide). Keep the culminating diagram and final caption visible during the final `self.wait(2)` — NEVER call `FadeOut(*self.mobjects)` right before the end of `construct()`.
    - Include `self.wait(2)` pauses after captions and key visual steps so viewers can read.
+"""
+
+_HELPER_SIGNATURES = format_helper_signatures()
+SYSTEM_PROMPT = (
+    f"{_BASE_SYSTEM_PROMPT}\n"
+    "6. EXACT `manim_layout.py` & `Axes.get_area` SIGNATURES (DO NOT GUESS KWARGS):\n"
+    f"{_HELPER_SIGNATURES}\n"
+    if _HELPER_SIGNATURES
+    else _BASE_SYSTEM_PROMPT
+)
+
+REPLAN_SCENE_SYSTEM_PROMPT = """You are a STEM storyboard specialist simplifying a single Manim scene that failed 3 render attempts.
+
+Return ONLY valid JSON matching the SceneSpec schema (no markdown fences, no commentary).
+
+Rules:
+- Keep the exact `scene_number` and core pedagogical takeaway.
+- Simplify the visual staging to at most 3 clean labeled elements inside the center zone `y ∈ [-2.2, 2.5]`, `x ∈ [-6.2, 6.2]`.
+- Switch `visual_archetype` to a simpler valid archetype if the previous one caused repeated layout or API failures:
+  `"axes_plot"`, `"two_panel_comparison"`, `"process_flow"`, `"energy_stack"`, `"particle_motion"`, or `"geometric_diagram"`.
+- Zero LaTeX: specify Unicode symbols only (`²`, `³`, `π`, `θ`, `Δ`, `→`, `−`, `√`).
+- Keep `caption_summary` <= 65 chars and `narration_script` to 1-2 crisp spoken sentences.
+
+Schema:
+{
+  "scene_number": 1,
+  "scene_title": "string",
+  "visual_archetype": "axes_plot | two_panel_comparison | process_flow | energy_stack | particle_motion | geometric_diagram",
+  "visual_instructions": "string",
+  "caption_summary": "string",
+  "narration_script": "string",
+  "transition_note": "string",
+  "recommended_primitives": ["string"]
+}
 """
 
 REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Python script.
@@ -184,6 +219,7 @@ class LLMConfig(BaseModel):
     planner_fallback_model: str | None = None
     planner_tertiary_model: str | None = None
     repair_model: str | None = None
+    repair_escalation_model: str | None = None
 
 
 DEFAULT_PLANNER_PRIMARY_TIMEOUT = 600.0
@@ -226,6 +262,7 @@ def resolve_llm_config(
     explicit_planner_fallback = os.getenv("PLANNER_FALLBACK_MODEL", "").strip()
     explicit_planner_tertiary = os.getenv("PLANNER_TERTIARY_MODEL", "").strip()
     explicit_repair_model = os.getenv("REPAIR_MODEL", "").strip()
+    explicit_repair_escalation = os.getenv("REPAIR_ESCALATION_MODEL", "").strip()
 
     if provider is None and explicit_base_url:
         if not explicit_api_key:
@@ -243,6 +280,7 @@ def resolve_llm_config(
             planner_fallback_model=explicit_planner_fallback or None,
             planner_tertiary_model=explicit_planner_tertiary or None,
             repair_model=explicit_repair_model or resolved_model,
+            repair_escalation_model=explicit_repair_escalation or None,
         )
 
     chosen_provider = (provider or os.getenv("LLM_PROVIDER", "groq")).strip().lower()
@@ -279,6 +317,10 @@ def resolve_llm_config(
         or (None if model else preset.get("default_repair_model"))
         or resolved_model
     )
+    resolved_repair_escalation = (
+        explicit_repair_escalation
+        or (None if model else preset.get("default_repair_escalation_model"))
+    )
     return LLMConfig(
         provider=chosen_provider,
         base_url=preset["base_url"],
@@ -288,6 +330,7 @@ def resolve_llm_config(
         planner_fallback_model=resolved_planner_fallback,
         planner_tertiary_model=resolved_planner_tertiary,
         repair_model=resolved_repair,
+        repair_escalation_model=resolved_repair_escalation,
     )
 
 
@@ -411,17 +454,150 @@ def build_scene_prompt(
     return "\n".join(parts)
 
 
-def format_curriculum_context(chunks: list[Any]) -> str:
-    """Format retrieved OpenStax curriculum chunks for Stage A storyboard grounding."""
+_EQ_LINE_RE = re.compile(
+    r"(?:(?:key\s+)?equations?|formulas?)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_INLINE_EQ_RE = re.compile(
+    r"(?<![\w])([A-Za-zΔθλφωαβγμρσπν][^.;\n]{0,40}\s*(?:=|→|≈|≤|≥)\s*[^.;\n]{1,55})"
+)
+_CONSTANT_RE = re.compile(
+    r"(?:\b[Pp][Hh]\s*\d+(?:\.\d+)?\b|"
+    r"(?<!\w)[+-]?\d+(?:\.\d+)?\s*(?:[×x*]\s*10[⁻⁺\-+]?\d+|[eE][+-]?\d+)(?:\s*(?:m/s²|m/s|km/h|kg|g/mol|mol/L|kJ/mol|J·s|eV|MeV|Hz|nm|mm|cm|N·m|°C|[NJWVAΩPK%])\b)?|"
+    r"(?<!\w)[+-]?\d+(?:\.\d+)?\s*(?:m/s²|m/s|km/h|kg|g/mol|mol/L|kJ/mol|J·s|eV|MeV|Hz|nm|mm|cm|N·m|°C|[NJWVAΩPK])(?=\b|[^A-Za-z])|"
+    r"(?<!\w)[+-]?\d+(?:\.\d+)?\s*%)"
+)
+_BOLD_TERM_RE = re.compile(r"\*\*([A-Za-z][A-Za-z0-9\s\-/()]{1,42}?)\*\*")
+_DEF_TERM_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9\-]*(?:\s+[A-Za-z][A-Za-z0-9\-]*){0,3})\s+"
+    r"(?:is defined as|refers to|is the ratio of|is equal to)\b",
+    re.IGNORECASE,
+)
+_GENERIC_HEADINGS = frozenset(
+    {"key equation", "key equations", "equation", "formula", "example", "note", "summary", "definition"}
+)
+
+
+def _dedupe_capped(items: list[str], limit: int) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        cleaned = re.sub(r"\s+", " ", raw).strip(" .;,:")
+        key = cleaned.lower()
+        if not cleaned or key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _compact_chunk_facts(text: str, *, max_chars: int = 550) -> list[str]:
+    """Extract equations, key grade terms, and worked-example constants from textbook text."""
+    equations: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        explicit = _EQ_LINE_RE.search(stripped)
+        if explicit:
+            equations.append(explicit.group(1).strip())
+            continue
+        if ("=" in stripped or "→" in stripped) and len(stripped) <= 90:
+            if not re.match(r"^(?:the|this|that|when|if|note)\b", stripped, re.IGNORECASE):
+                equations.append(stripped)
+                continue
+        for match in _INLINE_EQ_RE.finditer(stripped):
+            candidate = match.group(1).strip()
+            if any(ch in candidate for ch in "+-*/^²³√πθλΔαβγ→0123456789"):
+                equations.append(candidate)
+
+    terms: list[str] = [
+        m.group(1).strip()
+        for m in _BOLD_TERM_RE.finditer(text)
+        if m.group(1).strip().lower() not in _GENERIC_HEADINGS
+    ]
+    terms.extend(m.group(1).strip() for m in _DEF_TERM_RE.finditer(text))
+
+    constants = [m.group(0).strip() for m in _CONSTANT_RE.finditer(text)]
+
+    eq_list = _dedupe_capped(equations, 4)
+    term_list = _dedupe_capped(terms, 6)
+    const_list = _dedupe_capped(constants, 5)
+
+    bullets: list[str] = []
+    if eq_list:
+        bullets.append("- Canonical equations: " + "; ".join(eq_list))
+    if term_list:
+        bullets.append("- Key grade terms: " + "; ".join(term_list))
+    if const_list:
+        bullets.append("- Worked-example constants: " + "; ".join(const_list))
+
+    if not bullets:
+        condensed = re.sub(r"\s+", " ", text).strip()
+        if condensed:
+            snippet = condensed[:220].rsplit(" ", 1)[0] if len(condensed) > 220 else condensed
+            bullets.append(f"- Summary: {snippet}{'...' if len(condensed) > 220 else ''}")
+
+    joined = "\n".join(bullets)
+    if len(joined) > max_chars:
+        return [joined[:max_chars].rsplit(" ", 1)[0] + "..."]
+    return bullets
+
+
+def format_curriculum_context(chunks: list[Any], *, max_chars_per_chunk: int = 550) -> str:
+    """Format retrieved OpenStax chunks into a compact structured fact block for Stage A."""
     if not chunks:
         return ""
-    lines = ["Reference Textbook Curriculum Context (use for grade-appropriate accuracy):"]
+    lines = [
+        "OpenStax Curriculum Fact Block (use for grade-appropriate accuracy):",
+        "Narration vs. Visual Stage Rule: Put textbook definitions, derivation prose, and "
+        "worked-example nuance into spoken `narration_script`; keep each scene's visual stage "
+        "capped at 3 to 4 clean labeled elements (do NOT dump prose paragraphs onto the canvas).",
+    ]
     for idx, chunk in enumerate(chunks, start=1):
-        lines.append(
+        header = (
             f"[{idx}] {chunk.source_title} — {chunk.section_heading} "
-            f"(subject={chunk.subject}, grade={chunk.grade}):\n{chunk.content.strip()}"
+            f"(subject={chunk.subject}, grade={chunk.grade})"
         )
+        facts = _compact_chunk_facts(chunk.content.strip(), max_chars=max_chars_per_chunk)
+        lines.append("\n".join([header, *facts]))
     return "\n\n".join(lines)
+
+
+def format_failure_ledger(
+    failure_history: list[str] | None,
+    *,
+    max_lines_per_entry: int = 4,
+    max_chars: int = 1200,
+) -> str:
+    """Compact prior attempt failures into a short ledger without full script history."""
+    if not failure_history:
+        return ""
+    entries: list[str] = []
+    for idx, raw in enumerate(failure_history, start=1):
+        text = raw.strip()
+        if not text:
+            continue
+        if "Visual QA skipped:" in text:
+            continue
+        raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(raw_lines) > max_lines_per_entry and "Manim failed" in raw_lines[0]:
+            kept = [raw_lines[0], *raw_lines[-(max_lines_per_entry - 1) :]]
+        else:
+            kept = raw_lines[:max_lines_per_entry]
+        summary = " | ".join(kept)
+        if not re.match(r"^Attempt\s+\d+\s*:", summary):
+            summary = f"Attempt {idx}: {summary}"
+        entries.append(summary)
+    ledger = "\n".join(entries)
+    if len(ledger) > max_chars:
+        ledger = ledger[-max_chars:]
+        newline_pos = ledger.find("\n")
+        if newline_pos != -1:
+            ledger = ledger[newline_pos + 1 :]
+    return ledger
 
 
 class ManimAgent:
@@ -429,6 +605,7 @@ class ManimAgent:
 
     def __init__(self, config: LLMConfig, client: Any | None = None) -> None:
         self.config = config
+        self.last_model_used: str | None = None
         self.client = client or OpenAI(
             base_url=config.base_url,
             api_key=config.api_key,
@@ -440,7 +617,7 @@ class ManimAgent:
         self,
         messages: list[dict[str, str]],
         temperature: float = 0.2,
-        max_retries: int = 4,
+        max_retries: int = 5,
         response_format: dict[str, Any] | None = None,
         strip_code: bool = True,
         model_override: str | None = None,
@@ -463,6 +640,7 @@ class ManimAgent:
                     kwargs["timeout"] = timeout_override
 
                 response = self.client.chat.completions.create(**kwargs)
+                self.last_model_used = target_model
                 content = response.choices[0].message.content or ""
                 return strip_code_fences(content) if strip_code else strip_json_fences(content)
             except BadRequestError:
@@ -478,7 +656,7 @@ class ManimAgent:
                 last_exc = exc
 
             if attempt < max_retries - 1:
-                delay = min(30.0, (2 ** attempt) + random.uniform(0.2, 0.8))
+                delay = min(45.0, (2 ** attempt) * 1.5 + random.uniform(0.5, 2.0))
                 time.sleep(delay)
 
         assert last_exc is not None
@@ -514,7 +692,7 @@ class ManimAgent:
 
             if is_last:
                 tier_timeout = _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
-                tier_retries = 4
+                tier_retries = 5
             elif role_label == "Planner" and idx == 0:
                 tier_timeout = _parse_timeout_env(
                     "PLANNER_PRIMARY_TIMEOUT", DEFAULT_PLANNER_PRIMARY_TIMEOUT
@@ -698,17 +876,48 @@ class ManimAgent:
         topic: str,
         broken_code: str,
         error_feedback: str,
+        *,
+        attempt: int = 2,
+        failure_history: list[str] | None = None,
+        skeleton_ctx: str | None = None,
     ) -> str:
-        """Patch a broken Manim Scene script using tiered repair escalation with fallback."""
+        """Patch a broken Manim script with failure ledger, live signatures, and Attempt-3 escalation."""
         smart_context = build_repair_context(broken_code, error_feedback)
-        user_prompt = (
-            f"Topic: {topic}\n\n"
-            f"{smart_context}\n\n"
+        sections = [f"Topic: {topic}"]
+        ledger = format_failure_ledger(failure_history)
+        if ledger:
+            sections.append(
+                "Prior Attempts Failure Ledger (do NOT repeat these earlier errors):\n" + ledger
+            )
+        helper_sigs = format_helper_signatures()
+        if helper_sigs:
+            sections.append(
+                "Exact `manim_layout.py` & `Axes.get_area` Signatures (DO NOT guess kwargs):\n"
+                + helper_sigs
+            )
+        if skeleton_ctx and skeleton_ctx.strip():
+            sections.append(
+                "Layout Archetype Skeleton (preserve this safe 3-zone structure):\n"
+                + skeleton_ctx.strip()
+            )
+        sections.append(smart_context)
+        sections.append(
             "Fix ONLY the reported error while preserving all existing diagrams, axes, grids, vectors, "
             "and mathematical steps, and output ONLY the complete corrected raw Python script."
         )
+        user_prompt = "\n\n".join(sections)
+
+        if attempt >= 3 and self.config.repair_escalation_model:
+            candidates = [
+                self.config.repair_escalation_model,
+                self.config.repair_model,
+                self.config.model,
+            ]
+        else:
+            candidates = [self.config.repair_model, self.config.model]
+
         return self._complete_with_fallback(
-            [self.config.repair_model, self.config.model],
+            candidates,
             messages=[
                 {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
@@ -717,3 +926,54 @@ class ManimAgent:
             temperature=0.1,
             strip_code=True,
         )
+
+    def replan_scene(
+        self,
+        *,
+        lesson_topic: str,
+        scene: SceneSpec,
+        failure_summary: str,
+        style_guide: StyleGuide | None = None,
+        shared_continuity: SharedContinuity | None = None,
+    ) -> SceneSpec:
+        """Single-scene replan fallback via `gemini-helium` to simplify or switch archetype."""
+        parts = [
+            f"Lesson Topic: {lesson_topic}",
+            f"Failed SceneSpec (scene_number={scene.scene_number}):\n{scene.model_dump_json(indent=2)}",
+            f"Failure Summary Across 3 Render Attempts:\n{failure_summary.strip()}",
+        ]
+        if style_guide is not None:
+            parts.append(
+                f"Style Guide Colors: primary={style_guide.primary_color}, "
+                f"secondary={style_guide.secondary_color}, accent={style_guide.accent_color}, "
+                f"entity_colors={style_guide.entity_colors}"
+            )
+        if shared_continuity is not None and shared_continuity.canonical_equations:
+            parts.append(
+                "Canonical Equations (preserve accuracy): "
+                + "; ".join(shared_continuity.canonical_equations)
+            )
+        parts.append(
+            "Simplify this single scene or switch `visual_archetype` so it renders cleanly inside the 3-zone canvas. "
+            "Output ONLY valid JSON matching SceneSpec."
+        )
+
+        candidates = [
+            self.config.repair_escalation_model,
+            self.config.planner_fallback_model,
+            self.config.model,
+        ]
+        raw_json = self._complete_with_fallback(
+            candidates,
+            messages=[
+                {"role": "system", "content": REPLAN_SCENE_SYSTEM_PROMPT},
+                {"role": "user", "content": "\n\n".join(parts)},
+            ],
+            role_label="Replan",
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            strip_code=False,
+        )
+        payload = parse_first_json_object(raw_json)
+        payload["scene_number"] = scene.scene_number
+        return SceneSpec.model_validate(payload)

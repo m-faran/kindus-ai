@@ -9,14 +9,41 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
-from agent import ManimAgent, build_scene_prompt
+from agent import ManimAgent, build_scene_prompt, format_failure_ledger
 from renderer import RenderResult, probe_mp4, render_with_self_healing
 from scene_compiler import compile_axes_plot_scene
-from schemas import LessonPlan, SceneSpec
+from schemas import LessonPlan, SceneSpec, StyleGuide
 from templates.layout_skeletons import format_skeleton_context
 from video_stitcher import mux_scene_audio, stitch_videos
 
 logger = logging.getLogger(__name__)
+
+
+def _maybe_compile_axes_plot(
+    *,
+    scene: SceneSpec,
+    scene_prompt: str,
+    coder: Any,
+    style_guide: StyleGuide | None,
+    audio_dur: float | None,
+) -> str | None:
+    if scene.visual_archetype != "axes_plot" or not hasattr(coder, "generate_axes_plot_spec"):
+        return None
+    try:
+        axes_spec = coder.generate_axes_plot_spec(scene_prompt, max_attempts=2)
+        return compile_axes_plot_scene(
+            axes_spec,
+            style_guide=style_guide,
+            target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "AxesPlotSpec compilation fallback for scene %d (%s): %s",
+            scene.scene_number,
+            scene.scene_title,
+            exc,
+        )
+        return None
 
 
 def _probe_clip_duration(clip_path: Path) -> float:
@@ -118,23 +145,13 @@ def execute_lesson_scenes(
             shared_continuity=plan.shared_continuity,
             previous_summaries=list(scene_ledger),
         )
-        compiled_initial_code: str | None = None
-        if scene.visual_archetype == "axes_plot" and hasattr(coder, "generate_axes_plot_spec"):
-            try:
-                axes_spec = coder.generate_axes_plot_spec(scene_prompt, max_attempts=2)
-                compiled_initial_code = compile_axes_plot_scene(
-                    axes_spec,
-                    style_guide=plan.style_guide,
-                    target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "AxesPlotSpec compilation fallback for scene %d (%s): %s",
-                    scene.scene_number,
-                    scene.scene_title,
-                    exc,
-                )
-                compiled_initial_code = None
+        compiled_initial_code = _maybe_compile_axes_plot(
+            scene=scene,
+            scene_prompt=scene_prompt,
+            coder=coder,
+            style_guide=plan.style_guide,
+            audio_dur=audio_dur,
+        )
 
         render_res = render_with_self_healing(
             topic=scene_prompt,
@@ -150,6 +167,87 @@ def execute_lesson_scenes(
             scene_badge=f"{idx + 1} / {total_scenes}",
             initial_code=compiled_initial_code,
         )
+
+        if not render_res.success and hasattr(coder, "replan_scene"):
+            original_arch = scene.visual_archetype
+            failure_summary = (
+                format_failure_ledger(render_res.errors)
+                or f"Scene failed after {render_res.attempts} render attempt(s)."
+            )
+            try:
+                replanned_scene = coder.replan_scene(
+                    lesson_topic=plan.topic,
+                    scene=scene,
+                    failure_summary=failure_summary,
+                    style_guide=plan.style_guide,
+                    shared_continuity=plan.shared_continuity,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Single-scene replan failed for scene %d (%s): %s",
+                    scene.scene_number,
+                    scene.scene_title,
+                    exc,
+                )
+                replanned_scene = None
+
+            if replanned_scene is not None:
+                logger.info(
+                    "Replanned scene %d (%s -> %s) after %d failed attempts.",
+                    scene.scene_number,
+                    original_arch,
+                    replanned_scene.visual_archetype,
+                    render_res.attempts,
+                )
+                scene = replanned_scene
+                if scene.visual_archetype not in used_archetypes:
+                    used_archetypes.append(scene.visual_archetype)
+                replan_skeleton_ctx = format_skeleton_context(scene.visual_archetype)
+                replan_prompt = build_scene_prompt(
+                    lesson_topic=plan.topic,
+                    scene=scene,
+                    total_scenes=total_scenes,
+                    previous_summary=scene_ledger[-1] if scene_ledger else None,
+                    style_guide=plan.style_guide,
+                    target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
+                    shared_continuity=plan.shared_continuity,
+                    previous_summaries=list(scene_ledger),
+                )
+                replan_initial_code = _maybe_compile_axes_plot(
+                    scene=scene,
+                    scene_prompt=replan_prompt,
+                    coder=coder,
+                    style_guide=plan.style_guide,
+                    audio_dur=audio_dur,
+                )
+                retry_res = render_with_self_healing(
+                    topic=replan_prompt,
+                    agent=coder,
+                    output_dir=work_dir,
+                    output_name=f"scene_{scene.scene_number:02d}_replan",
+                    max_attempts=1,
+                    timeout_seconds=timeout_seconds,
+                    extra_context=replan_skeleton_ctx,
+                    enable_layout_guard=True,
+                    enable_visual_qa=True,
+                    style_guide=plan.style_guide,
+                    scene_badge=f"{idx + 1} / {total_scenes}",
+                    initial_code=replan_initial_code,
+                )
+                render_res = retry_res.model_copy(
+                    update={
+                        "attempts": render_res.attempts + retry_res.attempts,
+                        "duration_seconds": round(
+                            render_res.duration_seconds + retry_res.duration_seconds, 2
+                        ),
+                        "errors": [
+                            *render_res.errors,
+                            f"Replan ({original_arch} -> {scene.visual_archetype})",
+                            *retry_res.errors,
+                        ],
+                        "used_fallback": bool(retry_res.success or retry_res.used_fallback),
+                    }
+                )
 
         for key in prism_totals:
             prism_totals[key] += int(render_res.prism_counts.get(key, 0))
