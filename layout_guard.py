@@ -8,6 +8,8 @@ from typing import Any
 
 SAFE_X = 6.6
 SAFE_Y = 3.7
+TITLE_ZONE_Y = 2.8
+CAPTION_ZONE_Y = -2.7
 
 
 def build_instrumented_runner(
@@ -63,6 +65,8 @@ _UserScene = _MOD.GeneratedScene
 
 SAFE_X = {SAFE_X}
 SAFE_Y = {SAFE_Y}
+TITLE_ZONE_Y = {TITLE_ZONE_Y}
+CAPTION_ZONE_Y = {CAPTION_ZONE_Y}
 _REPORT_PATH = Path({report_literal})
 _BG_COLOR = {bg_literal}
 _FONT_FAMILY = {font_literal}
@@ -123,7 +127,7 @@ def _collect_scene_items(mob, text_out, geom_out, counter):
         counter[0] += 1
         text_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
         return
-    if isinstance(mob, _LINE_TYPES) and not isinstance(mob, DashedLine):
+    if isinstance(mob, _LINE_TYPES):
         idx = counter[0]
         counter[0] += 1
         geom_out.append((idx, float(getattr(mob, "z_index", 0.0)), mob))
@@ -164,6 +168,8 @@ class GuardedGeneratedScene(_UserScene):
             self._layout_checkpoints = 0
         if not hasattr(self, "_layout_violations"):
             self._layout_violations = []
+        if not hasattr(self, "_hold_intervals"):
+            self._hold_intervals = []
         if not hasattr(self, "_prism_seen"):
             self._prism_seen = set()
         if not hasattr(self, "_prism_counts"):
@@ -213,6 +219,18 @@ class GuardedGeneratedScene(_UserScene):
                 continue
             if isinstance(g, _CONTAINER_TYPES) and gw > 0.05 and gh > 0.05:
                 container_boxes.append((gx0, gy0, gx1, gy1, type(g).__name__))
+            if gy1 >= TITLE_ZONE_Y:
+                self._record_prism("out_of_bounds", type(g).__name__, "title_zone")
+                self._layout_violations.append(
+                    f"Zone violation at {{label}}: {{type(g).__name__}} crosses title zone "
+                    f"(y={{gy1:.2f}} >= {{TITLE_ZONE_Y:.1f}}; keep shapes/lines below y={{TITLE_ZONE_Y:.1f}})."
+                )
+            if gy0 <= CAPTION_ZONE_Y:
+                self._record_prism("out_of_bounds", type(g).__name__, "caption_zone")
+                self._layout_violations.append(
+                    f"Zone violation at {{label}}: {{type(g).__name__}} crosses caption zone "
+                    f"(y={{gy0:.2f}} <= {{CAPTION_ZONE_Y:.1f}}; keep shapes/lines above y={{CAPTION_ZONE_Y:.1f}})."
+                )
             visible_geoms.append((g_order, g_z, g, g_fill, gx0, gy0, gx1, gy1, gw, gh))
 
         badge_box = None
@@ -348,10 +366,33 @@ class GuardedGeneratedScene(_UserScene):
                             f"(FadeOut old text or reposition cleanly)."
                         )
 
+        if label == "final":
+            has_stage_text = any(
+                CAPTION_ZONE_Y < 0.5 * (y0 + y1) < TITLE_ZONE_Y
+                for _, _, y0, _, y1, _ in boxes
+            )
+            if not visible_geoms and not has_stage_text:
+                self._layout_violations.append(
+                    f"Blank or cleared final frame at {{label}}: no visible diagram or stage text "
+                    f"remains between y={{CAPTION_ZONE_Y:.1f}} and y={{TITLE_ZONE_Y:.1f}}."
+                )
+
     def wait(self, *args, **kwargs):
         self._ensure_layout_state()
         self._check_layout(f"wait #{{self._layout_checkpoints + 1}}")
-        return super().wait(*args, **kwargs)
+        try:
+            t_start = float(self.renderer.time)
+        except Exception:
+            t_start = None
+        result = super().wait(*args, **kwargs)
+        if t_start is not None:
+            try:
+                t_end = float(self.renderer.time)
+                if t_end - t_start >= 0.15:
+                    self._hold_intervals.append([round(t_start, 3), round(t_end, 3)])
+            except Exception:
+                pass
+        return result
 
     def tear_down(self):
         self._ensure_layout_state()
@@ -360,6 +401,7 @@ class GuardedGeneratedScene(_UserScene):
             "checkpoints": self._layout_checkpoints,
             "violations": list(dict.fromkeys(self._layout_violations)),
             "prism_counts": dict(self._prism_counts),
+            "hold_intervals": list(self._hold_intervals),
         }}
         _REPORT_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return super().tear_down()
@@ -378,6 +420,7 @@ def load_layout_report(report_path: Path) -> dict[str, Any]:
             "occlusion": 0,
             "shape_overlap": 0,
         },
+        "hold_intervals": [],
     }
     if not report_path.exists():
         return default
@@ -395,10 +438,22 @@ def load_layout_report(report_path: Path) -> dict[str, Any]:
         "occlusion": int(raw_counts.get("occlusion", 0)),
         "shape_overlap": int(raw_counts.get("shape_overlap", 0)),
     }
+    raw_holds = data.get("hold_intervals", [])
+    hold_intervals: list[tuple[float, float]] = []
+    if isinstance(raw_holds, list):
+        for pair in raw_holds:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                try:
+                    t0, t1 = float(pair[0]), float(pair[1])
+                except (TypeError, ValueError):
+                    continue
+                if t1 > t0:
+                    hold_intervals.append((t0, t1))
     return {
         "checkpoints": int(data.get("checkpoints", 0)),
         "violations": violations,
         "prism_counts": prism_counts,
+        "hold_intervals": hold_intervals,
     }
 
 

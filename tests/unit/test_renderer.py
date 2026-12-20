@@ -12,7 +12,12 @@ import pytest
 
 from agent import LLMConfig
 from renderer import extract_stderr_tail, render_with_self_healing
-from visual_qa import VisualQAResult
+from visual_qa import (
+    VisualQAResult,
+    _build_time_windows,
+    _sample_hold_timestamps,
+    inspect_video_keyframes,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -209,3 +214,177 @@ def test_initial_code_bypasses_llm_generation_on_first_attempt(tmp_path: Path) -
     assert res.success is True
     assert res.attempts == 1
     assert "Attempt A" in res.final_code
+
+
+def test_compute_rank_evaluated_attempt3_beats_skipped_earlier_attempt(tmp_path: Path) -> None:
+    scene_c = VALID_SCENE_B.replace("Attempt B", "Attempt C")
+    agent = _StubAgent(VALID_SCENE_A, [VALID_SCENE_B, scene_c])
+    reports = [
+        {
+            "checkpoints": 1,
+            "violations": ["v1", "v2", "v3", "v4", "v5"],
+            "prism_counts": {"overlap": 5, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        },
+        {
+            "checkpoints": 1,
+            "violations": ["v1", "v2", "v3"],
+            "prism_counts": {"overlap": 3, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        },
+        {
+            "checkpoints": 1,
+            "violations": ["v1"],
+            "prism_counts": {"overlap": 1, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        },
+    ]
+
+    def _fake_run(cmd, **kwargs):
+        return _write_fake_mp4_in_media(cmd, reports.pop(0))
+
+    with (
+        patch("renderer.subprocess.run", side_effect=_fake_run),
+        patch(
+            "renderer.inspect_video_keyframes",
+            return_value=VisualQAResult(passed=False, issues=["Minor spacing issue"], suggested_fix="Nudge"),
+        ),
+    ):
+        res = render_with_self_healing(
+            topic="Rank inversion fix",
+            agent=agent,
+            output_dir=tmp_path,
+            max_attempts=3,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+        )
+
+    assert res.success is True
+    assert res.attempts == 3
+    assert "Attempt C" in res.final_code
+    assert len(res.layout_issues) == 1
+    assert res.visual_qa_passed is False
+    assert res.used_fallback is True
+
+
+def test_vqa_transport_error_skips_repair_and_returns_none(tmp_path: Path) -> None:
+    agent = _StubAgent(VALID_SCENE_A, [VALID_SCENE_B])
+
+    def _fake_run(cmd, **kwargs):
+        return _write_fake_mp4_in_media(
+            cmd,
+            {
+                "checkpoints": 1,
+                "violations": [],
+                "prism_counts": {},
+                "hold_intervals": [[5.3, 6.9], [7.6, 9.6]],
+            },
+        )
+
+    with (
+        patch("renderer.subprocess.run", side_effect=_fake_run),
+        patch(
+            "renderer.inspect_video_keyframes",
+            return_value=VisualQAResult(
+                passed=None,
+                issues=[],
+                skipped_reason="Visual QA transport error: 503 Service Unavailable",
+            ),
+        ) as mock_vqa,
+    ):
+        res = render_with_self_healing(
+            topic="VQA 503 transport error",
+            agent=agent,
+            output_dir=tmp_path,
+            max_attempts=3,
+            enable_layout_guard=True,
+            enable_visual_qa=True,
+        )
+
+    assert res.success is True
+    assert res.attempts == 1
+    assert res.visual_qa_passed is None
+    assert res.used_fallback is False
+    assert agent.repair_errors == []
+    assert any("503 Service Unavailable" in err for err in res.errors)
+    assert mock_vqa.call_args.kwargs["single_scene"] is True
+    assert mock_vqa.call_args.kwargs["hold_intervals"] == [(5.3, 6.9), (7.6, 9.6)]
+
+
+def test_single_scene_windows_and_hold_intervals_sampling() -> None:
+    windows = _build_time_windows(10.0, single_scene=True)
+    assert len(windows) == 4
+    assert windows[0][0] >= 6.5
+    assert all(lo < hi for lo, hi in windows)
+
+    stamps = _sample_hold_timestamps([(5.3, 6.9), (7.6, 9.6)], 9.6)
+    assert stamps is not None
+    assert len(stamps) == 4
+    assert all((5.3 <= t <= 6.9) or (7.6 <= t <= 9.6) for t in stamps)
+    assert stamps == sorted(stamps)
+
+
+def test_visual_qa_transport_exceptions_return_none_and_prompt_uses_real_timestamps(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from openai import InternalServerError
+
+    fake_mp4 = tmp_path / "scene.mp4"
+    fake_mp4.write_bytes(b"fake")
+    captured_prompts: list[str] = []
+
+    def _fake_sheet(mp4_path, out_png, **kwargs):
+        out_png.write_bytes(b"png")
+        return out_png
+
+    class _OkCompletions:
+        def create(self, **kwargs):
+            captured_prompts.append(kwargs["messages"][0]["content"][0]["text"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"passed": true, "issues": [], "suggested_fix": ""}'))]
+            )
+
+    class _503Completions:
+        def create(self, **kwargs):
+            req = httpx.Request("POST", "https://example.invalid/chat/completions")
+            resp = httpx.Response(503, request=req)
+            raise InternalServerError("Service Unavailable", response=resp, body=None)
+
+    class _TimeoutCompletions:
+        def create(self, **kwargs):
+            raise TimeoutError("vision request timed out")
+
+    with (
+        patch("visual_qa._get_video_duration", return_value=9.6),
+        patch("visual_qa.extract_contact_sheet", side_effect=_fake_sheet),
+    ):
+        ok_res = inspect_video_keyframes(
+            fake_mp4,
+            topic="Factoring quadratics",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_OkCompletions())),
+            single_scene=True,
+            hold_intervals=[(5.3, 6.9), (7.6, 9.6)],
+        )
+        err_503 = inspect_video_keyframes(
+            fake_mp4,
+            topic="Factoring quadratics",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_503Completions())),
+            single_scene=True,
+            hold_intervals=[(5.3, 6.9), (7.6, 9.6)],
+        )
+        err_timeout = inspect_video_keyframes(
+            fake_mp4,
+            topic="Factoring quadratics",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_TimeoutCompletions())),
+            single_scene=True,
+            hold_intervals=[(5.3, 6.9), (7.6, 9.6)],
+        )
+
+    assert ok_res.passed is True
+    assert "20%, 45%, 70%, 90%" not in captured_prompts[0]
+    assert "5.9s" in captured_prompts[0]
+    assert "9.2s" in captured_prompts[0]
+    assert err_503.passed is None
+    assert err_503.issues == []
+    assert err_503.skipped_reason is not None
+    assert err_timeout.passed is None
+    assert err_timeout.issues == []
+    assert err_timeout.skipped_reason is not None

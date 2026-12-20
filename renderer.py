@@ -154,9 +154,9 @@ def render_with_self_healing(
         if not enable_visual_qa or vqa_ok is True:
             vqa_pen = 0
         elif vqa_ok is False:
-            vqa_pen = 2
-        else:
             vqa_pen = 1
+        else:
+            vqa_pen = 2
         return (layout_pen, vqa_pen, len(issues), sum(counts.values()))
 
     with tempfile.TemporaryDirectory(prefix="kindus_best_") as best_dir:
@@ -275,10 +275,12 @@ def render_with_self_healing(
                     "occlusion": 0,
                     "shape_overlap": 0,
                 }
+                hold_intervals: list[tuple[float, float]] = []
                 if report_path is not None:
                     layout_report = load_layout_report(report_path)
                     layout_issues = layout_report["violations"]
                     prism_counts = layout_report["prism_counts"]
+                    hold_intervals = layout_report.get("hold_intervals", [])
                     if layout_issues and attempt < max_attempts:
                         visual_qa_passed = None
                         _record_candidate(
@@ -294,16 +296,23 @@ def render_with_self_healing(
                         continue
 
                 if enable_visual_qa:
-                    qa_res = inspect_video_keyframes(rendered_mp4, topic=topic)
+                    qa_res = inspect_video_keyframes(
+                        rendered_mp4,
+                        topic=topic,
+                        single_scene=True,
+                        hold_intervals=hold_intervals,
+                    )
                     visual_qa_passed = qa_res.passed
                     candidate_rank = _compute_rank(layout_issues, prism_counts, visual_qa_passed)
-                    if not qa_res.passed and attempt < max_attempts:
+                    if qa_res.passed is False and attempt < max_attempts:
                         _record_candidate(candidate_rank, rendered_mp4, attempt)
                         issues_txt = "\n".join(f"- {issue}" for issue in qa_res.issues) or "- Visual layout defect detected."
                         fix_txt = f"\nSuggested fix: {qa_res.suggested_fix}" if qa_res.suggested_fix else ""
                         last_error = f"Multimodal Visual QA rejected keyframes:\n{issues_txt}{fix_txt}"
                         errors.append(f"Attempt {attempt}: {last_error}")
                         continue
+                    if qa_res.passed is None and qa_res.skipped_reason:
+                        errors.append(f"Attempt {attempt}: Visual QA skipped: {qa_res.skipped_reason}")
                 else:
                     visual_qa_passed = None
                     candidate_rank = _compute_rank(layout_issues, prism_counts, None)
