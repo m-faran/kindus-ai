@@ -9,7 +9,7 @@ The Curriculum Ingestion & Hybrid RAG pipeline splits OpenStax-formatted Markdow
 - `rag-ingest-force-and-prune` re-embeds all chunks with `--force` and prunes stale `curriculum_chunks` rows unless `--no-prune` is passed.
 - `rag-curriculum-alias` maps sub-topic aliases (such as `trig` → `math`, `mechanics` → `physics`) before querying `curriculum_chunks` via indexed `subject = %s` equality.
 - `rag-grade-fallback` falls back from `(subject, grade)` to `(subject, None)` and `(None, None)` when exact metadata has no matches.
-- `rag-abstention-and-sig-guard` enforces `PROVIDER_DEFAULT_MIN_COSINE_SIM` (`local: 0.70`, `gemini: 0.55`, or `RAG_MIN_COSINE_SIM`) and raises `RuntimeError` if stored `embedding_signature` disagrees with the active embedding config.
+- `rag-abstention-and-sig-guard` enforces `PROVIDER_DEFAULT_MIN_COSINE_SIM` (`local: 0.70`, `gemini: 0.55`, or `RAG_MIN_COSINE_SIM`) with an AND-lexical rescue floor of `min_cosine_sim - 0.06` (`0.64` local / `0.49` gemini) and raises `RuntimeError` if stored `embedding_signature` disagrees with the active embedding config. Stage A passes retrieved chunks verbatim via `format_curriculum_context` (no truncation).
 
 ## How to get to it (user POV)
 
@@ -31,6 +31,7 @@ Preconditions:
 
 ## Gotchas
 
-- `ingest.py` prunes stale `curriculum_chunks` rows by default (`prune=True`) unless `--no-prune` is passed; pointing `control-kindus ingest` at a subset directory deletes non-matching rows in that isolated DB.
+- `ingest.py` prunes stale `curriculum_chunks` rows by default (`prune=True`) unless `--no-prune` is passed; `control-kindus ingest` does not expose `--no-prune`, so pointing it at a subset directory deletes non-matching rows in that isolated DB.
+- `control-kindus db-query --table jobs` without `--job-id` shows a summary projection omitting `scenes`, `style_guide`, and `retrieved_sources` (pass `--job-id <id>` for the full `LessonStatusResponse` row including `scene_durations`).
 - Passing a path outside `.agents/skills/verify/fixtures/curriculum` (such as `data/curriculum/openstax`) embeds the full regenerated OpenStax corpus (`9,681` token-bounded chunks); use `--seed clone` to copy the dev DB vectors in seconds when verifying full-corpus search.
 - `BAAI/bge-base-en-v1.5` expects the local ONNX cache at `FASTEMBED_CACHE_DIR` (`~/.cache/fastembed`). If that cache is absent on a fresh machine, `fastembed` downloads model files on first run.

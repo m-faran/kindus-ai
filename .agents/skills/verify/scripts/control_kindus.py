@@ -669,9 +669,9 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                     payload["job"] = job.model_dump() if job else None
                 else:
                     cur.execute(
-                        "SELECT job_id, topic, subject, grade, provider, model, status, "
-                        "used_archetypes, rag_error, video_url, duration_seconds, error FROM jobs "
-                        "ORDER BY created_at DESC LIMIT %s;",
+                        "SELECT job_id, topic, subject, grade, provider, model, planner_model, status, "
+                        "used_archetypes, rag_error, video_url, duration_seconds, scene_durations, error "
+                        "FROM jobs ORDER BY created_at DESC LIMIT %s;",
                         (args.limit,),
                     )
                     payload["rows"] = [
@@ -682,12 +682,14 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                             "grade": r[3],
                             "provider": r[4],
                             "model": r[5],
-                            "status": r[6],
-                            "used_archetypes": r[7],
-                            "rag_error": r[8],
-                            "video_url": r[9],
-                            "duration_seconds": r[10],
-                            "error": r[11],
+                            "planner_model": r[6],
+                            "status": r[7],
+                            "used_archetypes": r[8],
+                            "rag_error": r[9],
+                            "video_url": r[10],
+                            "duration_seconds": r[11],
+                            "scene_durations": r[12],
+                            "error": r[13],
                         }
                         for r in cur.fetchall()
                     ]
@@ -992,7 +994,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_poll = sub.add_parser("poll-lesson", help="Poll GET /lessons/{job_id} until terminal state.")
     p_poll.add_argument("job_id")
-    p_poll.add_argument("--timeout", type=int, default=300)
+    p_poll.add_argument("--timeout", type=int, default=900)
     p_poll.add_argument("--interval", type=float, default=3.0)
     p_poll.add_argument("--save-evidence", default=None)
     p_poll.add_argument("--run-id", default=None)

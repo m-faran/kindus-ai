@@ -12,8 +12,8 @@ Drive the real Kindus application stack without touching the development databas
 - **Primary surface:** FastAPI REST API (`main.py` via Uvicorn): `GET /health`, `POST /lessons`, `GET /lessons`, `GET /lessons/{job_id}`, `GET /videos/{job_id}.mp4`, and `/docs` / `/openapi.json`.
 - **Secondary CLI surfaces:**
   - `ingest.py` — OpenStax token-bounded Markdown chunking, stale-row pruning, and `fastembed` (`BAAI/bge-base-en-v1.5`) Postgres ingestion.
-  - `renderer.py` — Single-scene self-healing Manim Community (`854x480 @ 15fps`) CLI renderer with `manim_layout.py`, `validator.py`, and `layout_guard.py`.
-  - `tts.py` + `video_stitcher.py` + `lesson_runner.py` — Local Kokoro ONNX (`24 kHz`) speech synthesis and FFmpeg `tpad`/`apad` zero-drift audio/video muxing and stitching.
+  - `renderer.py` — Single-scene self-healing Manim Community (`854x480 @ 15fps`) CLI renderer with `manim_layout.py`, `scene_compiler.py` (`AxesPlotSpec`), `validator.py`, and deduplicated `layout_guard.py`.
+  - `tts.py` + `video_stitcher.py` + `lesson_runner.py` — Local Kokoro ONNX (`24 kHz`) speech synthesis, FFmpeg `tpad`/`apad` zero-drift audio/video muxing and stitching, and `scene_durations` recording for scene-aware late-hold contact sheets (`visual_qa.py`).
   - `fetch_openstax.py`, `eval.py`, `benchmark.py` — OpenStax CNXML-to-Markdown conversion and STEM video/RAG benchmark suites.
 - **Side-by-side isolation:** Each `control-kindus launch` creates:
   - A disposable PostgreSQL database `kindus_verify_<run_id>` (with `pgvector`).
@@ -106,7 +106,7 @@ Subcommands:
 - `doctor [--run-id ID]`
 - `status`
 - `api <METHOD> <PATH> [--json BODY] [--out FILE] [--expect-status CODE] [--save-evidence NAME] [--run-id ID]`
-- `poll-lesson <JOB_ID> [--timeout 300] [--interval 3] [--save-evidence NAME] [--run-id ID]`
+- `poll-lesson <JOB_ID> [--timeout 900] [--interval 3] [--save-evidence NAME] [--run-id ID]`
 - `db-query [--table summary|jobs|curriculum_chunks] [--job-id ID] [--limit 20] [--save-evidence NAME] [--run-id ID]`
 - `rag-search [--kind curriculum] --query TEXT [--subject S] [--grade G] [--top-k 3] [--save-evidence NAME] [--run-id ID]`
 - `ingest [--curriculum-dir PATH] [--force] [--batch-size 128] [--save-evidence NAME] [--run-id ID]`

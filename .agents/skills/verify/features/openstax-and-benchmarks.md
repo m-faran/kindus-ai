@@ -11,9 +11,9 @@ OpenStax Conversion & Benchmark Suites convert official OpenStax CNXML textbooks
 
 ## How to get to it (user POV)
 
-- Run `.venv/bin/python fetch_openstax.py --books <slug|all> --raw-dir <dir> --out-dir <dir>` to fetch and convert OpenStax chapters.
-- Run `.venv/bin/python benchmark.py --suite rag_retrieval` (or `manibench`, `teb`, `rag_ablation`, `all`) to generate benchmark metrics and `BENCHMARK_REPORT.md`.
-- Run `.venv/bin/python eval.py --provider gemini|groq [--use-rag]` for the 5-prompt render pass-rate table.
+- Run `.venv/bin/python fetch_openstax.py --books <slug|all> --raw-dir <dir> --out-dir <dir> [--cleanup-raw]` to fetch and convert OpenStax chapters.
+- Run `.venv/bin/python benchmark.py --suite rag_retrieval` (or `manibench`, `teb`, `rag_ablation`, `all`) with optional `--provider`, `--planner-model`, `--coder-model`, `--manibench-limit`, `--teb-limit`, `--ablation-limit`, `--no-use-rag`, `--no-tts`, and `--max-attempts` flags.
+- Run `.venv/bin/python eval.py --provider gemini|groq|both [--model <id>] [--max-attempts <n>] [--output-dir <dir>] [--use-rag]` for the 5-prompt render pass-rate table.
 
 ## Driving it with control-kindus
 
@@ -28,6 +28,8 @@ Preconditions:
 
 ## Gotchas
 
-- `benchmark.py` writes directly to `output/benchmarks/` and `BENCHMARK_REPORT.md` at the repo root (`OUTPUT_DIR` and `REPORT_MD_PATH` are module constants) and merges previously cached suite JSON files when rewriting `BENCHMARK_REPORT.md`. Inspect `git diff BENCHMARK_REPORT.md` after running it.
+- `benchmark.py` writes directly to `output/benchmarks/` and overwrites `BENCHMARK_REPORT.md` at the repo root (`OUTPUT_DIR` and `REPORT_MD_PATH` are module constants), merging cached suite JSON files. The current Harness v3 `BENCHMARK_REPORT.md` was assembled from blinded `antigravity-flash` scores, so back up or restore it with `git checkout -- BENCHMARK_REPORT.md` after running `benchmark.py`.
+- Passing `--coder-model` in `benchmark.py` or `--model` in `eval.py` suppresses default Gemini planner fallback/tertiary and repair routing in `agent.resolve_llm_config` unless `PLANNER_FALLBACK_MODEL`, `PLANNER_TERTIARY_MODEL`, and `REPAIR_MODEL` env vars are explicitly set.
+- `benchmark.py` records `scene_durations`, but `judge.py` does not yet pass `scene_durations` to `extract_contact_sheet`, and `run_teb`/`run_rag_ablation` log `planner_cfg.model` instead of `planner_cfg.planner_model`. `eval.py` also hardcodes the table header `Pass@3` even when `--max-attempts != 3`.
 - Running `benchmark.py --suite rag_retrieval` on a `--seed fixture` database (only 6 chunks) will fail or score poorly on out-of-fixture biology/chemistry queries; always use `--seed clone` for full retrieval benchmarks.
 - `fetch_openstax.py --books all` converts all 9 OpenStax textbooks (cloning into `data/openstax_raw/` if absent); pass `--books physics` or test via `tests/unit/test_openstax_ingest.py` when testing single-book changes.
