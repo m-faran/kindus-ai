@@ -1,64 +1,86 @@
-# Kindus STEM Video Agent Benchmark Report (Harness v4, PR-05)
+# Kindus STEM Video Agent Benchmark Report (Harness v4, 10-Video RAG-ON)
 
-Generated: **2026-12-21** | Commit: **`b51061e`** (`main`, 4 unpushed commits ahead of `f43ff41`)
+Generated: **2026-12-21** | Product code: **`b51061e`** (report committed on `main` after `1b08707`, 5 commits ahead of `origin/main` at `f43ff41`)
 
-Evaluation Scope: **5 RAG-ON Harness v4 videos** (`15` scenes total) covering all 4 STEM subjects plus both axes-heavy and non-axes topics (`#3` Area between curves, `#4` Double-slit interference, `#7` Ellipse conics, `#8` Acid-base titration, `#10` Neuron action potential). Per operator scope change, **RAG-OFF runs were dropped** and the batch was shortened from `10` to `5` videos. All `5` scene-aware late-hold 2x2 contact sheets were shuffled into sanitized labels (`A`–`E`) and graded blindly in one pass by a read-only `research` vision subagent using `judge.py` rubrics (`cross_family=False`). Every contact sheet was also inspected directly with `read_file`.
+Evaluation Scope: **All 10 RAG-ON Harness v4 videos** (`31` scenes total) from `h3_topics_v2.json` (`#1–#5` regression anchors plus `#6–#10` OpenStax edge cases). Per operator scope change, **RAG-OFF runs were skipped**. Generated in two 5-video passes (`#3, #4, #7, #8, #10` then `#1, #2, #5, #6, #9`), shuffled into two leak-free blind packs (`A–E`, `F–J`), and graded strictly using `judge.py` rubrics by read-only `research` vision subagents (`cross_family=False`). Every contact sheet (`10/10`) was also inspected directly via `read_file`.
 
-Artifacts live in `/tmp/kindus-verify-evidence/v4_v2_eval/` (`h4_eval_results.json`, `sheets/`, `blind/`, `blind_map.json`, `blind_scores_unblinded.json`), MP4s in `output/videos_h4/`. Earlier baselines in `output/videos/` (`20` MP4s) and `output/videos_h3/` (`13` MP4s) were left untouched. Dev Postgres stayed unchanged (`DEV_JOBS_BEFORE=25 == DEV_JOBS_AFTER=25`, `curriculum_chunks=9681`).
+MP4s live in `output/videos_h4/` (`10` files). Baselines in `output/videos/` (`20` MP4s) and `output/videos_h3/` (`13` MP4s) were left untouched. Dev Postgres stayed unchanged (`DEV_JOBS_BEFORE=25 == DEV_JOBS_AFTER=25`, `curriculum_chunks=9681`). Part 2 artifacts persist under the session scratch directory (`scratch/h4_part2/`); Part 1 `/tmp` scratch cleared on restart after its results were committed in `1b08707`.
 
-## 1. Stay-or-Pivot Exit Gate Verdict: **PIVOT TRIGGERED (Operator Review Pending)**
+## 1. Stay-or-Pivot Exit Gate Verdict (`N=10`, RAG-ON): **FAIL (Pivot Triggered)**
 
-| Exit Gate Bar | Target (Stay on Manim) | Harness v4 (`N=5`, RAG-ON) | Status |
+| Exit Gate Bar | Target (Stay on Manim) | Harness v4 (`N=10`, RAG-ON) | Status |
 |---|---|---|---|
-| Video execution | `10/10` main + `5/5` RAG-OFF | `5/5` (`100%`) RAG-ON (`15/15` scenes, incl. `#3` which failed in v3); RAG-OFF skipped | PASS (reduced scope) |
-| Scene Pass@1 | `>= 70.0%` | **`46.7%`** (`7/15`) — `axes_plot`: **`87.5%`** (`7/8`), non-axes: **`0.0%`** (`0/7`) | **FAIL** |
-| Overall Element Layout | `>= 3.30` (hard stop `< 3.20`) | **`2.40 / 5.00`** (`#3:3, #4:2, #7:2, #8:4, #10:1`) | **FAIL** |
-| Non-axes Element Layout | `>= 2.50` | **`1.50 / 5.00`** (`#4:2, #10:1`; `1.67` if including mixed `#7`) | **FAIL** |
+| Video execution | `10/10` main + `5/5` RAG-OFF | **`10/10`** (`100%`, `31/31` scenes); RAG-OFF skipped | PASS (main 10/10) |
+| Scene Pass@1 | `>= 70.0%` | **`51.6%`** (`16/31`) — `axes_plot`: **`86.7%`** (`13/15`), non-axes: **`18.8%`** (`3/16`) | **FAIL** |
+| Overall Element Layout | `>= 3.30` (hard stop `< 3.20`) | **`2.70 / 5.00`** (axes-heavy `3.50`, non-axes `1.50`) | **FAIL** |
+| Non-axes Element Layout | `>= 2.50` | **`1.50 / 5.00`** (`#4:2, #5:1, #9:2, #10:1`) | **FAIL** |
 | Paired RAG-ON vs. RAG-OFF | Align `>= +0.25`, Layout `>= 0.00` | Not run (operator dropped RAG-OFF) | SKIPPED |
 
-**Decision trigger:** Non-axes Element Layout (`1.50`) and overall Element Layout (`2.40`) both missed the pre-committed bars in [HARNESS_V4_V2_PLAN.md](plans/HARNESS_V4_V2_PLAN.md). Under the kill switch, stop raw Manim non-axes tuning and run a 1-day 3-topic HTML/CSS/KaTeX/SVG prototype bakeoff (`Double-slit`, `Titration`, `Torque`) at equal model tier, pending operator approval. Keep `axes_plot` intact as a strong deterministic baseline (`7/8` Pass@1, `0` PRISM violations).
+## 2. Full 10-Video Execution Telemetry, PRISM Layout, and Blind Scores
 
-## 2. Execution Telemetry, PRISM Layout, and Visual Quality
+- **Videos Executed:** **`10/10`** (`31/31` scenes, up from `9/10` / `34/35` in v3)
+- **Scene Pass@1:** **`51.6%`** (`16/31`, up from `37.1%` in v3)
+- **Scene Zero-Fallback Rate:** **`67.7%`** (`21/31`, up from `48.6%` in v3)
+- **Scene Visual QA Pass Rate:** **`86.7%`** (`26/30` evaluated; `1` transport skip handled cleanly as `passed=None`; up from `65.7%` in v3)
+- **PRISM Totals (31 scenes):** Overlap=`3`, Out-of-Bounds=`2`, Leakage=`9`, Occlusion=`0`, Shape-Overlap=`11` (**`25` total**, down **`-46.8%`** from `47` in v3)
+- **`axes_plot` vs. Non-Axes Split:**
+  - `axes_plot` (`n=15`): Pass@1 **`86.7%`** (`13/15`), Zero-Fallback **`100%`** (`15/15`), VQA **`100%`** (`15/15`), PRISM **`0`**
+  - Non-axes (`n=16`): Pass@1 **`18.8%`** (`3/16`), Zero-Fallback **`37.5%`** (`6/16`), VQA **`73.3%`** (`11/15`), PRISM **`25`** (`100%` of all violations)
+- **Blind Rubric Averages (1–5, `N=10`):** TEB **`3.30`** (`Acc 3.00 / Depth 3.10 / Flow 3.90 / Vis 3.80 / Layout 2.70`), EduVis **`3.05`** (`Clarity 2.90 / Scaffolding 3.20`), Curriculum **`3.50`** (`Align 3.70 / Grade 3.80 / Visual Ped 3.00`)
+- **Element Layout Split:** Axes-heavy (`#1,#2,#3,#6,#7,#8`) **`3.50`** vs. Non-axes (`#4,#5,#9,#10`) **`1.50`**
 
-- **Videos Executed:** `5/5` (`15/15` scenes passed) | **Duration range:** `25.67s`–`32.33s`
-- **Scene Pass@1:** **`46.7%`** (`7/15`; up from `37.1%` in v3)
-- **Scene Zero-Fallback Rate:** **`60.0%`** (`9/15`; up from `48.6%` in v3)
-- **Scene Visual QA Pass Rate:** **`85.7%`** (`12/14` evaluated; `1` transport skip returned `passed=None` cleanly without triggering repair; up from `65.7%` in v3)
-- **PRISM Totals (15 scenes):** Overlap=`2`, Out-of-Bounds=`2`, Leakage=`4`, Occlusion=`0`, Shape-Overlap=`6` (`14` total across `5` videos; `0` on `axes_plot`, `14` on non-axes)
-- **`axes_plot` vs. Raw Non-Axes Split:**
-  - `axes_plot` (`n=8`): Pass@1 **`87.5%`** (`7/8`), Zero-Fallback **`100%`** (`8/8`), VQA **`100%`** (`8/8`), PRISM **`0`**
-  - Non-axes (`n=7`): Pass@1 **`0.0%`** (`0/7`), Zero-Fallback **`14.3%`** (`1/7`), VQA **`66.7%`** (`4/6`), PRISM **`14`** (`2/2/4/0/6`)
-- **Blind Rubric Averages (1–5, `N=5`):** TEB **`3.12`** (`Acc 2.60 / Depth 2.80 / Flow 4.00 / Vis 3.80 / Layout 2.40`), EduVis **`3.00`** (`Clarity 3.00 / Scaffolding 3.00`), Curriculum **`3.47`** (`Align 3.60 / Grade 3.80 / Visual Ped 3.00`)
-- **Element Layout Split:** Axes-heavy (`#3, #8`) **`3.50`** vs. Non-axes (`#4, #10`) **`1.50`**
+| # | Subject / Grade | Topic | Scenes (Axes / Non) | Pass@1 | ZFB | VQA | PRISM (O/B/L/Occ/Shp) | Planner Used | Wall (Plan / Render) | TEB | EduVis | Layout | Curr |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | math g9 | Factor quadratic trinomial | 3 (`1` / `2`) | 3/3 | 3/3 | 3/3 | 0/0/0/0/0 | `gemini-helium` | 127.6s (49.9s / 75.0s) | 4.80 | 4.00 | 5 | 5.00 |
+| 2 | math g11 | Sinusoidal wave transforms | 4 (`3` / `1`) | 3/4 | 4/4 | 4/4 | 0/0/0/0/0 | `gemini-helium` | 223.6s (63.1s / 159.2s) | 4.80 | 4.50 | 4 | 4.67 |
+| 3 | math g12 | Area between two curves | 3 (`3` / `0`) | 2/3 | 3/3 | 3/3 | 0/0/0/0/0 | `gemini-3.8-flash` | 183.6s (122.2s / 60.1s) | 4.00 | 4.00 | 3 | 4.00 |
+| 4 | physics g12 | Young's double-slit | 3 (`0` / `3`) | 0/3 | 0/3 | 2/3 | 2/2/3/0/3 | `gemini-3.8-flash` | 204.2s (124.8s / 78.7s) | 3.20 | 3.00 | 2 | 3.67 |
+| 5 | biology g11 | DNA transcription/translation | 3 (`0` / `3`) | 0/3 | 0/3 | 1/3 | 1/0/4/0/5 | `gemini-3.8-flash` | 457.5s (271.5s / 184.7s) | 1.80 | 1.50 | 1 | 2.00 |
+| 6 | math g11 | Normal distribution (68-95-99.7) | 3 (`3` / `0`) | 2/3 | 3/3 | 3/3 | 0/0/0/0/0 | `gemini-3.5-flash-lite` | 396.9s (295.7s / 99.9s) | 3.40 | 3.00 | 3 | 3.33 |
+| 7 | math g10 | Ellipse conics | 3 (`1` / `2`) | 1/3 | 2/3 | 2/2 | 0/0/0/0/1 | `gemini-3.5-flash-lite` | 124.6s (18.5s / 105.5s) | 2.80 | 3.00 | 2 | 3.67 |
+| 8 | chemistry g10 | Acid-base titration | 3 (`3` / `0`) | 3/3 | 3/3 | 3/3 | 0/0/0/0/0 | `gemini-3.8-flash` | 217.1s (174.9s / 41.5s) | 3.40 | 3.00 | 4 | 3.33 |
+| 9 | physics g12 | Statics and torque | 3 (`0` / `3`) | 1/3 | 2/3 | 3/3 | 0/0/1/0/0 | `gemini-3.8-flash` | 215.1s (88.1s / 125.8s) | 2.60 | 2.50 | 2 | 2.67 |
+| 10 | biology g11 | Neuron action potential | 3 (`1` / `2`) | 1/3 | 1/3 | 2/3 | 0/0/1/0/2 | `gemini-3.5-flash-lite` | 63.3s (6.9s / 55.7s) | 2.20 | 2.00 | 1 | 2.67 |
 
-| # | Subject / Grade | Archetypes (S1 / S2 / S3) | Pass@1 | ZFB | VQA | PRISM (O/B/L/Occ/Shp) | Planner Used | Wall (Plan / Render) | TEB | EduVis | Layout | Curr |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 3 | math g12 | `axes` / `axes` / `axes` | 2/3 | 3/3 | 3/3 | 0/0/0/0/0 | `gemini-3.8-flash` | 183.6s (122.2s / 60.1s) | 4.00 | 4.00 | 3 | 4.00 |
-| 4 | physics g12 | `geom` / `geom` / `2panel` | 0/3 | 0/3 | 2/3 | 2/2/3/0/3 | `gemini-3.8-flash` | 204.2s (124.8s / 78.7s) | 3.20 | 3.00 | 2 | 3.67 |
-| 7 | math g10 | `geom` / `geom` / `axes` | 1/3 | 2/3 | 2/2 | 0/0/0/0/1 | `gemini-3.5-flash-lite` | 124.6s (18.5s / 105.5s) | 2.80 | 3.00 | 2 | 3.67 |
-| 8 | chemistry g10 | `axes` / `axes` / `axes` | 3/3 | 3/3 | 3/3 | 0/0/0/0/0 | `gemini-3.8-flash` | 217.1s (174.9s / 41.5s) | 3.40 | 3.00 | 4 | 3.33 |
-| 10 | biology g11 | `geom` / `part` / `axes` | 1/3 | 1/3 | 2/3 | 0/0/1/0/2 | `gemini-3.5-flash-lite` | 63.3s (6.9s / 55.7s) | 2.20 | 2.00 | 1 | 2.67 |
+## 3. Matched v3 (`0936c9f`) to v4 (`b51061e`) Deltas (`N=9`, `#3` Failed in v3)
 
-## 3. Matched v3 (`0936c9f`) to v4 (`b51061e`) Deltas (`N=4`, `#3` Failed in v3)
+| # | Subject / Grade | v4 Planner | TEB (v3 → v4) | EduVis (v3 → v4) | Layout (v3 → v4) | Curr (v3 → v4) |
+|---|---|---|---|---|---|---|
+| 1 | math g9 | `gemini-helium` | `4.60 → 4.80` (`+0.20`) | `4.67 → 4.00` (`-0.67`) | `4 → 5` (`+1`) | `5.00 → 5.00` (`+0.00`) |
+| 2 | math g11 | `gemini-helium` | `4.60 → 4.80` (`+0.20`) | `4.67 → 4.50` (`-0.17`) | `3 → 4` (`+1`) | `5.00 → 4.67` (`-0.33`) |
+| 4 | physics g12 | `gemini-3.8-flash` | `3.20 → 3.20` (`+0.00`) | `3.33 → 3.00` (`-0.33`) | `1 → 2` (`+1`) | `3.67 → 3.67` (`+0.00`) |
+| 5 | biology g11 | `gemini-3.8-flash` | `4.20 → 1.80` (`-2.40`) | `4.00 → 1.50` (`-2.50`) | `2 → 1` (`-1`) | `4.67 → 2.00` (`-2.67`) |
+| 6 | math g11 | `gemini-3.5-flash-lite` | `4.00 → 3.40` (`-0.60`) | `4.00 → 3.00` (`-1.00`) | `5 → 3` (`-2`) | `4.00 → 3.33` (`-0.67`) |
+| 7 | math g10 | `gemini-3.5-flash-lite` | `3.40 → 2.80` (`-0.60`) | `3.33 → 3.00` (`-0.33`) | `3 → 2` (`-1`) | `3.67 → 3.67` (`+0.00`) |
+| 8 | chemistry g10 | `gemini-3.8-flash` | `3.60 → 3.40` (`-0.20`) | `4.00 → 3.00` (`-1.00`) | `4 → 4` (`+0`) | `3.67 → 3.33` (`-0.34`) |
+| 9 | physics g12 | `gemini-3.8-flash` | `2.60 → 2.60` (`+0.00`) | `2.67 → 2.50` (`-0.17`) | `1 → 2` (`+1`) | `3.00 → 2.67` (`-0.33`) |
+| 10 | biology g11 | `gemini-3.5-flash-lite` | `2.60 → 2.20` (`-0.40`) | `2.67 → 2.00` (`-0.67`) | `1 → 1` (`+0`) | `3.33 → 2.67` (`-0.66`) |
+| **Mean (9)** | All matched | mixed (`2/5/3`) | **`3.64 → 3.22`** (`-0.42`) | **`3.70 → 2.94`** (`-0.76`) | **`2.67 → 2.67`** (`+0.00`) | **`4.00 → 3.45`** (`-0.56`) |
 
-| # | Topic | TEB (v3 → v4) | EduVis (v3 → v4) | Layout (v3 → v4) | Curr (v3 → v4) |
-|---|---|---|---|---|---|
-| 4 | Double-slit g12 | `3.20 → 3.20` (`+0.00`) | `3.33 → 3.00` (`-0.33`) | `1 → 2` (`+1`) | `3.67 → 3.67` (`+0.00`) |
-| 7 | Ellipse conics g10 | `3.40 → 2.80` (`-0.60`) | `3.33 → 3.00` (`-0.33`) | `3 → 2` (`-1`) | `3.67 → 3.67` (`+0.00`) |
-| 8 | Acid-base titration g10 | `3.60 → 3.40` (`-0.20`) | `4.00 → 3.00` (`-1.00`) | `4 → 4` (`+0`) | `3.67 → 3.33` (`-0.34`) |
-| 10 | Neuron action potential g11 | `2.60 → 2.20` (`-0.40`) | `2.67 → 2.00` (`-0.67`) | `1 → 1` (`+0`) | `3.33 → 2.67` (`-0.66`) |
-| **Mean (4)** | Matched topics | **`3.20 → 2.90`** (`-0.30`) | **`3.33 → 2.75`** (`-0.58`) | **`2.25 → 2.25`** (`+0.00`) | **`3.58 → 3.33`** (`-0.25`) |
+## 4. Planner Stratification (`gemini-helium` vs. Fallback Tiers)
 
-## 4. Routing Confound, Direct Visual Audit, and Verify Pass
+`gemini-4-hydrogen` returned `HTTP 503` on every attempt across both passes. `gemini-helium` stayed healthy only for `#1` and `#2` (`2/10`), then hit `503` cooldowns (`600s`) for the remaining `8/10` videos (versus `14/15` planned on `gemini-helium` in v3).
 
-- **Confound (API `503` cooldowns):** `gemini-4-hydrogen` and `gemini-helium` both returned `HTTP 503` during the batch and entered the `600s` cooldown. Stage A planned `3/5` videos on `gemini-3.8-flash` (`122.2s`–`174.9s`) and `2/5` on `gemini-3.5-flash-lite` (`6.9s`–`18.5s`), vs. `14/15` on `gemini-helium` in v3. Attempt-3 `gemini-helium` escalation was skipped to `gemini-3.5-flash-lite` on cooldown. Note that `gemini-3.8-flash` planning accounted for `61%`–`81%` of total wall-clock on `#3`, `#4`, and `#8`.
-- **Direct visual audit (`read_file` on all 5 sheets):**
-  - `#3` Area between curves: crisp shaded integral, strip, and leader line; minor stray `\` in S1 box, crowded `(0,0)`/`ΔA Strip` in S2, floating `Enclosed Area` tick in S3.
-  - `#4` Double-slit: S1 yellow `Coherent Waves Interfere` box crashes across the subtitle caption; S2 `S1` label clips the `d` brace; S3 intensity wave overflows left of the y-axis.
-  - `#7` Ellipse: clean closed parametric ellipse in S1–S3; S1 overlaps `y` label and vertices; S2 shows a detached green dot with broken dashed line.
-  - `#8` Titration: clean 3-scene `axes_plot` progression; S1 has nonlinear y-ticks and a floating half-equivalence dot below the curve; S2 has a non-monotonic kink; S3 repeats the buffer equation on the excess-base plateau.
-  - `#10` Neuron: S1 crashes the `Resting Potential / -70mV` box across the membrane bar and leaks `-70mV` past its edge; S2 crushes `Na+ Influx` onto the membrane border; S3 `axes_plot` shows a clipping discontinuity gap around `x≈2.5–3.5`.
-- **PR-05 verify pass (`v4_v2_check`, fixture seed):** Completed cleanly (`JOB_ID=14fcdfe11471`, `3` scenes, `36.67s`, `['particle_motion', 'two_panel_comparison', 'axes_plot']`), `control-kindus status` reported `runs: []`, and full pytest at `b51061e` passed (`130 passed, 1 warning in 166.83s`).
-- **PR-01 to PR-04 targeted gate summary:** PR-01 `0/5` false VQA rejects on `axes_plot` (`5/5` pass vs. `10/24` baseline); PR-02 `1.994 ms` median validation latency (`<50 ms` gate) and `7/7` skeletons; PR-03 `0.67` avg repairs/scene (`<=1.0` gate) and `256.5s` median wall-clock (`>180s` gate, planning-bound); PR-04 `7/7` Manim-guarded `test_scene_compiler.py` fixtures (`0` violations) and `6/6` `vqa=True` / `0` fallbacks on live `v4_pr04` (`ellipse` + `titration`).
+| Planner Actually Used | Videos (`n`) | TEB Avg | EduVis Avg | Layout Avg | Curr Avg | Pass@1 | PRISM Total |
+|---|---|---|---|---|---|---|---|
+| `gemini-helium` | `2` (`#1, #2`) | **`4.80`** | **`4.25`** | **`4.50`** | **`4.83`** | **`6/7`** (`85.7%`) | **`0`** |
+| `gemini-3.8-flash` | `5` (`#3,#4,#5,#8,#9`) | `3.00` | `2.80` | `2.40` | `3.13` | `6/15` (`40.0%`) | `21` |
+| `gemini-3.5-flash-lite` | `3` (`#6,#7,#10`) | `2.80` | `2.67` | `2.00` | `3.22` | `4/9` (`44.4%`) | `4` |
+
+Note the topic-mix confound: `#1` and `#2` are simpler math topics (`4` of `7` scenes were `axes_plot`), while `#4`, `#5`, and `#9` were `0`-axes diagram topics. Even with that confound, `#1` (`4.60 → 4.80` TEB, `4 → 5` Layout) and `#2` (`4.60 → 4.80` TEB, `3 → 4` Layout) both **beat v3** when `gemini-helium` was available, whereas `#6` (pure `axes_plot` math) dropped (`4.00 → 3.40` TEB, `5 → 3` Layout) when downgraded to `gemini-3.5-flash-lite`.
+
+## 5. Key Visual Observations (Direct `read_file` Audit, All 10 Sheets)
+
+- **Best overall:** `#1` Factoring (`3/3` Pass@1, `0` PRISM, AC X-diagram + grouping + separated `-1` / `-2/3` roots), `#2` Sinusoidal (`4/4` ZFB, `0` PRISM, amplitude/period/phase-shift overlays), and `#3` Area between curves (`3/3` ZFB, `0` PRISM, recovered v3 execution crash).
+- **Clean axes, weak data details:** `#6` Normal distribution (`±1σ`/`±2σ` dots floating off curve as standalone `points`; `68%`/`99.7%` omitted), `#8` Titration (nonlinear y-ticks, floating half-equiv dot, S2 kink, repeated buffer box).
+- **Improved vs. v3 but still flawed:** `#9` Torque (`PRISM 7 → 1`, `Layout 1 → 2`, though S1 attaches `F=20 N` in empty space and S3 draws `r1=3 m` and `r2=2 m` equal), `#4` Double-slit (`Layout 1 → 2`, though S1 box crashes onto subtitle caption and S3 wave overflows y-axis), `#7` Ellipse (closed parametric ellipses work, but S1/S2 raw geometry overlaps labels).
+- **Worst regressions / collisions:** `#5` DNA (`PRISM 10`, `Layout 2 → 1`, `TEB 4.20 → 1.80`: RNA Pol and mRNA strip smash directly over anticodons and `Large Subunit`) and `#10` Neuron (`PRISM 3`, `Layout 1`: `Resting Potential / -70mV` box hits membrane bar, `Na+ Influx` crushed inside channel box, S3 action-potential clipping gap).
+
+## 6. Recommendation
+
+Two clear conclusions hold together across all `10` videos (`31` scenes):
+
+1. **Deterministic `axes_plot` works (`13/15` Pass@1, `15/15` VQA, `0` PRISM).** Keep `scene_compiler.py` intact and add a small guardrail nudging the planner to use `points_on_curve` for curve-bound dots (`#6`, `#8`).
+2. **Freehand non-axes Manim remains structurally fragile (`3/16` Pass@1, `25/25` PRISM violations), even though `gemini-helium` availability clearly confounded the subjective mean.** For the cleanest decision, either run the 1-day 3-topic HTML/CSS/KaTeX/SVG prototype bakeoff (`Double-slit`, `Titration`, `Torque`) now per the triggered kill switch, or keep a single `axes_plot` + HTML/CSS/SVG hybrid in view while treating `gemini-helium` `503` instability as a real production constraint.
 
 Full Harness v3 report (`0936c9f`) remains preserved in git history (`git show b51061e:BENCHMARK_REPORT.md`).
