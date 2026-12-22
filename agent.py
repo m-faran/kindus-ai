@@ -35,11 +35,12 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "default_model": "gemini-3.5-flash-lite",
-        "default_planner_model": "gemini-4-hydrogen",
-        "default_planner_fallback_model": "gemini-helium",
+        "default_planner_model": "gemini-helium",
+        "default_planner_fallback_model": "gemini-4-hydrogen",
         "default_planner_tertiary_model": "gemini-3.8-flash",
         "default_repair_model": "gemini-3.5-flash-lite",
         "default_repair_escalation_model": "gemini-helium",
+        "default_repair_escalation_fallback_model": "gemini-4-hydrogen",
         "key_env": "GEMINI_API_KEY",
     },
 }
@@ -62,6 +63,7 @@ STRICT RULES (NON-NEGOTIABLE):
    - NEVER add vectors to a Mobject directly (e.g., `dot + RIGHT` raises `NotImplementedError`); always use `dot.get_center() + RIGHT` or `.next_to(dot, RIGHT)`.
    - Use `Rotate(mobject, angle=..., about_point=...)` instead of `mobject.animate.rotate(...)` for swinging/pivoting motion.
    - Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
+   - NEVER use `TRANSPARENT` (undefined in Manim CE); use `fill_opacity=0` or `stroke_opacity=0` instead.
 5. FRAME BOUNDARIES, DETERMINISTIC LAYOUT BUILDERS & 3-ZONE CONTRACT:
    - Prefer `manim_layout` builders (`make_title`, `CaptionManager`, `make_card`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`) instead of guessing raw `[x, y, 0]` coordinates.
    - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]` (a 0.4-unit safety cushion inside the outer screen limits).
@@ -132,7 +134,7 @@ Rules:
 - Keep `x_range` `[x_min, x_max, step]` and `y_range` `[y_min, y_max, step]` tight around the key curves and points so every listed point lies inside the range.
 - List clean key integers in `x_ticks` and `y_ticks` (<= 6 ticks per axis).
 - Prefer `points_on_curve` (`curve_index`, `x`) for dots lying on an explicit `y = f(x)` curve so `y = f(x)` is computed automatically; use standalone `points` (`x`, `y`) only for foci, intercepts, or parametric points.
-- Use `shaded_regions` (list, up to 6) for vertical under/between-curve bands (`curve_index`, optional `other_curve_index`, `x_min`, `x_max`) and horizontal y-interval bands (`orientation: "horizontal"`, `y_min`, `y_max`).
+- Use `shaded_regions` (list, up to 6) for vertical under/between-curve bands (`curve_index`, optional `other_curve_index`, `x_min`, `x_max`) and horizontal y-interval bands (`orientation: "horizontal"`, `y_min`, `y_max` with strictly `y_min < y_max`, e.g., `-70` to `-55`). Draw flat horizontal reference lines as constant `curves` (e.g., `expr: "-55"`), never as zero-height shaded bands.
 - Include optional concise Unicode `equation_box` and 1 to 2 student-friendly `captions` (each <= 65 chars).
 - Use allowed Manim colors: `"BLUE"`, `"YELLOW"`, `"ORANGE"`, `"GREEN"`, `"RED"`, `"TEAL"`, `"PURPLE"`, `"GOLD"`, `"WHITE"`, `"GRAY_B"`.
 
@@ -227,19 +229,21 @@ class LLMConfig(BaseModel):
     planner_tertiary_model: str | None = None
     repair_model: str | None = None
     repair_escalation_model: str | None = None
+    repair_escalation_fallback_model: str | None = None
 
 
 DEFAULT_PLANNER_PRIMARY_TIMEOUT = 600.0
 DEFAULT_PLANNER_FALLBACK_TIMEOUT = 600.0
+DEFAULT_REPAIR_ESCALATION_TIMEOUT = 180.0
 DEFAULT_CODER_TIMEOUT = 45.0
-DEFAULT_MODEL_COOLDOWN_SECONDS = 600.0
+DEFAULT_MODEL_COOLDOWN_SECONDS = 60.0
 
-_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
-_MODEL_FAILURE_STREAK: dict[str, int] = {}
+_MODEL_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
+_MODEL_FAILURE_STREAK: dict[tuple[str, str], int] = {}
 
 
 def reset_model_cooldowns() -> None:
-    """Clear in-process per-model circuit breaker cooldown and failure streak state."""
+    """Clear in-process per-role model circuit breaker cooldown and failure streak state."""
     _MODEL_COOLDOWN_UNTIL.clear()
     _MODEL_FAILURE_STREAK.clear()
 
@@ -253,6 +257,18 @@ def _parse_timeout_env(var_name: str, default: float) -> float:
         return val if val > 0 else default
     except ValueError:
         return default
+
+
+def _resolve_tier_timeout(role_label: str, idx: int, is_last: bool) -> float:
+    if is_last:
+        return _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
+    if role_label == "Planner" and idx == 0:
+        return _parse_timeout_env("PLANNER_PRIMARY_TIMEOUT", DEFAULT_PLANNER_PRIMARY_TIMEOUT)
+    if role_label == "Planner":
+        return _parse_timeout_env("PLANNER_FALLBACK_TIMEOUT", DEFAULT_PLANNER_FALLBACK_TIMEOUT)
+    if role_label in ("Repair", "Replan"):
+        return _parse_timeout_env("REPAIR_ESCALATION_TIMEOUT", DEFAULT_REPAIR_ESCALATION_TIMEOUT)
+    return _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
 
 
 def resolve_llm_config(
@@ -270,6 +286,7 @@ def resolve_llm_config(
     explicit_planner_tertiary = os.getenv("PLANNER_TERTIARY_MODEL", "").strip()
     explicit_repair_model = os.getenv("REPAIR_MODEL", "").strip()
     explicit_repair_escalation = os.getenv("REPAIR_ESCALATION_MODEL", "").strip()
+    explicit_repair_escalation_fallback = os.getenv("REPAIR_ESCALATION_FALLBACK_MODEL", "").strip()
 
     if provider is None and explicit_base_url:
         if not explicit_api_key:
@@ -288,6 +305,7 @@ def resolve_llm_config(
             planner_tertiary_model=explicit_planner_tertiary or None,
             repair_model=explicit_repair_model or resolved_model,
             repair_escalation_model=explicit_repair_escalation or None,
+            repair_escalation_fallback_model=explicit_repair_escalation_fallback or None,
         )
 
     chosen_provider = (provider or os.getenv("LLM_PROVIDER", "groq")).strip().lower()
@@ -328,6 +346,10 @@ def resolve_llm_config(
         explicit_repair_escalation
         or (None if model else preset.get("default_repair_escalation_model"))
     )
+    resolved_repair_escalation_fallback = (
+        explicit_repair_escalation_fallback
+        or (None if model else preset.get("default_repair_escalation_fallback_model"))
+    )
     return LLMConfig(
         provider=chosen_provider,
         base_url=preset["base_url"],
@@ -338,6 +360,7 @@ def resolve_llm_config(
         planner_tertiary_model=resolved_planner_tertiary,
         repair_model=resolved_repair,
         repair_escalation_model=resolved_repair_escalation,
+        repair_escalation_fallback_model=resolved_repair_escalation_fallback,
     )
 
 
@@ -688,7 +711,8 @@ class ManimAgent:
 
         for idx, candidate in enumerate(chain):
             is_last = idx == len(chain) - 1
-            if not is_last and _MODEL_COOLDOWN_UNTIL.get(candidate, 0.0) > time.monotonic():
+            cooldown_key = (role_label, candidate)
+            if not is_last and _MODEL_COOLDOWN_UNTIL.get(cooldown_key, 0.0) > time.monotonic():
                 logger.warning(
                     "%s model '%s' is in cooldown; skipping immediately to '%s'.",
                     role_label,
@@ -697,22 +721,8 @@ class ManimAgent:
                 )
                 continue
 
-            if is_last:
-                tier_timeout = _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
-                tier_retries = 5
-            elif role_label == "Planner" and idx == 0:
-                tier_timeout = _parse_timeout_env(
-                    "PLANNER_PRIMARY_TIMEOUT", DEFAULT_PLANNER_PRIMARY_TIMEOUT
-                )
-                tier_retries = 1
-            elif role_label == "Planner":
-                tier_timeout = _parse_timeout_env(
-                    "PLANNER_FALLBACK_TIMEOUT", DEFAULT_PLANNER_FALLBACK_TIMEOUT
-                )
-                tier_retries = 1
-            else:
-                tier_timeout = _parse_timeout_env("CODER_TIMEOUT", DEFAULT_CODER_TIMEOUT)
-                tier_retries = 1
+            tier_timeout = _resolve_tier_timeout(role_label, idx, is_last)
+            tier_retries = 5 if is_last else 1
 
             try:
                 result = self._complete(
@@ -724,8 +734,8 @@ class ManimAgent:
                     model_override=candidate,
                     timeout_override=tier_timeout,
                 )
-                _MODEL_FAILURE_STREAK.pop(candidate, None)
-                _MODEL_COOLDOWN_UNTIL.pop(candidate, None)
+                _MODEL_FAILURE_STREAK.pop(cooldown_key, None)
+                _MODEL_COOLDOWN_UNTIL.pop(cooldown_key, None)
                 return result
             except (RateLimitError, APITimeoutError, NotFoundError, APIStatusError) as exc:
                 if is_last:
@@ -736,17 +746,17 @@ class ManimAgent:
                 if isinstance(exc, RateLimitError) or (
                     isinstance(exc, APIStatusError) and exc.status_code == 429
                 ):
-                    _MODEL_COOLDOWN_UNTIL[candidate] = (
+                    _MODEL_COOLDOWN_UNTIL[cooldown_key] = (
                         time.monotonic() + DEFAULT_MODEL_COOLDOWN_SECONDS
                     )
-                    _MODEL_FAILURE_STREAK[candidate] = 0
+                    _MODEL_FAILURE_STREAK[cooldown_key] = 0
                 elif isinstance(exc, APITimeoutError) or (
                     isinstance(exc, APIStatusError) and exc.status_code >= 500
                 ):
-                    streak = _MODEL_FAILURE_STREAK.get(candidate, 0) + 1
-                    _MODEL_FAILURE_STREAK[candidate] = streak
+                    streak = _MODEL_FAILURE_STREAK.get(cooldown_key, 0) + 1
+                    _MODEL_FAILURE_STREAK[cooldown_key] = streak
                     if streak >= 2:
-                        _MODEL_COOLDOWN_UNTIL[candidate] = (
+                        _MODEL_COOLDOWN_UNTIL[cooldown_key] = (
                             time.monotonic() + DEFAULT_MODEL_COOLDOWN_SECONDS
                         )
 
@@ -934,9 +944,12 @@ class ManimAgent:
         )
         user_prompt = "\n\n".join(sections)
 
-        if attempt >= 3 and self.config.repair_escalation_model:
+        if attempt >= 3 and (
+            self.config.repair_escalation_model or self.config.repair_escalation_fallback_model
+        ):
             candidates = [
                 self.config.repair_escalation_model,
+                self.config.repair_escalation_fallback_model,
                 self.config.repair_model,
                 self.config.model,
             ]
@@ -987,6 +1000,7 @@ class ManimAgent:
 
         candidates = [
             self.config.repair_escalation_model,
+            self.config.repair_escalation_fallback_model,
             self.config.planner_fallback_model,
             self.config.model,
         ]

@@ -1,48 +1,72 @@
-  Do not execute WEB_RENDERER_PIVOT_PLAN.md as written. Direct checks against this host, the codebase, and v3 telemetry refute six premises baked into the plan.
+  Do not execute plans/WEB_RENDERER_PIVOT_PLAN.md as written. Live tests against v4 telemetry, video_stitcher.py, /usr/bin/ffmpeg, and /home/faran/.local/bin/chromium refute its core
+  premise and expose six concrete defects.
 
-  Your goal is to stress-test WEB_RENDERER_PIVOT_PLAN.md before spending engineering effort on a flawed pivot. No files changed in this critique.
-  The overarching premise the plan repeats. Like versions 1 through 4 before it, WEB_RENDERER_PIVOT_PLAN.md assumes building a large custom rendering engine, custom helper DSL, and
-  automated bounding-box guard around the same Stage A prose to Stage B code handoff will fix video quality before isolating which variable actually drives the failures.
+  Your goal was to stress-test the updated plans/WEB_RENDERER_PIVOT_PLAN.md with Attack the Premise and check what carries over from plans/WEB_RENDERER_PIVOT_ATTACKED.md. No files changed
+  during this audit (measured by git status -sb).
 
-  1. PR-01's RAG fix proposes two rules that already exist in code. PR-01 says to cap format_curriculum_context to 3 chunks and tell Stage A to stay within 3 to 4 visual elements.
-  Measured in main.py:82, db.py:324, and agent.py:130, Kindus already retrieves top_k = 3 and already tells Stage A to default to 3 scenes and 4 labeled visual elements. Even with both
-  rules live, v3 RAG-ON still generated 4-scene lessons on main_02, main_04, main_05, main_08, and main_09 and scored -0.25 on Element Layout. Repeating the same cap does nothing because
-  the real problem is injecting roughly 1,200 tokens of raw textbook paragraphs straight into plan_lesson without separating spoken narration facts from on-screen visual objects.
+  Four principles shaped this attack:
 
-  2. PR-05's bakeoff is confounded and sits behind three PRs of sunk cost. The plan asks you to build PR-02, PR-03, and PR-04 (thousands of lines of Playwright sharding, validators, DOM
-  guards, and plot compilers) before running a single head-to-head video comparison in PR-05. Worse, PR-05 rigs the comparison. renderer_backend="web" gets escalated Stage B models,
-  parametric curves, multi-branch plotting, PointOnCurve, horizontal bands, leader lines, and composable panels, while renderer_backend="manim" gets only PR-01 and stays stuck on gemini-
-  3.5-flash-lite and the old AxesPlotSpec. Changing model tier, plot schema, and renderer at the same time makes it impossible to know whether HTML and CSS won or whether a stronger coder
-  and better plot spec won.
+  • Guard the Context Window split the audit across two parallel read-only subagents (one for v4 data and codebase architecture, one for live Chromium, WAAPI, and FFmpeg probes) so raw
+  JSON and CDP traces stayed out of this thread.
+  • Attack the Premise forced writing down the plan's core premise and checking how v4's 31 scenes actually distributed across planner tiers and archetypes instead of assuming Manim
+  caused non-axes failures.
+  • Explain the Number exposed PR-00's N=2 non-axes sample size against a 2.0-point single-topic noise floor, the 44% blind spot rigging PR-04's 60% violation gate, the 5x RSS undercount
+  from /usr/bin/time -v, and Stage A's 88s to 296s latency breaking the 180s budget.
+  • Prove It Works ran real mixed-FPS FFmpeg concatenation, real Chromium CDP 240-frame capture, real WAAPI and getBBox() tests, and /proc/<pid>/status RSS sums on this host instead of
+  trusting the plan's text.
 
-  3. PR-04's Stage B escalation math breaks PR-06's 180-second latency gate. Measured in BENCHMARK_REPORT.md:70-76, gemini-3.8-flash took 108.41s for one call (1 of 2 ok) and gemini-
-  helium took 25.24s median (38.09s max). PR-04 lists gemini-3.8-flash ahead of gemini-helium even though gemini-3.8-flash is 4.3x slower and failed half its v3 calls. Running 4 scenes of
-  raw generation plus repair on gemini-helium or gemini-3.8-flash burns 120s to 300s+ in LLM wait time alone before Chromium rendering or TTS, breaking PR-06's 180-second limit and
-  turning PR-05's 38-video batch (~130+ scenes) into a multi-hour quota risk.
+  The core premise of plans/WEB_RENDERER_PIVOT_PLAN.md is that Manim cannot render non-axes layouts cleanly, so moving freehand non-axes codegen to HTML, CSS Grid, KaTeX, and SVG will fix
+  the benchmark. Direct inspection of all 31 v4 scenes across .git/pstack/resume/d14195d6-57c4-4828-aa9f-2463aa5d3349/h4_part2_results.json,
+  .git/pstack/resume/d14195d6-57c4-4828-aa9f-2463aa5d3349/all10_combined.json, and BENCHMARK_REPORT.md contradicts that premise:
 
-  4. PR-03's Chromium memory budget overcommits this host and sneaks back a JS build chain. Measured via free -h, nproc, and /home/faran/.local/bin/chromium --version, this host has 15
-  GiB total RAM (10 GiB available right now), 12 CPU cores, and runs full Google Chrome for Testing 156.0.8078.4 via /usr/local/bin/chrome-launcher, not Chrome Headless Shell. Allowing
-  2.5 GB RSS across 4 worker tabs hits 10 GB for one lesson before Postgres, fastembed, Kokoro ONNX, FastAPI, or a second concurrent request. PR-03 also claims zero build step while
-  requiring npm TypeScript ESM packages (@remotion/paths and @remotion/layout-utils) bundled into web_renderer/assets/, and fitText measures plain canvas text rather than rendered KaTeX
-  math trees.
+  • Non-axes Manim passed 100% under gemini-helium. Topic #1 Factoring (Scene 1 geometric_diagram, Scene 2 process_flow) and Topic #2 Sinusoidal (Scene 4 two_panel_comparison) ran 3 of 3
+  non-axes scenes with 0 PRISM violations, 3 of 3 Zero-Fallback, 3 of 3 VQA, and Element Layout scores of 5 and 4, beating v3 (measured).
+  • Failure happened strictly after 503 cooldowns downgraded planning and repair. All 25 PRISM violations occurred on the 13 non-axes scenes planned by gemini-3.8-flash (#4, #5, #9) or
+  gemini-3.5-flash-lite (#7, #10) while Attempt-3 gemini-helium repair escalation was also cooled down, with 20 of 25 (80%) concentrated in just #4 Double-slit (10) and #5 DNA (10)
+  (measured). Even deterministic axes_plot topic #6 dropped from Layout 5 under v3 gemini-helium to Layout 3 under v4 flash-lite.
+  • Low-PRISM failures prove freehand SVG will not fix spatial semantics. Topic #7 Ellipse (1 PRISM) and Topic #9 Torque (1 PRISM, 3 of 3 VQA) had almost zero layout collisions yet still
+  scored Layout 2 because flash-lite placed arrows in empty space, detached a dashed line, and drew 3 m and 2 m lever arms at equal length (measured). axes_plot hit 86.7% Pass@1 and 0
+  PRISM in Manim because scene_compiler.py replaced freehand codegen with a typed JSON spec and deterministic compiler, whereas the pivot plan preserves Stage A prose (visual_instructions
+  in schemas.py:25) feeding freehand Stage B HTML and SVG codegen.
 
-  5. PR-03's dom_guard.py repeats the exact AABB blind spot that broke Manim's layout_guard.py. Inside <svg>, getBoundingClientRect() returns an axis-aligned bounding box. A diagonal
-  double-slit ray or curved torque arrow produces a giant rectangle spanning the diagram, so sibling overlap checks either reject clean labels inside plots or force you to exclude <svg>
-  paths and go blind to Bucket B (46.5% of visible defects). scrollWidth > clientWidth also reports zero overflow for SVG shapes clipped by a viewBox.
+  Six concrete runtime and methodological flaws also break the updated plan as written:
 
-  6. PR-03's window.renderFrame(frame, fps) ban discards LLMs' best web training data and recreates custom-API crashes. Seven of 21 v3 crashes came from flash-lite guessing keyword
-  arguments on Kindus's custom manim_layout.py helpers. Banning CSS @keyframes and forcing LLMs to write procedural window.renderFrame(frame, fps) math against custom runtime.js helpers
-  creates another unfamiliar DSL and invites JS runtime and NaN blank-frame bugs, when paused Web Animations API (element.getAnimations() with .pause() and .currentTime = tMs) or GSAP
-  .seek(t) gives deterministic frame stepping on standard syntax LLMs already know. PR-05 also bundles three separate projects (EduVisBench and TEB loaders, a TeachQuiz VLM-unlearning
-  pipeline, and a 38-video bakeoff) into one PR, while the entire plan preserves the Stage A prose to Stage B code telephone game that produced 4.0 m versus (2 m) contradictions on
-  main_09.
+  1. Hybrid stitching silently corrupts A/V sync in video_stitcher.py:127-146. PR-01 adds fps=24 to mux_scene_audio while leaving Manim at 15 fps and never updates stitch_videos, which
+  uses raw -f concat with no frame-rate normalization. Running stitch_videos's exact FFmpeg command on two 5.000s H.264 and AAC clips (15 fps tb=1/15360 and 24 fps tb=1/12288) exited 0
+  and passed probe_mp4, yet dropped 74 frames in 15 then 24 order (8.067s video versus 10.077s audio, -2.01s desync) and stretched 24 then 15 order to 12.417s (+2.34s desync with a 1.292s
+  frozen transition gap) (measured). Four of ten benchmark topics (#1, #2, #7, and #10) mix axes_plot and non-axes scenes, and hybrid mode still retains 3,567 lines of Manim code while
+  splicing Cairo Pango visuals next to Chromium KaTeX visuals inside one video.
+  2. PR-04's 60% violation-drop gate is rigged by a 44% blind spot. PR-02 excludes <svg><path> and <line> strokes from dom_guard.py, yet 11 of 25 (44%) of v4 PRISM defects are
+  shape_overlap between text and curves, lines, or borders (measured). PR-04 then grades violation reduction using dom_overflow_count, svg_text_overlap_count, katex_error_count, and
+  blank_frame_count, none of which measure shape_overlap.
+  3. WAAPI stepping and dom_guard.py fail on standard browser behavior. Live CDP probes in this host's Chromium proved five failures (measured): default animation-fill-mode: none
+  animations vanish from document.getAnimations() after finishing or seeking past their end so rewinding from dom_guard hold checks to t=0 fails; animation-delay with fill: forwards
+  flashes un-animated base styles before delay starts unless fill: both is enforced; SVG SMIL (<animate>, <animateTransform>) is ignored by document.getAnimations() and not banned in PR-
+  02; getBBox() ignores both SVG and CSS transforms (text translated to (500, 300) outside viewBox="0 0 400 200" still reported {x: 10, y: 6} and passed clipping checks) and counts
+  opacity: 0 text as collisions; and scrollWidth > clientWidth misses all negative left-edge clipping (left: -80px, translateX(-100px)).
+  4. Chromium binary, GL flag, throughput, and RSS claims on this host are wrong. /home/faran/.local/bin/chromium points to /usr/local/bin/chrome-launcher, which already execs chrome-
+  headless-shell with --no-sandbox (measured, refuting line 20 of the plan). --gl=swangle is not a valid Chromium flag and logs a SwiftShader deprecation error without --enable-unsafe-
+  swiftshader. Summing /proc/<pid>/status across all 7 to 8 Chromium processes gives 509 MiB (480p, 1 tab) to 625 MiB (480p, 2 tabs), well under 1.5 GiB, but PR-00's /usr/bin/time -v
+  check reported only 95.9 MiB (5x undercount). Raw Node CDP capture alone (before Playwright IPC, KaTeX load, or dom_guard) took 15.41s at 480p (1 tab), leaving only 4.6s under the 20s
+  gate, while 720p (20.82s) and explicit SwiftShader flags (21.22s) already exceeded 20s (measured).
+  5. PR-00 is underpowered and arm-asymmetric. Only #4 and #9 (both Physics) are non-axes while #8 Titration is 3 of 3 axes_plot, omitting the worst non-axes failures (#5 DNA with 10
+  PRISM and #10 Neuron with 3 PRISM and Layout 1). PR-00 pits the full v4 Manim stack (validator, PRISM guard, 3-attempt ledger, Helium escalation, replan, VQA) against a bare 150-line
+  web script, and gates on +1.0 Layout from n=1 trial even though #4 alone swung 2.0 Layout points (1 versus 3) across v3 runs in
+  .git/pstack/resume/d14195d6-57c4-4828-aa9f-2463aa5d3349/v3_blind_scores_unblinded.json.
+  6. The 180s latency gate and benchmark.py EduVis fix miss the real code. In v4, Stage A 503 fallback alone took 88s to 296s (7 of 10 videos took 183.6s to 457.5s), so swapping renderers
+  cannot satisfy PR-03 or PR-05's 180s gate (measured). Also benchmark.py:644 already aggregates judge.py's three-term eduvis_overall; only BENCHMARK_REPORT.md averaged two terms.
 
-  What to do instead before writing any pivot engine. First, land only the proven bug fixes (visual_qa.py steady sampling, VQA 503 separation, _compute_rank, benchmark.py EduVis
-  reporting, and a structured OpenStax fact extractor that feeds concise formulas and terms instead of 1,200 tokens of raw prose). Second, run a throwaway 1-day prototype on 3 hard topics
-  (Double-slit, Titration, and Torque) holding the Stage B model identical across both renderers (gemini-helium versus flash-lite tested explicitly, not 108s 3.8-flash), using a tiny
-  single-script 1-tab Playwright plus HTML, KaTeX, SVG, and paused WAAPI or GSAP runner with zero SceneRenderer refactor, zero plot compiler, and zero npm packages. Only write a full
-  multi-PR migration plan after those 3 controlled pairs prove on real MP4s and real host RAM that the web stack beats Manim when the model tier is held constant.
+  plans/WEB_RENDERER_PIVOT_ATTACKED.md remains directly useful because half of its six critiques survived the rewrite in new form. Points 1 (RAG caps) and 4 (npm build chain and RAM
+  ceiling) are fixed. Point 2 (confounded bakeoff) moved earlier to PR-00 but stayed N=2 and arm-asymmetric. Point 3 (3.8-flash latency) left Stage B but still breaks the 180s budget in
+  Stage A. Point 5 (SVG AABB blindness) turned into the 44% blind spot in PR-04's gate. Point 6 swapped renderFrame for WAAPI (which has fill: none and SMIL bugs) while leaving the Stage
+  A prose to Stage B freehand codegen handoff intact.
 
-  Principles that shaped this attack. Attack the Premise drove writing down the plan's shared premise and exposing six hidden assumptions before starting PR-01. Prove It Works pushed
-  testing top_k, STORYBOARD_SYSTEM_PROMPT, host RAM, /home/faran/.local/bin/chromium, and v3 model latencies directly instead of trusting the plan we just wrote. Explain the Number caught
-  the confounded three-variable bakeoff in PR-05 and showed how 108.41s gemini-3.8-flash calls and 4 x 2.5 GB Chromium workers break the plan's own perf gates.
+  Before building any web renderer or running PR-00, test the actual competing hypotheses directly with zero new rendering stack:
+
+  1. Run #4 Double-slit, #5 DNA, #9 Torque, and #10 Neuron on current v4 Manim (b51061e) once gemini-helium is healthy (or compare gemini-helium against flash-lite cleanly without hidden
+  503 downgrades) to measure how much of the non-axes collapse is pure planner and repair tier degradation.
+  2. Prototype one typed deterministic Manim compiler for process_flow (the archetype behind #5 DNA's 10 PRISM violations) to test whether typed specs plus deterministic compilation beat
+  freehand codegen on non-axes scenes just as scene_compiler.py did for axes_plot.
+  3. Only if healthy gemini-helium or typed Manim compilers still fail non-axes layouts, revise plans/WEB_RENDERER_PIVOT_PLAN.md to fix stitch_videos FPS normalization, test all 4 non-
+  axes failure topics (#4, #5, #9, #10) with matched guard arms, ban SVG SMIL and require fill: both, measure multi-process RSS from /proc, and judge both renderers solely on identical
+  blind visual rubrics.

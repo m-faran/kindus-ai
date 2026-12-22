@@ -11,10 +11,12 @@ from openai import APIStatusError, APITimeoutError, RateLimitError
 from pydantic import ValidationError
 
 from agent import (
+    DEFAULT_MODEL_COOLDOWN_SECONDS,
     LLMConfig,
     ManimAgent,
     build_scene_prompt,
     parse_first_json_object,
+    reset_model_cooldowns,
     resolve_llm_config,
     strip_code_fences,
 )
@@ -147,16 +149,20 @@ def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) 
         "PLANNER_TERTIARY_MODEL",
         "REPAIR_MODEL",
         "REPAIR_ESCALATION_MODEL",
+        "REPAIR_ESCALATION_FALLBACK_MODEL",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
+    assert DEFAULT_MODEL_COOLDOWN_SECONDS == 60.0
+
     cfg = resolve_llm_config(provider="gemini")
     assert cfg.model == "gemini-3.5-flash-lite"
-    assert cfg.planner_model == "gemini-4-hydrogen"
-    assert cfg.planner_fallback_model == "gemini-helium"
+    assert cfg.planner_model == "gemini-helium"
+    assert cfg.planner_fallback_model == "gemini-4-hydrogen"
     assert cfg.planner_tertiary_model == "gemini-3.8-flash"
     assert cfg.repair_model == "gemini-3.5-flash-lite"
     assert cfg.repair_escalation_model == "gemini-helium"
+    assert cfg.repair_escalation_fallback_model == "gemini-4-hydrogen"
 
     pinned = resolve_llm_config(provider="gemini", model="gemini-3.5-flash-lite")
     assert pinned.model == "gemini-3.5-flash-lite"
@@ -165,6 +171,11 @@ def test_gemini_preset_tiered_routing_defaults(monkeypatch: pytest.MonkeyPatch) 
     assert pinned.planner_tertiary_model is None
     assert pinned.repair_model == "gemini-3.5-flash-lite"
     assert pinned.repair_escalation_model is None
+    assert pinned.repair_escalation_fallback_model is None
+
+    monkeypatch.setenv("REPAIR_ESCALATION_FALLBACK_MODEL", "custom-repair-fallback")
+    overridden = resolve_llm_config(provider="gemini")
+    assert overridden.repair_escalation_fallback_model == "custom-repair-fallback"
 
 
 def test_planner_three_tier_fallback_and_repair_escalation() -> None:
@@ -365,6 +376,7 @@ def test_circuit_breaker_skips_429_immediately_and_503_after_two_strikes() -> No
 
 def test_storyboard_prompt_guardrails_and_compact_rag_fact_block() -> None:
     from agent import (
+        AXES_PLOT_SPEC_SYSTEM_PROMPT,
         REPAIR_SYSTEM_PROMPT,
         STORYBOARD_SYSTEM_PROMPT,
         SYSTEM_PROMPT,
@@ -377,6 +389,10 @@ def test_storyboard_prompt_guardrails_and_compact_rag_fact_block() -> None:
     assert "clean small integer worked examples" in STORYBOARD_SYSTEM_PROMPT
     assert "make_card" in REPAIR_SYSTEM_PROMPT
     assert "make_equation_box" in REPAIR_SYSTEM_PROMPT
+    assert "NEVER use `TRANSPARENT`" in SYSTEM_PROMPT
+    assert "fill_opacity=0" in SYSTEM_PROMPT
+    assert "y_min < y_max" in AXES_PLOT_SPEC_SYSTEM_PROMPT
+    assert "constant `curves`" in AXES_PLOT_SPEC_SYSTEM_PROMPT
     helper_sigs = format_helper_signatures()
     assert helper_sigs
     assert helper_sigs in SYSTEM_PROMPT
@@ -599,3 +615,166 @@ def test_generate_axes_plot_spec_uses_coder_model_and_recovers_on_retry() -> Non
     spec = ManimAgent(cfg, client=fake_client).generate_axes_plot_spec("Plot y = x + 1")
     assert models_seen == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
     assert spec.curves[0].expr == "x + 1"
+
+
+def test_repair_scene_code_escalation_timeouts_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REPAIR_ESCALATION_TIMEOUT", raising=False)
+    monkeypatch.delenv("CODER_TIMEOUT", raising=False)
+    observed_calls: list[tuple[str, float]] = []
+    fixed_code = "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): pass\n"
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            m = kwargs["model"]
+            observed_calls.append((m, kwargs["timeout"]))
+            if m in ("gemini-helium", "gemini-4-hydrogen"):
+                req = httpx.Request("POST", "https://example.invalid/chat/completions")
+                raise APITimeoutError(request=req)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=fixed_code))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        repair_model="gemini-3.5-flash-lite",
+        repair_escalation_model="gemini-helium",
+        repair_escalation_fallback_model="gemini-4-hydrogen",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+
+    agent.repair_scene_code("Parabola", "bad code", "syntax error", attempt=2)
+    assert observed_calls == [("gemini-3.5-flash-lite", 45.0)]
+
+    observed_calls.clear()
+    agent.repair_scene_code("Parabola", "bad code", "overlap error", attempt=3)
+    assert observed_calls == [
+        ("gemini-helium", 180.0),
+        ("gemini-4-hydrogen", 180.0),
+        ("gemini-3.5-flash-lite", 45.0),
+    ]
+
+    reset_model_cooldowns()
+    observed_calls.clear()
+    monkeypatch.setenv("REPAIR_ESCALATION_TIMEOUT", "240")
+    agent.repair_scene_code("Parabola", "bad code", "overlap error", attempt=3)
+    assert observed_calls == [
+        ("gemini-helium", 240.0),
+        ("gemini-4-hydrogen", 240.0),
+        ("gemini-3.5-flash-lite", 45.0),
+    ]
+
+
+def test_replan_scene_escalation_timeouts_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REPAIR_ESCALATION_TIMEOUT", raising=False)
+    monkeypatch.delenv("CODER_TIMEOUT", raising=False)
+    observed_calls: list[tuple[str, float]] = []
+    replanned_json = json.dumps(
+        {
+            "scene_number": 2,
+            "scene_title": "Simplified Torque",
+            "visual_archetype": "two_panel_comparison",
+            "visual_instructions": "Compare left and right torques cleanly.",
+            "caption_summary": "Balanced torque means zero rotation.",
+            "narration_script": "Balanced clockwise and counterclockwise torques keep the beam steady.",
+        }
+    )
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            m = kwargs["model"]
+            observed_calls.append((m, kwargs["timeout"]))
+            if m in ("gemini-helium", "gemini-4-hydrogen"):
+                req = httpx.Request("POST", "https://example.invalid/chat/completions")
+                raise APITimeoutError(request=req)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=replanned_json))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        planner_fallback_model=None,
+        repair_escalation_model="gemini-helium",
+        repair_escalation_fallback_model="gemini-4-hydrogen",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+    original = SceneSpec(**_sample_scene(2, "geometric_diagram"))
+
+    out = agent.replan_scene(
+        lesson_topic="Statics and torque equilibrium",
+        scene=original,
+        failure_summary="Attempt 1: overlap | Attempt 2: overlap | Attempt 3: overlap",
+    )
+    assert out.scene_number == 2
+    assert observed_calls == [
+        ("gemini-helium", 180.0),
+        ("gemini-4-hydrogen", 180.0),
+        ("gemini-3.5-flash-lite", 45.0),
+    ]
+
+
+def test_circuit_breaker_cooldown_is_role_isolated_and_expires_after_60s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("agent.time.monotonic", lambda: now[0])
+
+    plan_json = json.dumps(
+        {
+            "topic": "Torque Equilibrium",
+            "target_grade": "11",
+            "scenes": [_sample_scene(i, "process_flow") for i in range(1, 4)],
+        }
+    )
+    fixed_code = "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): pass\n"
+    models_seen: list[str] = []
+    fail_repair_helium = True
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            m = kwargs["model"]
+            models_seen.append(m)
+            is_repair = "Fix ONLY the reported error" in kwargs["messages"][1]["content"]
+            if is_repair and m == "gemini-helium" and fail_repair_helium:
+                req = httpx.Request("POST", "https://example.invalid/chat/completions")
+                raise APITimeoutError(request=req)
+            content = fixed_code if is_repair else plan_json
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-helium",
+        planner_fallback_model="gemini-4-hydrogen",
+        repair_model="gemini-3.5-flash-lite",
+        repair_escalation_model="gemini-helium",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+
+    agent.repair_scene_code("Torque", "bad code", "overlap", attempt=3)
+    assert models_seen == ["gemini-helium", "gemini-3.5-flash-lite"]
+
+    models_seen.clear()
+    agent.repair_scene_code("Torque", "bad code", "overlap", attempt=3)
+    assert models_seen == ["gemini-helium", "gemini-3.5-flash-lite"]
+
+    now[0] = 1059.0
+    models_seen.clear()
+    agent.repair_scene_code("Torque", "bad code", "overlap", attempt=3)
+    assert models_seen == ["gemini-3.5-flash-lite"]
+
+    models_seen.clear()
+    agent.plan_lesson("Torque Equilibrium")
+    assert models_seen == ["gemini-helium"]
+
+    now[0] = 1061.0
+    fail_repair_helium = False
+    models_seen.clear()
+    agent.repair_scene_code("Torque", "bad code", "overlap", attempt=3)
+    assert models_seen == ["gemini-helium"]
