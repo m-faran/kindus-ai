@@ -1,5 +1,3 @@
-"""LLM agent for generating and repairing no-LaTeX Manim Community scenes."""
-
 from __future__ import annotations
 
 import json
@@ -51,11 +49,11 @@ Output ONLY raw, valid Python code defining a Manim Scene subclass named `Genera
 Do NOT wrap your output in markdown code fences (no ```python or ```), and do NOT include any prose, explanations, or commentary outside the Python code.
 
 STRICT RULES (NON-NEGOTIABLE):
-1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `BulletedList`, `TexTemplate`, `DecimalNumber`, `Integer`, `Variable`, `Matrix`, `.add_coordinates()`, `.add_numbers()`, `include_numbers=True`, or `axes.get_graph_label(...)` (all of these invoke LaTeX).
-2. TEXT & UNICODE: Use `Text(...)` for ALL titles, equations, coordinate labels, captions, and axis labels. Format math, chemistry, and nuclear notation cleanly with Unicode symbols (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `√`, `π`, `θ`, `ω`, `Δ`, `α`, `β`, `γ`, `→`, `−`, `×`, `÷`, `≈`, `≤`, `≥`) — e.g., `Ca²⁺`, `Mg²⁺`, `Na⁺`, `R₂Ca`, `X* → X + γ`. NEVER write flat ASCII charges or nucleides like `Ca2+` or `A Z X*`.
+1. NO RAW LATEX CALLS: NEVER call `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `BulletedList`, `TexTemplate`, `DecimalNumber`, `Integer`, `Variable`, `Matrix`, `.add_coordinates()`, `.add_numbers()`, `include_numbers=True`, or `axes.get_graph_label(...)` directly. Always route typeset math and chemistry formulas through `make_math(r"...", color=..., font_size=36)` or `make_equation_box(r"...", color=...)` imported from `manim_layout`.
+2. TEXT & TYPESET MATH: Import and use `make_math(r"...", color=..., font_size=36)` and `make_equation_box(r"...", color=...)` from `manim_layout` for mathematical formulas, fractions (`\\frac`), roots (`\\sqrt`), integrals (`\\int`), sums, matrices, and chemistry/nuclear notation (`\\ce{...}`). Keep `Text(...)` for titles, captions, axis ticks, and plain English labels; when writing inline symbols inside `Text(...)`, use clean Unicode (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `√`, `π`, `θ`, `ω`, `Δ`, `α`, `β`, `γ`, `→`, `−`, `×`, `÷`, `≈`, `≤`, `≥`) — e.g., `Ca²⁺`, `Mg²⁺`, `Na⁺`, `R₂Ca`, `X* → X + γ`. NEVER write flat ASCII charges or nucleides like `Ca2+` or `A Z X*`.
 3. AXES & LABELS: When using `Axes(...)`, NEVER pass `include_numbers=True` and NEVER call `.add_coordinates()`. Explicitly set `axis_config={"include_numbers": False}`. Always pass explicit `Text(...)` objects to `axes.get_axis_labels(x_label=Text("x", font_size=22), y_label=Text("y", font_size=22))`.
 4. MODERN MANIM COMMUNITY API ONLY:
-   - Start with `from manim import *` and optionally import deterministic layout builders from `manim_layout` (`make_title`, `CaptionManager`, `make_card`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`). NEVER import `os`, `sys`, `subprocess`, etc.
+   - Start with `from manim import *` and optionally import deterministic layout builders from `manim_layout` (`make_title`, `CaptionManager`, `make_card`, `make_math`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`). NEVER import `os`, `sys`, `subprocess`, etc.
    - Subclass `Scene` (NEVER `GraphScene`).
    - Use `Create(...)` (NEVER `ShowCreation(...)`).
    - Use `axes.plot(...)` (NEVER `get_graph(...)`).
@@ -65,7 +63,7 @@ STRICT RULES (NON-NEGOTIABLE):
    - Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
    - NEVER use `TRANSPARENT` (undefined in Manim CE); use `fill_opacity=0` or `stroke_opacity=0` instead.
 5. FRAME BOUNDARIES, DETERMINISTIC LAYOUT BUILDERS & 3-ZONE CONTRACT:
-   - Prefer `manim_layout` builders (`make_title`, `CaptionManager`, `make_card`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`) instead of guessing raw `[x, y, 0]` coordinates.
+   - Prefer `manim_layout` builders (`make_title`, `CaptionManager`, `make_card`, `make_math`, `make_equation_box`, `layout_two_panels`, `layout_flow_row`, `layout_flow_column`, `layout_energy_stack`, `place_label_with_clearance`, `fit_to_stage`) instead of guessing raw `[x, y, 0]` coordinates.
    - Keep ALL mobjects strictly inside safe frame bounds: `x` in `[-6.2, 6.2]`, `y` in `[-3.4, 3.4]` (a 0.4-unit safety cushion inside the outer screen limits).
    - Use 3 strictly non-overlapping vertical zones:
      * Top Title Zone (`y` in `[2.9, 3.4]`): short title via `make_title(..., font_size=28)` or `font_size <= 30` (max width 10.2 so it stays clear of the UR scene badge).
@@ -95,7 +93,7 @@ Rules:
 - Simplify the visual staging to at most 3 clean labeled elements inside the center zone `y ∈ [-2.2, 2.5]`, `x ∈ [-6.2, 6.2]`.
 - Switch `visual_archetype` to a simpler valid archetype if the previous one caused repeated layout or API failures:
   `"axes_plot"`, `"two_panel_comparison"`, `"process_flow"`, `"energy_stack"`, `"particle_motion"`, or `"geometric_diagram"`.
-- Zero LaTeX: specify Unicode symbols only (`²`, `³`, `π`, `θ`, `Δ`, `→`, `−`, `√`).
+- Use concise LaTeX (for `make_math` / `make_equation_box`, e.g., `\\frac`, `\\sqrt`, `\\int`, `\\ce{...}`) or clean Unicode symbols (`²`, `³`, `π`, `θ`, `Δ`, `→`, `−`, `√`) for formulas, and `Text` for titles, captions, axis ticks, and plain English labels.
 - Keep `caption_summary` <= 65 chars and `narration_script` to 1-2 crisp spoken sentences.
 
 Schema:
@@ -114,7 +112,7 @@ Schema:
 _BASE_REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Python script.
 
 Fix ONLY the exact error shown in the validation or Manim traceback while strictly preserving:
-1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `Title`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)`. Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`. Format math/chemistry/nuclear symbols with Unicode (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `α`, `β`, `γ`, `→`), never flat ASCII like `Ca2+` or `A Z X*`.
+1. NO RAW LATEX CALLS: NEVER call `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `TexTemplate`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)` directly. Import and use `make_math(r"...", color=..., font_size=36)` and `make_equation_box(r"...", color=...)` from `manim_layout` for mathematical formulas, fractions (`\\frac`), roots (`\\sqrt`), integrals (`\\int`), sums, matrices, and chemistry/nuclear notation (`\\ce{...}`). Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`, and keep `Text(...)` for titles, captions, axis ticks, and plain English labels (formatting inline symbols with Unicode `⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `α`, `β`, `γ`, `→`, never flat ASCII like `Ca2+` or `A Z X*`).
 2. SAFE IMPORTS ONLY: Only import from `manim`, `manim_layout`, `numpy`, `math`, `typing`, or `random`.
 3. MODERN MANIM API: `class GeneratedScene(Scene):`, `Create`, `axes.plot(...)`, `axes.c2p(x, y)`, `dot.get_center() + RIGHT`. Prefer `always_redraw(lambda: ...)` or `TracedPath(dot.get_center)` over `add_updater`; remember `self.add_updater` takes `fn(dt)` while `mobject.add_updater` takes `fn(mob, dt)`.
 4. 3-ZONE SAFE FRAME & NO TEXT OVERLAP: Reserve Top Title `y ∈ [2.9, 3.4]` (`font_size <= 30`), Diagram `y ∈ [-2.2, 2.5]`, Bottom Caption `y ∈ [-3.4, -2.8]` (`font_size=22`, `to_edge(DOWN, buff=0.3)`), keep all `x ∈ [-6.2, 6.2]` using `.scale_to_fit_width(min(mob.width, 11.8))` on wide text, keep arrows/shapes out of Title/Caption/top-right badge zones, draw `Text` after filled shapes or `.set_z_index(10)` so shapes never cover text, ALWAYS `FadeOut` old captions sequentially (`run_time=0.35`) BEFORE `FadeIn` of the new caption, keep diagrams visible on opening/final frames (NEVER `FadeOut(*self.mobjects)` before final `self.wait`), and keep `self.wait(2)` pauses.
@@ -143,7 +141,7 @@ Rules:
 - List clean key integers in `x_ticks` and `y_ticks` (<= 6 ticks per axis).
 - Prefer `points_on_curve` (`curve_index`, `x`) for dots lying on an explicit `y = f(x)` curve so `y = f(x)` is computed automatically; use standalone `points` (`x`, `y`) only for foci, intercepts, or parametric points.
 - Use `shaded_regions` (list, up to 6) for vertical under/between-curve bands (`curve_index`, optional `other_curve_index`, `x_min`, `x_max`) and horizontal y-interval bands (`orientation: "horizontal"`, `y_min`, `y_max` with strictly `y_min < y_max`, e.g., `-70` to `-55`). Draw flat horizontal reference lines as constant `curves` (e.g., `expr: "-55"`), never as zero-height shaded bands.
-- Include optional concise Unicode `equation_box` and 1 to 2 student-friendly `captions` (each <= 65 chars).
+- Include optional concise LaTeX or Unicode `equation_box` and 1 to 2 student-friendly `captions` (each <= 65 chars).
 - Use allowed Manim colors: `"BLUE"`, `"YELLOW"`, `"ORANGE"`, `"GREEN"`, `"RED"`, `"TEAL"`, `"PURPLE"`, `"GOLD"`, `"WHITE"`, `"GRAY_B"`.
 
 Schema:
@@ -169,12 +167,12 @@ Schema:
 
 STORYBOARD_SYSTEM_PROMPT = """You are an expert STEM curriculum designer and Manim storyboard planner.
 
-Split the requested math or science topic into sequential, visually intuitive silent animation scenes suitable for Manim Community (Cairo/Pango only, ZERO LaTeX). Default to 3 scenes and add a 4th scene only when distinct physical stages genuinely require one.
+Split the requested math or science topic into sequential, visually intuitive silent animation scenes suitable for Manim Community (using `Text` for titles, captions, and plain labels, and sanitized `make_math` / `make_equation_box` for formulas; never raw `MathTex` or `Tex`). Default to 3 scenes and add a 4th scene only when distinct physical stages genuinely require one.
 
 Design progression:
 - Scene 1: Immediate visual setup and core intuition — draw the primary geometric/physical diagram right alongside the title (NEVER a text-only title card).
 - Scene 2: Core animated mechanism (show movement, transformation, oscillation, or geometric relationship).
-- Scene 3: Key quantitative relationship, graph, or formula in Unicode (e.g., F = ma, a² + b² = c², T = 2π√(L/g)).
+- Scene 3: Key quantitative relationship, graph, or formula in concise LaTeX or Unicode (e.g., F = ma, a² + b² = c², T = 2\\pi\\sqrt{L/g}, \\ce{^{238}_{92}U -> ^{234}_{90}Th + ^{4}_{2}He}).
 - Optional Scene 4: Comparison, real-world summary, or takeaway (include only when the physical process requires a 4th distinct stage) — keep the culminating diagram and final takeaway visible on the ending frame.
 
 STRICT OUTPUT RULES:
@@ -182,7 +180,7 @@ STRICT OUTPUT RULES:
 - Default to 3 scenes; cap each scene at 4 labeled visual elements in the center stage so diagrams stay clean and uncluttered.
 - Include a cohesive `style_guide` with `"background_color": "#0F172A"`, `"font_family": "DejaVu Sans"`, `"title_font_size": 28` (`<= 30`), `"caption_font_size": 22`, up to 3 accent Manim colors (`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, plus `GRAY_B` muted color), `entity_colors` mapping key concepts/objects to fixed colors across all scenes (e.g., `{"unit_circle": "BLUE", "sine_segment": "RED", "cosine_segment": "GREEN", "angle_arc": "YELLOW"}`), and concise `notation_conventions`.
 - Include `"shared_continuity"` locking ONE consistent worked example (`canonical_equations`, `key_values`, `axes_range`, `entity_roles`) reused unchanged across every scene so equations, numerical examples, and curve shapes never drift or contradict between scenes. Prefer clean small integer worked examples in `shared_continuity` (such as intersections `(2, 1)` or `(4, -1)` instead of irrational bounds like `±√3`) unless the textbook question specifies exact constants.
-- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations following the 3-zone canvas (Title `y ∈ [2.9, 3.4]`, Diagram `y ∈ [-2.2, 2.5]`, Caption `y ∈ [-3.4, -2.8]`) inside `x ∈ [-6.2, 6.2]`, with zero LaTeX and no blank ending frames.
+- Each scene's `visual_instructions` must specify concrete shapes, axes, vectors, colors from `style_guide.entity_colors`, and step-by-step animations following the 3-zone canvas (Title `y ∈ [2.9, 3.4]`, Diagram `y ∈ [-2.2, 2.5]`, Caption `y ∈ [-3.4, -2.8]`) inside `x ∈ [-6.2, 6.2]`, using `make_math` / `make_equation_box` for formulas (never raw `MathTex` / `Tex`), `Text` for titles/captions/labels, and no blank ending frames.
 - Each scene's `caption_summary` must be a short student-friendly summary (<= 65 chars ideal for bottom-screen `Text()`).
 - Each scene's `narration_script` must be 1 to 2 crisp spoken teacher sentences (~15-28 words) written for natural speech (e.g., "sine of two theta equals two sine theta cosine theta"), synchronized with the visual steps.
 - Each scene's `transition_note` must explain how this scene visually connects to the previous/next scene using the same colors and notation.

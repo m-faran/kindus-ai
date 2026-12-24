@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import get_args
 
-from manim import Axes, Dot, Line, RIGHT, Text, UP
+from manim import Axes, BLUE, Dot, Line, MathTex, RIGHT, Text, UP, YELLOW, tempconfig
 import numpy as np
 import pytest
 
-from manim_layout import STAGE_TOP, _sample_curve_points, make_card, make_equation_box, make_labeled_axes, place_label_with_clearance
+from manim_layout import (
+    STAGE_TOP,
+    _sample_curve_points,
+    make_card,
+    make_equation_box,
+    make_labeled_axes,
+    make_math,
+    place_label_with_clearance,
+)
 from schemas import VisualArchetype
 from templates.layout_skeletons import LAYOUT_SKELETONS, format_skeleton_context
 from validator import validate_manim_code
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _isolate_manim_media_dir(tmp_path: Path):
+    with tempconfig({"media_dir": str(tmp_path)}):
+        yield
 
 
 def test_every_visual_archetype_has_valid_ast_skeleton() -> None:
@@ -111,3 +126,85 @@ def test_place_label_with_clearance_skips_leader_when_crossing_other_text() -> N
 
         bx0, by0, bx1, by1 = _padded_bbox(blocker, pad=0.04)
         assert not _segment_intersects_rect(leader.get_start(), leader.get_end(), bx0, by0, bx1, by1)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
+        r"\int_0^\pi \sin^2(x)\,dx",
+        r"\ce{^{238}_{92}U -> ^{234}_{90}Th + ^{4}_{2}He}",
+        "T = 2π√(L/g)",
+        "Ca²⁺ + H₂O",
+    ],
+)
+def test_make_math_compiles_stem_formulas_with_bounds_and_metadata(
+    expression: str,
+) -> None:
+    mob = make_math(expression, color=BLUE, font_size=38, max_width=3.2)
+
+    assert isinstance(mob, MathTex)
+    assert mob.z_index == 10
+    assert getattr(mob, "original_text", None) == expression
+    assert mob.width <= 3.2 + 1e-6
+
+
+@pytest.mark.parametrize(
+    "unsafe_expr",
+    [
+        r"\input{/etc/hostname}",
+        r"\immediate\write18{id}",
+        "^^69nput{/etc/hostname}",
+        r"\catcode`\@=11",
+        r"\frac{a}{b",
+        "",
+        "x" * 401,
+    ],
+)
+def test_make_math_security_boundary_falls_back_without_invoking_mathtex(
+    monkeypatch: pytest.MonkeyPatch, unsafe_expr: str
+) -> None:
+    def _forbid_mathtex(*args, **kwargs):
+        raise AssertionError("MathTex must not be invoked on rejected input")
+
+    monkeypatch.setattr("manim_layout.MathTex", _forbid_mathtex)
+    mob = make_math(unsafe_expr, color=YELLOW, font_size=36)
+
+    assert isinstance(mob, Text)
+    assert mob.z_index == 10
+    assert getattr(mob, "original_text", None) == unsafe_expr
+
+
+def test_make_math_falls_back_to_text_when_latex_binary_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbid_mathtex(*args, **kwargs):
+        raise AssertionError("MathTex must not be invoked when latex is missing")
+
+    monkeypatch.setattr("manim_layout.shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("manim_layout.MathTex", _forbid_mathtex)
+    mob = make_math(r"\frac{1}{2}", color=BLUE, max_width=2.5)
+
+    assert isinstance(mob, Text)
+    assert mob.z_index == 10
+    assert getattr(mob, "original_text", None) == r"\frac{1}{2}"
+    assert mob.width <= 2.5 + 1e-6
+
+
+def test_make_equation_box_routes_math_to_mathtex_and_prose_to_text() -> None:
+    latex_box = make_equation_box(r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}", max_width=6.0)
+    unicode_math_box = make_equation_box("f(x) = x²", max_width=6.0)
+    prose_box = make_equation_box("Light -> ATP", max_width=6.0)
+    pipe_box = make_equation_box("Direct: y = kx   |   Inverse: y = k / x", max_width=8.0)
+
+    assert isinstance(latex_box[1], MathTex)
+    assert isinstance(unicode_math_box[1], MathTex)
+    assert isinstance(prose_box[1], Text)
+    assert isinstance(pipe_box[1], Text)
+
+    for box_group in (latex_box, unicode_math_box, prose_box, pipe_box):
+        box, eq = box_group[0], box_group[1]
+        assert box.z_index == 1
+        assert eq.z_index == 10
+        assert box.width >= eq.width + 0.85 - 1e-6
+        assert box.height >= eq.height + 0.42 - 1e-6

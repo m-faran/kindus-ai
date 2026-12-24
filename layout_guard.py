@@ -45,12 +45,15 @@ from manim import (
     GRAY_B,
     Line,
     MarkupText,
+    MathTex,
     ParametricFunction,
     Polygon,
     Rectangle,
     RoundedRectangle,
+    SingleStringMathTex,
     Square,
     SurroundingRectangle,
+    Tex,
     Text,
     UR,
     Vector,
@@ -74,10 +77,39 @@ _SCENE_BADGE = {badge_literal}
 
 
 _CONTAINER_TYPES = (Rectangle, Square, RoundedRectangle, SurroundingRectangle)
-_TEXT_TYPES = (Text, MarkupText)
+_TEXT_TYPES = (Text, MarkupText, MathTex, SingleStringMathTex, Tex)
 _LINE_TYPES = (Arrow, DoubleArrow, Vector, Line, DashedLine)
 _CURVE_TYPES = (CurvedArrow, ParametricFunction)
 _SHAPE_RIM_TYPES = (Circle, Ellipse, Dot, Arc, Polygon)
+
+
+def _effective_text_opacity(mob):
+    try:
+        fill_op = float(mob.get_fill_opacity())
+        stroke_op = float(mob.get_stroke_opacity())
+    except Exception:
+        return 1.0, 0.0
+    if fill_op > 0.05 or stroke_op > 0.05:
+        return fill_op, stroke_op
+    try:
+        members = list(mob.family_members_with_points())
+    except Exception:
+        return fill_op, stroke_op
+    if not members:
+        return fill_op, stroke_op
+    max_fill = fill_op
+    max_stroke = stroke_op
+    for part in members:
+        try:
+            p_fill = float(part.get_fill_opacity())
+            p_stroke = float(part.get_stroke_opacity())
+        except Exception:
+            continue
+        if p_fill > max_fill:
+            max_fill = p_fill
+        if p_stroke > max_stroke:
+            max_stroke = p_stroke
+    return max_fill, max_stroke
 
 
 def _curve_intersects_rect(mob, rx0, ry0, rx1, ry1, steps=16):
@@ -248,11 +280,7 @@ class GuardedGeneratedScene(_UserScene):
 
         boxes = []
         for t_order, t_z, t in text_items:
-            try:
-                fill_op = float(t.get_fill_opacity())
-                stroke_op = float(t.get_stroke_opacity())
-            except Exception:
-                fill_op, stroke_op = 1.0, 0.0
+            fill_op, stroke_op = _effective_text_opacity(t)
             if fill_op <= 0.05 and stroke_op <= 0.05:
                 continue
 
@@ -266,7 +294,7 @@ class GuardedGeneratedScene(_UserScene):
                 continue
             area = w * h
 
-            snippet = repr(getattr(t, "original_text", "") or getattr(t, "text", "") or "Text")
+            snippet = repr(getattr(t, "original_text", "") or getattr(t, "tex_string", "") or getattr(t, "text", "") or "Text")
             if len(snippet) > 42:
                 snippet = snippet[:39] + "..."
             boxes.append((snippet, x0, y0, x1, y1, area))

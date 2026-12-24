@@ -239,6 +239,7 @@ def _get_namespace_cache() -> _NamespaceCache:
         "make_title": manim.Text,
         "CaptionManager": manim_layout.CaptionManager,
         "make_card": manim.VGroup,
+        "make_math": manim.VMobject,
         "make_equation_box": manim.VGroup,
         "layout_two_panels": manim.VGroup,
         "layout_flow_row": manim.VGroup,
@@ -255,7 +256,7 @@ def _get_namespace_cache() -> _NamespaceCache:
     }
     text_like = frozenset(
         cls
-        for cname in ("Text", "MarkupText", "Paragraph")
+        for cname in ("Text", "MarkupText", "Paragraph", "MathTex", "SingleStringMathTex", "Tex")
         if (cls := getattr(manim, cname, None)) is not None
     )
     polygon_valid_kwargs = _collect_mro_init_kwargs(manim.Polygon)

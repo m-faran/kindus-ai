@@ -396,6 +396,8 @@ def test_storyboard_prompt_guardrails_and_compact_rag_fact_block() -> None:
     helper_sigs = format_helper_signatures()
     assert helper_sigs
     assert helper_sigs in SYSTEM_PROMPT
+    assert "- make_math(" in SYSTEM_PROMPT
+    assert "- make_math(" in REPAIR_SYSTEM_PROMPT
 
     long_prose = " ".join(f"word{i}" for i in range(850))
     trailing_eq = "E = h*f = h*c/λ = 1.986e-25 / λ"

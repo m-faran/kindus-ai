@@ -245,3 +245,29 @@ def test_repair_context_helper_signatures_reflect_live_introspection() -> None:
     assert "- CaptionManager.show(text," in summary
     assert "- Axes.get_area(" in summary
     assert "bounded_graph=" in summary
+
+
+def test_validator_allows_make_math_and_still_rejects_raw_tex() -> None:
+    allowed = """from manim import *
+from manim_layout import make_math
+
+class GeneratedScene(Scene):
+    def construct(self):
+        eq = make_math(r"\\frac{a}{b}", color=YELLOW, font_size=36, max_width=5.0)
+        self.play(Write(eq))
+        self.wait(1)
+"""
+    assert validate_manim_code(allowed).valid
+
+    raw_mathtex = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        self.add(MathTex("x"))
+"""
+    raw_template = """from manim import *
+class GeneratedScene(Scene):
+    def construct(self):
+        TexTemplate()
+"""
+    assert not validate_manim_code(raw_mathtex).valid
+    assert not validate_manim_code(raw_template).valid

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import re
+import shutil
 from typing import Any, Iterable
 
 import numpy as np
@@ -20,6 +23,7 @@ from manim import (
     GREEN,
     LEFT,
     Line,
+    MathTex,
     Mobject,
     NumberLine,
     ORANGE,
@@ -31,11 +35,13 @@ from manim import (
     RoundedRectangle,
     Scene,
     TEAL,
+    TexTemplate,
     Text,
     UL,
     UP,
     UR,
     VGroup,
+    VMobject,
     WHITE,
     YELLOW,
 )
@@ -189,6 +195,257 @@ def make_card(
     return VGroup(box, content)
 
 
+_FORBIDDEN_TEX_COMMANDS: frozenset[str] = frozenset(
+    {
+        "input",
+        "include",
+        "@@input",
+        "openin",
+        "openout",
+        "read",
+        "readline",
+        "write",
+        "closein",
+        "closeout",
+        "catcode",
+        "csname",
+        "endcsname",
+        "def",
+        "edef",
+        "gdef",
+        "xdef",
+        "let",
+        "futurelet",
+        "newcommand",
+        "renewcommand",
+        "declarerobustcommand",
+        "verbatiminput",
+        "lstinputlisting",
+        "usepackage",
+        "documentclass",
+        "newwrite",
+        "newread",
+        "immediate",
+        "special",
+        "pdffilesize",
+        "pdfmdfivesum",
+        "directlua",
+        "luaexec",
+        "scantokens",
+        "everyeof",
+        "everypar",
+        "loop",
+        "repeat",
+        "expandafter",
+        "noexpand",
+        "string",
+        "meaning",
+        "jobname",
+    }
+)
+
+_SUPERSCRIPT_MAP: dict[str, str] = {
+    "⁰": "0",
+    "¹": "1",
+    "²": "2",
+    "³": "3",
+    "⁴": "4",
+    "⁵": "5",
+    "⁶": "6",
+    "⁷": "7",
+    "⁸": "8",
+    "⁹": "9",
+    "⁺": "+",
+    "⁻": "-",
+}
+
+_SUBSCRIPT_MAP: dict[str, str] = {
+    "₀": "0",
+    "₁": "1",
+    "₂": "2",
+    "₃": "3",
+    "₄": "4",
+    "₅": "5",
+    "₆": "6",
+    "₇": "7",
+    "₈": "8",
+    "₉": "9",
+}
+
+_UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
+    ("π", r"\pi "),
+    ("θ", r"\theta "),
+    ("ω", r"\omega "),
+    ("Δ", r"\Delta "),
+    ("α", r"\alpha "),
+    ("β", r"\beta "),
+    ("γ", r"\gamma "),
+    ("λ", r"\lambda "),
+    ("μ", r"\mu "),
+    ("σ", r"\sigma "),
+    ("τ", r"\tau "),
+    ("φ", r"\phi "),
+    ("→", r"\to "),
+    ("−", "-"),
+    ("×", r"\times "),
+    ("÷", r"\div "),
+    ("·", r"\cdot "),
+    ("±", r"\pm "),
+    ("≤", r"\le "),
+    ("≥", r"\ge "),
+    ("≈", r"\approx "),
+    ("≠", r"\neq "),
+    ("∞", r"\infty "),
+    ("°", r"^\circ "),
+    ("√", r"\sqrt "),
+)
+
+_TEX_COMMAND_RE = re.compile(r"\\([A-Za-z@]+)")
+_SUPERSCRIPT_RUN_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
+_SUBSCRIPT_RUN_RE = re.compile(r"[₀₁₂₃₄₅₆₇₈₉]+")
+_SQRT_PAREN_RE = re.compile(r"√\(([^()]+)\)")
+_LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
+_MATH_NOTATION_RE = re.compile(r"[=^_⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂₃₄₅₆₇₈₉πθωΔαβγλμστφ√]")
+_LONG_WORD_RE = re.compile(r"\b[A-Za-z]{4,}\b")
+_MATH_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "exp",
+        "sqrt",
+        "lim",
+        "max",
+        "min",
+        "det",
+        "sec",
+        "csc",
+        "cot",
+        "sinh",
+        "cosh",
+        "tanh",
+    }
+)
+
+
+def _sanitize_latex_expression(expression: str) -> str:
+    expr = expression.strip()
+    if not expr or len(expr) > 400:
+        raise ValueError("LaTeX expression must be non-empty and at most 400 characters.")
+    if re.search(r"\^\^", expr):
+        raise ValueError("Forbidden TeX control sequence '^^' in LaTeX expression.")
+    for match in _TEX_COMMAND_RE.finditer(expr):
+        cmd = match.group(1).lower()
+        if cmd in _FORBIDDEN_TEX_COMMANDS:
+            raise ValueError(f"Forbidden TeX command '\\{match.group(1)}' in LaTeX expression.")
+
+    for left, right in (("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$")):
+        if expr.startswith(left) and expr.endswith(right) and len(expr) > len(left) + len(right):
+            expr = expr[len(left) : -len(right)].strip()
+            break
+    if not expr:
+        raise ValueError("LaTeX expression is empty after stripping wrappers.")
+
+    depth = 0
+    escaped = False
+    for ch in expr:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unbalanced braces in LaTeX expression.")
+    if depth != 0:
+        raise ValueError("Unbalanced braces in LaTeX expression.")
+
+    expr = _SUPERSCRIPT_RUN_RE.sub(
+        lambda m: "^{" + "".join(_SUPERSCRIPT_MAP[c] for c in m.group(0)) + "}",
+        expr,
+    )
+    expr = _SUBSCRIPT_RUN_RE.sub(
+        lambda m: "_{" + "".join(_SUBSCRIPT_MAP[c] for c in m.group(0)) + "}",
+        expr,
+    )
+    expr = _SQRT_PAREN_RE.sub(r"\\sqrt{\1}", expr)
+    for src, dst in _UNICODE_TEX_MAP:
+        if src in expr:
+            expr = expr.replace(src, dst)
+
+    if re.search(r"\^\^", expr):
+        raise ValueError("Forbidden TeX control sequence '^^' in normalized LaTeX expression.")
+    return expr
+
+
+@lru_cache(maxsize=1)
+def _get_math_tex_template() -> TexTemplate:
+    template = TexTemplate()
+    template.add_to_preamble(r"\usepackage[version=4]{mhchem}")
+    template.add_to_preamble(r"\usepackage{cancel}")
+    return template
+
+
+def _is_latex_available() -> bool:
+    return shutil.which("latex") is not None and shutil.which("dvisvgm") is not None
+
+
+def _should_render_equation_as_latex(equation: str) -> bool:
+    stripped = equation.strip()
+    if not stripped:
+        return False
+    if _LATEX_CMD_RE.search(stripped):
+        return True
+    if " | " in stripped:
+        return False
+    if not _MATH_NOTATION_RE.search(stripped):
+        return False
+    words = _LONG_WORD_RE.findall(stripped)
+    return all(word.lower() in _MATH_FUNCTION_WORDS for word in words)
+
+
+def make_math(
+    expression: str,
+    color: Any = WHITE,
+    font_size: int = 36,
+    max_width: float | None = None,
+    font: str = DEFAULT_FONT,
+) -> VMobject:
+    """Render a sanitized LaTeX or Unicode STEM formula via MathTex with safe Text fallback."""
+    col = resolve_color(color)
+    mob: VMobject | None = None
+    try:
+        sanitized = _sanitize_latex_expression(expression)
+        if _is_latex_available():
+            mob = MathTex(
+                sanitized,
+                tex_template=_get_math_tex_template(),
+                font_size=font_size,
+                color=col,
+            )
+    except Exception:
+        mob = None
+
+    if mob is None:
+        mob = Text(
+            expression,
+            font_size=max(16, int(round(font_size * 0.68))),
+            color=col,
+            font=font,
+        )
+
+    if max_width is not None and mob.width > max_width:
+        mob.scale_to_fit_width(max_width)
+    mob.set_z_index(10)
+    mob.original_text = expression
+    return mob
+
+
 def make_equation_box(
     equation: str,
     color: Any = YELLOW,
@@ -197,12 +454,22 @@ def make_equation_box(
     fill_opacity: float = 0.14,
     font: str = DEFAULT_FONT,
 ) -> VGroup:
-    """Create a fitted Unicode equation centered inside a rounded highlight box."""
+    """Create a fitted math or Unicode equation centered inside a rounded highlight box."""
     col = resolve_color(color)
-    eq = Text(equation, font_size=font_size, color=col, font=font)
-    if eq.width > max_width - 0.85:
-        eq.scale_to_fit_width(max_width - 0.85)
-    eq.set_z_index(10)
+    inner_max_w = max_width - 0.85
+    if _should_render_equation_as_latex(equation):
+        eq: VMobject = make_math(
+            equation,
+            color=col,
+            font_size=int(round(font_size * 1.45)),
+            max_width=inner_max_w,
+            font=font,
+        )
+    else:
+        eq = Text(equation, font_size=font_size, color=col, font=font)
+        if eq.width > inner_max_w:
+            eq.scale_to_fit_width(inner_max_w)
+        eq.set_z_index(10)
     box = RoundedRectangle(
         corner_radius=0.14,
         width=eq.width + 0.85,
@@ -364,7 +631,7 @@ def _closest_bbox_points(
 def _collect_text_boxes(mob: Mobject, skip: Mobject, out: list[tuple[float, float, float, float]]) -> None:
     if mob is skip:
         return
-    if isinstance(mob, Text):
+    if isinstance(mob, (Text, MathTex)):
         out.append(_padded_bbox(mob, pad=0.06))
         return
     if isinstance(mob, VGroup) and getattr(mob, "submobjects", None):
