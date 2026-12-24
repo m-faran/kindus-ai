@@ -23,6 +23,7 @@ from agent import (
     resolve_llm_config,
 )
 from db import (
+    build_curriculum_query,
     get_job,
     init_db,
     list_jobs,
@@ -83,13 +84,23 @@ def retrieve_curriculum_context(
 ) -> tuple[str, list[str], str | None]:
     """Retrieve hybrid RRF curriculum chunks and return context, source labels, and any error."""
     try:
-        query_vec = embed_text(topic, mode="query")
+        query_text = build_curriculum_query(topic)
+        query_vec = embed_text(query_text, mode="query")
         chunks = search_curriculum(
-            query=topic,
+            query=query_text,
             query_embedding=query_vec,
             subject=subject,
             grade=grade,
             top_k=top_k,
+        )
+        matched_tier = chunks[0].filter_tier if chunks else "abstained"
+        logger.info(
+            "Curriculum RAG retrieval query=%r subject=%s grade=%s tier=%s hits=%d",
+            query_text,
+            subject,
+            grade,
+            matched_tier,
+            len(chunks),
         )
         labels = [f"{c.source_title} — {c.section_heading} (grade {c.grade})" for c in chunks]
         return format_curriculum_context(chunks), labels, None

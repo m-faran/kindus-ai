@@ -594,8 +594,26 @@ def _compact_chunk_facts(text: str, *, max_chars: int = 550) -> list[str]:
     if not bullets:
         condensed = re.sub(r"\s+", " ", text).strip()
         if condensed:
-            snippet = condensed[:220].rsplit(" ", 1)[0] if len(condensed) > 220 else condensed
-            bullets.append(f"- Summary: {snippet}{'...' if len(condensed) > 220 else ''}")
+            prefix = "- Summary: "
+            summary_budget = max(80, max_chars - len(prefix))
+            sentences = re.split(r"(?<=[.!?])\s+", condensed)
+            selected: list[str] = []
+            used = 0
+            for sentence in sentences:
+                added = len(sentence) if not selected else len(sentence) + 1
+                if used + added <= summary_budget:
+                    selected.append(sentence)
+                    used += added
+                else:
+                    break
+            if selected:
+                snippet = " ".join(selected)
+            else:
+                trim_limit = summary_budget - 3
+                head = sentences[0][:trim_limit]
+                trimmed = head.rsplit(" ", 1)[0] if " " in head else head
+                snippet = trimmed.rstrip(" ,;:") + "..."
+            bullets.append(f"{prefix}{snippet}")
 
     joined = "\n".join(bullets)
     if len(joined) > max_chars:
@@ -607,20 +625,22 @@ def format_curriculum_context(chunks: list[Any], *, max_chars_per_chunk: int = 5
     """Format retrieved OpenStax chunks into a compact structured fact block for Stage A."""
     if not chunks:
         return ""
-    lines = [
+    header_lines = [
         "OpenStax Curriculum Fact Block (use for grade-appropriate accuracy):",
         "Narration vs. Visual Stage Rule: Put textbook definitions, derivation prose, and "
         "worked-example nuance into spoken `narration_script`; keep each scene's visual stage "
         "capped at 3 to 4 clean labeled elements (do NOT dump prose paragraphs onto the canvas).",
     ]
+    entries: list[str] = []
     for idx, chunk in enumerate(chunks, start=1):
         header = (
             f"[{idx}] {chunk.source_title} — {chunk.section_heading} "
             f"(subject={chunk.subject}, grade={chunk.grade})"
         )
         facts = _compact_chunk_facts(chunk.content.strip(), max_chars=max_chars_per_chunk)
-        lines.append("\n".join([header, *facts]))
-    return "\n\n".join(lines)
+        entries.append("\n".join([header, *facts]))
+    fact_block = "<curriculum_facts>\n" + "\n\n".join(entries) + "\n</curriculum_facts>"
+    return "\n\n".join([*header_lines, fact_block])
 
 
 def format_failure_ledger(
@@ -844,17 +864,17 @@ class ManimAgent:
             except (ValidationError, ValueError) as exc:
                 last_err = exc
                 if attempt < max_attempts - 1:
+                    retry_content = (
+                        f"Fix this JSON so it satisfies the LessonPlan schema "
+                        f"(must have 3-4 scenes and style_guide).\n"
+                        f"Validation error:\n{exc}\n\n"
+                        f"Invalid JSON:\n{raw_json}"
+                    )
+                    if extra_context and extra_context.strip():
+                        retry_content = f"{extra_context.strip()}\n\n{retry_content}"
                     messages = [
                         {"role": "system", "content": STORYBOARD_SYSTEM_PROMPT},
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Fix this JSON so it satisfies the LessonPlan schema "
-                                f"(must have 3-4 scenes and style_guide).\n"
-                                f"Validation error:\n{exc}\n\n"
-                                f"Invalid JSON:\n{raw_json}"
-                            ),
-                        },
+                        {"role": "user", "content": retry_content},
                     ]
 
         assert last_err is not None

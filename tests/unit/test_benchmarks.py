@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,8 +15,11 @@ from benchmark import (
     _evaluate_ablation_arm,
     _render_lesson_video,
     _resolve_benchmark_agents,
+    _retrieve_curriculum_safe,
     fetch_teb_theorems,
     run_rag_ablation,
+    run_rag_retrieval_benchmark,
+    run_teb,
     write_benchmark_markdown,
 )
 from judge import (
@@ -309,3 +313,150 @@ def test_run_rag_ablation_aggregates_and_prints_eduvis_and_all_teb_axes(
     assert "TEB Axes (RAG-ON vs. RAG-OFF, Δ):" in md
     for label in ("Accuracy", "Depth", "Logical Flow", "Visual Relevance", "Element Layout", "Δ EduVis", "Δ Layout"):
         assert label in md
+
+
+def test_retrieve_curriculum_safe_normalizes_query_propagates_tier_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunk = db.CurriculumChunk(
+        id=7,
+        source_title="OpenStax High School Physics",
+        section_heading="Ohm's Law",
+        content="Key equation: V = I * R",
+        subject="physics",
+        grade="10",
+        score=0.032,
+        cosine_sim=0.88,
+        filter_tier="subject_only",
+    )
+    with (
+        patch("benchmark.embed_text", return_value=[0.1] * 8) as mock_embed,
+        patch("db.search_curriculum", return_value=[chunk]) as mock_search,
+    ):
+        ctx, meta = _retrieve_curriculum_safe("  Ohm's\n\tLaw  ", subject="physics", grade="10", use_rag=True)
+
+    mock_embed.assert_called_once_with("Ohm's Law", mode="query")
+    mock_search.assert_called_once_with("Ohm's Law", [0.1] * 8, subject="physics", grade="10", top_k=3)
+    assert ctx is not None and "<curriculum_facts>" in ctx
+    assert meta[0]["filter_tier"] == "subject_only"
+
+    caplog.set_level(logging.WARNING, logger="benchmark")
+    with (
+        patch("benchmark.embed_text", side_effect=RuntimeError("embed failed")),
+    ):
+        err_ctx, err_meta = _retrieve_curriculum_safe("Ohm's Law", subject="physics", use_rag=True)
+    assert err_ctx is None
+    assert err_meta == []
+    assert any("embed failed" in rec.message for rec in caplog.records)
+
+
+def test_benchmark_query_parity_passes_topic_and_theorem_without_description(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("benchmark.OUTPUT_DIR", tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    render_stub = {
+        "success": False,
+        "partial_success": False,
+        "mp4_path": None,
+        "video_duration_seconds": 0.0,
+        "scene_durations": [],
+        "scenes_total": 0,
+        "scenes_passed": 0,
+        "used_fallback_scenes": 0,
+        "duration_seconds": 0.1,
+        "prism_counts": {"overlap": 0, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        "error": "stub",
+    }
+
+    with (
+        patch("benchmark.embed_text", return_value=[0.1] * 8) as mock_embed,
+        patch("db.search_curriculum", return_value=[]) as mock_search,
+        patch("benchmark._render_lesson_video", return_value=render_stub) as mock_render,
+    ):
+        _evaluate_ablation_arm(
+            uid="ablation_parity",
+            topic_cfg={
+                "topic": "  Parabola   Vertex  ",
+                "subject": "algebra",
+                "grade": "9",
+                "description": "Long description text that must not enter retrieval query.",
+                "expected_concepts": ["Vertex"],
+            },
+            use_rag=True,
+            reference_excerpt="Ref",
+            planner=MagicMock(),
+            coder=MagicMock(),
+            out_dir=tmp_path,
+            max_attempts=1,
+            enable_tts=False,
+        )
+
+    mock_embed.assert_called_once_with("Parabola Vertex", mode="query")
+    mock_search.assert_called_once_with("Parabola Vertex", [0.1] * 8, subject="algebra", grade="9", top_k=3)
+    assert "Long description text" in mock_render.call_args.kwargs["topic_prompt"]
+
+    with (
+        patch("benchmark.embed_text", return_value=[0.1] * 8) as mock_teb_embed,
+        patch("db.search_curriculum", return_value=[]) as mock_teb_search,
+        patch("benchmark._render_lesson_video", return_value=render_stub) as mock_teb_render,
+    ):
+        run_teb(
+            theorems=[
+                {
+                    "uid": "t1",
+                    "subject": "physics",
+                    "theorem": "  Faraday's\nLaw  ",
+                    "description": "Verbose theorem description excluded from retrieval.",
+                }
+            ],
+            provider="gemini",
+            use_rag=True,
+            max_attempts=1,
+            enable_tts=False,
+        )
+
+    mock_teb_embed.assert_called_once_with("Faraday's Law", mode="query")
+    mock_teb_search.assert_called_once_with("Faraday's Law", [0.1] * 8, subject="physics", grade=None, top_k=3)
+    assert "Verbose theorem description" in mock_teb_render.call_args.kwargs["topic_prompt"]
+
+
+def test_run_rag_retrieval_benchmark_records_filter_tier_and_matched_tier() -> None:
+    hit_chunk = db.CurriculumChunk(
+        id=42,
+        source_title="OpenStax Calculus Vol 1",
+        section_heading="The Fundamental Theorem of Calculus",
+        content="F'(x) = f(x)",
+        subject="math",
+        grade="12",
+        score=0.033,
+        cosine_sim=0.91,
+        filter_tier="subject_grade",
+    )
+    queries = [
+        {
+            "query": "  Fundamental   Theorem of Calculus  ",
+            "subject": "calculus",
+            "grade": "12",
+            "expected_section": "The Fundamental Theorem of Calculus",
+        },
+        {
+            "query": "Sourdough bread fermentation",
+            "subject": "chemistry",
+            "grade": "10",
+            "expected_section": "",
+            "expect_abstain": True,
+        },
+    ]
+    with (
+        patch("benchmark.embed_text", return_value=[0.2] * 8),
+        patch("db.search_curriculum", side_effect=[[hit_chunk], []]),
+    ):
+        report = run_rag_retrieval_benchmark(queries=queries, top_k=3)
+
+    assert report["results"][0]["matched_tier"] == "subject_grade"
+    assert report["results"][0]["retrieved_chunks"][0]["filter_tier"] == "subject_grade"
+    assert report["abstention_results"][0]["matched_tier"] == "abstained"
+    assert report["abstention_results"][0]["abstained"] is True

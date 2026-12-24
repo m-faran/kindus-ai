@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 from pgvector.psycopg import register_vector
@@ -13,6 +14,11 @@ from pydantic import BaseModel
 
 from embeddings import EMBEDDING_DIM, get_embedding_signature, resolve_embedding_config
 from schemas import LessonStatusResponse, SceneProgress, StyleGuide
+
+logger = logging.getLogger(__name__)
+
+FilterTier = Literal["subject_grade", "subject_only", "grade_only", "unfiltered"]
+_SECTION_PART_RE = re.compile(r"\s*\(Part\s+\d+\)\s*$", re.IGNORECASE)
 
 DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@localhost:5432/kindus"
 DEFAULT_MIN_COSINE_SIM = 0.70
@@ -80,6 +86,10 @@ def _build_and_tsquery(query: str, max_terms: int = 8) -> str:
     return " & ".join(_extract_query_tokens(query, max_terms=max_terms))
 
 
+def build_curriculum_query(topic: str) -> str:
+    return " ".join(topic.split())
+
+
 class CurriculumChunk(BaseModel):
     id: int
     source_title: str
@@ -89,6 +99,37 @@ class CurriculumChunk(BaseModel):
     grade: str
     score: float = 0.0
     cosine_sim: float = 0.0
+    filter_tier: FilterTier = "unfiltered"
+
+
+def _dedupe_by_base_section(
+    chunks: list[CurriculumChunk],
+    top_k: int,
+) -> list[CurriculumChunk]:
+    if top_k <= 0:
+        return []
+    seen: set[tuple[str, str]] = set()
+    deduped: list[CurriculumChunk] = []
+    for chunk in chunks:
+        base_heading = _SECTION_PART_RE.sub("", chunk.section_heading).strip()
+        key = (chunk.source_title, base_heading.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(chunk)
+        if len(deduped) >= top_k:
+            break
+    return deduped
+
+
+def _filter_tier_label(subject: str | None, grade: str | None) -> FilterTier:
+    if subject is not None and grade is not None:
+        return "subject_grade"
+    if subject is not None:
+        return "subject_only"
+    if grade is not None:
+        return "grade_only"
+    return "unfiltered"
 
 
 def get_database_url() -> str:
@@ -324,8 +365,10 @@ def _build_curriculum_search_sql(
     top_k: int = 3,
     rrf_k: int = 60,
     min_cosine_sim: float = DEFAULT_MIN_COSINE_SIM,
+    fetch_limit: int | None = None,
 ) -> tuple[str, tuple[Any, ...]]:
     candidate_limit = max(top_k * 10, 40)
+    final_limit = fetch_limit if fetch_limit is not None else top_k
     where_sql, where_params = _build_curriculum_where(subject, grade)
     and_tsquery = _build_and_tsquery(query)
     or_tsquery = _build_or_tsquery(query)
@@ -427,7 +470,7 @@ def _build_curriculum_search_sql(
             min_cosine_sim,
             min_cosine_sim,
             rescue_floor,
-            top_k,
+            final_limit,
         ]
     )
     return sql, tuple(params)
@@ -442,6 +485,7 @@ def _query_curriculum_once(
     top_k: int,
     rrf_k: int,
     min_cosine_sim: float = DEFAULT_MIN_COSINE_SIM,
+    fetch_limit: int | None = None,
 ) -> list[CurriculumChunk]:
     sql, params = _build_curriculum_search_sql(
         query=query,
@@ -451,6 +495,7 @@ def _query_curriculum_once(
         top_k=top_k,
         rrf_k=rrf_k,
         min_cosine_sim=min_cosine_sim,
+        fetch_limit=fetch_limit,
     )
     with conn.cursor() as cur:
         try:
@@ -538,11 +583,15 @@ def search_curriculum(
         else resolve_default_min_cosine_sim()
     )
     normalized_subject = normalize_subject(subject)
-    filter_chain: list[tuple[str | None, str | None]] = [(normalized_subject, grade)]
-    if grade is not None:
-        filter_chain.append((normalized_subject, None))
+    raw_filters: list[tuple[str | None, str | None]] = [(normalized_subject, grade)]
+    if grade is not None and normalized_subject is not None:
+        raw_filters.append((normalized_subject, None))
     if normalized_subject is not None or grade is not None:
-        filter_chain.append((None, None))
+        raw_filters.append((None, None))
+    filter_chain: list[tuple[FilterTier, str | None, str | None]] = [
+        (_filter_tier_label(subj, grd), subj, grd) for subj, grd in raw_filters
+    ]
+    fetch_limit = max(top_k * 4, 12)
 
     with get_connection() as conn:
         stored_sig = get_rag_metadata("embedding_signature", conn=conn)
@@ -553,7 +602,7 @@ def search_curriculum(
                     f"Curriculum index embedding signature '{stored_sig}' does not match active "
                     f"'{active_sig}'. Re-run ingest.py --force or switch EMBEDDING_PROVIDER."
                 )
-        for subj, grd in filter_chain:
+        for tier, subj, grd in filter_chain:
             results = _query_curriculum_once(
                 conn,
                 query,
@@ -563,9 +612,29 @@ def search_curriculum(
                 top_k,
                 rrf_k,
                 min_cosine_sim=threshold,
+                fetch_limit=fetch_limit,
             )
             if results:
-                return results
+                deduped = _dedupe_by_base_section(results, top_k=top_k)
+                tagged = [chunk.model_copy(update={"filter_tier": tier}) for chunk in deduped]
+                if tier == "unfiltered" and (normalized_subject is not None or grade is not None):
+                    logger.warning(
+                        "Curriculum search relaxed to tier=%s for requested=(%s, %s); returned %d chunks",
+                        tier,
+                        normalized_subject,
+                        grade,
+                        len(tagged),
+                    )
+                else:
+                    logger.info(
+                        "Curriculum search matched tier=%s for requested=(%s, %s); returned %d chunks",
+                        tier,
+                        normalized_subject,
+                        grade,
+                        len(tagged),
+                    )
+                return tagged
+    logger.info("Curriculum search abstained for requested=(%s, %s)", normalized_subject, grade)
     return []
 
 

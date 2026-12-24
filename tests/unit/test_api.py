@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+import db
 import main
 from agent import LLMConfig
 from lesson_runner import LessonExecutionResult
@@ -142,3 +144,43 @@ def test_run_lesson_job_surfaces_rag_error_and_cleans_workdir(tmp_path: Path, mo
     assert job.used_archetypes == ["process_flow"]
     assert job.scene_durations == [7.5, 8.0, 8.5]
     assert not (jobs_dir / "job01").exists()
+
+
+def test_retrieve_curriculum_context_normalizes_query_and_logs_matched_tier(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunk = db.CurriculumChunk(
+        id=3,
+        source_title="OpenStax High School Physics",
+        section_heading="Newton's Second Law of Motion",
+        content="Key equation: F = m * a",
+        subject="physics",
+        grade="10",
+        score=0.032,
+        cosine_sim=0.90,
+        filter_tier="subject_grade",
+    )
+    caplog.set_level(logging.INFO, logger="main")
+    with (
+        patch("main.embed_text", return_value=[0.1] * 8) as mock_embed,
+        patch("main.search_curriculum", return_value=[chunk]) as mock_search,
+    ):
+        ctx, labels, err = main.retrieve_curriculum_context(
+            "  Newton's\n\tSecond   Law  ",
+            subject="physics",
+            grade="10",
+            top_k=3,
+        )
+
+    assert err is None
+    mock_embed.assert_called_once_with("Newton's Second Law", mode="query")
+    mock_search.assert_called_once_with(
+        query="Newton's Second Law",
+        query_embedding=[0.1] * 8,
+        subject="physics",
+        grade="10",
+        top_k=3,
+    )
+    assert "<curriculum_facts>" in ctx
+    assert labels == ["OpenStax High School Physics — Newton's Second Law of Motion (grade 10)"]
+    assert any("tier=subject_grade" in rec.message for rec in caplog.records)

@@ -852,3 +852,92 @@ def test_repair_scene_code_puts_helper_sigs_in_system_skeleton_first_and_dedups_
     assert user_msg.index("Skeleton axes_plot") < user_msg.index("Topic: Area Between Curves")
     assert user_msg.index("Topic: Area Between Curves") < user_msg.index("Prior Attempts Failure Ledger")
     assert "- Axes.get_area(" not in user_msg
+
+
+def test_format_curriculum_context_delimits_facts_and_handles_prose_fallback() -> None:
+    from agent import format_curriculum_context
+
+    bio_prose = (
+        "Mitochondria harvest chemical energy from glucose across several coordinated metabolic pathways inside eukaryotic cells. "
+        "During glycolysis in the cytoplasm, enzymes split six-carbon sugars into pyruvate molecules while releasing modest energy carriers. "
+        "Inside the mitochondrial matrix, the citric acid cycle extracts high-energy electrons that feed the inner membrane transport chain. "
+        "Chemiosmosis then channels protons through synthase complexes to power steady cellular synthesis. "
+        "This final overflow sentence should be omitted cleanly instead of truncated mid-word."
+    )
+    bio_chunk = SimpleNamespace(
+        source_title="OpenStax Biology 2e",
+        section_heading="Cellular Respiration",
+        subject="biology",
+        grade="11",
+        content=bio_prose,
+    )
+    formatted = format_curriculum_context([bio_chunk])
+    open_idx = formatted.index("<curriculum_facts>")
+    close_idx = formatted.index("</curriculum_facts>")
+    assert formatted.index("OpenStax Curriculum Fact Block") < open_idx
+    assert formatted.index("Narration vs. Visual Stage Rule") < open_idx
+    inner = formatted[open_idx + len("<curriculum_facts>") : close_idx].strip()
+    assert inner.startswith("[1] OpenStax Biology 2e — Cellular Respiration")
+    summary_line = [ln for ln in inner.splitlines() if ln.startswith("- Summary: ")][0]
+    assert 220 < len(summary_line) <= 550
+    assert summary_line.endswith(".")
+    assert not summary_line.endswith("...")
+    assert "final overflow sentence" not in summary_line
+
+    huge_sentence = " ".join(f"molecule{i}" for i in range(100)) + "."
+    huge_chunk = SimpleNamespace(
+        source_title="OpenStax Biology 2e",
+        section_heading="Macromolecules",
+        subject="biology",
+        grade="11",
+        content=huge_sentence,
+    )
+    formatted_huge = format_curriculum_context([huge_chunk])
+    huge_summary = [ln for ln in formatted_huge.splitlines() if ln.startswith("- Summary: ")][0]
+    assert len(huge_summary) <= 550
+    assert huge_summary.endswith("...")
+    assert not huge_summary.endswith(" ...")
+
+
+def test_plan_lesson_schema_repair_retry_retains_extra_context() -> None:
+    good_json = json.dumps(
+        {
+            "topic": "Cellular Respiration",
+            "target_grade": "11",
+            "scenes": [
+                _sample_scene(1, "process_flow"),
+                _sample_scene(2, "energy_stack"),
+                _sample_scene(3, "two_panel_comparison"),
+            ],
+        }
+    )
+    calls: list[dict] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            content = "{broken json" if len(calls) % 2 == 1 else good_json
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(provider="gemini", base_url="https://example.invalid", api_key="k", model="coder-m")
+    agent = ManimAgent(cfg, client=fake_client)
+
+    fact_block = "<curriculum_facts>\n[1] OpenStax Biology 2e — Cellular Respiration\n</curriculum_facts>"
+    plan = agent.plan_lesson(
+        "Cellular Respiration",
+        subject="biology",
+        grade="11",
+        extra_context=fact_block,
+    )
+    assert len(plan.scenes) == 3
+    assert len(calls) == 2
+    assert fact_block in calls[0]["messages"][1]["content"]
+    retry_user = calls[1]["messages"][1]["content"]
+    assert retry_user.startswith(fact_block)
+    assert "Fix this JSON" in retry_user
+
+    calls.clear()
+    agent.plan_lesson("Cellular Respiration", subject="biology", grade="11", extra_context=None)
+    assert len(calls) == 2
+    assert calls[1]["messages"][1]["content"].startswith("Fix this JSON")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import time
@@ -47,6 +48,8 @@ TEB_HF_ROWS_URL = (
 CACHE_DIR = Path("data/benchmarks")
 OUTPUT_DIR = Path("output/benchmarks")
 REPORT_MD_PATH = Path("BENCHMARK_REPORT.md")
+
+logger = logging.getLogger(__name__)
 
 
 def _fetch_json(url: str, timeout: int = 30) -> Any:
@@ -149,8 +152,9 @@ def _retrieve_curriculum_safe(
     if not use_rag:
         return None, []
     try:
-        vec = embed_text(query, mode="query")
-        chunks = db.search_curriculum(query, vec, subject=subject, grade=grade, top_k=3)
+        query_text = db.build_curriculum_query(query)
+        vec = embed_text(query_text, mode="query")
+        chunks = db.search_curriculum(query_text, vec, subject=subject, grade=grade, top_k=3)
         chunks_meta = [
             {
                 "id": c.id,
@@ -159,11 +163,13 @@ def _retrieve_curriculum_safe(
                 "subject": c.subject,
                 "grade": c.grade,
                 "score": round(c.score, 4),
+                "filter_tier": c.filter_tier,
             }
             for c in chunks
         ]
         return format_curriculum_context(chunks) or None, chunks_meta
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        logger.warning("Benchmark curriculum RAG retrieval failed for query=%r: %s", query, exc)
         return None, []
 
 
@@ -576,7 +582,7 @@ def run_teb(
         difficulty = str(item.get("difficulty", "unknown"))
 
         curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
-            f"{theorem} {description}", subject=subject, use_rag=use_rag
+            theorem, subject=subject, use_rag=use_rag
         )
 
         render_info = _render_lesson_video(
@@ -684,8 +690,10 @@ def run_rag_retrieval_benchmark(
         expected = str(item.get("expected_section", ""))
         expect_abstain = bool(item.get("expect_abstain", False))
 
-        vec = embed_text(query, mode="query")
-        chunks = db.search_curriculum(query, vec, subject=subject, grade=grade, top_k=top_k)
+        query_text = db.build_curriculum_query(query)
+        vec = embed_text(query_text, mode="query")
+        chunks = db.search_curriculum(query_text, vec, subject=subject, grade=grade, top_k=top_k)
+        matched_tier = chunks[0].filter_tier if chunks else "abstained"
 
         headings = [c.section_heading for c in chunks]
         if expect_abstain:
@@ -698,6 +706,7 @@ def run_rag_retrieval_benchmark(
                 "expect_abstain": True,
                 "abstained": abstained,
                 "recall_at_k": abstained,
+                "matched_tier": matched_tier,
                 "retrieved_chunks": [
                     {
                         "id": c.id,
@@ -707,6 +716,7 @@ def run_rag_retrieval_benchmark(
                         "grade": c.grade,
                         "score": round(c.score, 4),
                         "cosine_sim": round(c.cosine_sim, 4),
+                        "filter_tier": c.filter_tier,
                     }
                     for c in chunks
                 ],
@@ -737,6 +747,7 @@ def run_rag_retrieval_benchmark(
             "hit_at_1": hit_at_1,
             "recall_at_k": recall_at_k,
             "reciprocal_rank": rr,
+            "matched_tier": matched_tier,
             "retrieved_chunks": [
                 {
                     "id": c.id,
@@ -746,6 +757,7 @@ def run_rag_retrieval_benchmark(
                     "grade": c.grade,
                     "score": round(c.score, 4),
                     "cosine_sim": round(c.cosine_sim, 4),
+                    "filter_tier": c.filter_tier,
                 }
                 for c in chunks
             ],
@@ -799,7 +811,7 @@ def _evaluate_ablation_arm(
     expected_concepts = [str(x) for x in topic_cfg["expected_concepts"]]
 
     curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
-        f"{topic} {description}",
+        topic,
         subject=subject,
         grade=grade,
         use_rag=use_rag,
