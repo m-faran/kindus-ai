@@ -159,9 +159,25 @@ def execute_lesson_scenes(
             shared_continuity=plan.shared_continuity,
             previous_summaries=list(scene_ledger),
         )
+        axes_prompt = (
+            build_scene_prompt(
+                lesson_topic=plan.topic,
+                scene=scene,
+                total_scenes=total_scenes,
+                previous_summary=scene_ledger[-1] if scene_ledger else None,
+                style_guide=plan.style_guide,
+                target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
+                shared_continuity=plan.shared_continuity,
+                previous_summaries=list(scene_ledger),
+                include_code_hints=False,
+            )
+            if scene.visual_archetype == "axes_plot"
+            else scene_prompt
+        )
+        vqa_topic = f"{plan.topic} | Scene {scene.scene_number}: {scene.scene_title} | {scene.caption_summary}"
         compiled_initial_code, compiled_spec = _maybe_compile_axes_plot(
             scene=scene,
-            scene_prompt=scene_prompt,
+            scene_prompt=axes_prompt,
             coder=coder,
             style_guide=plan.style_guide,
             audio_dur=audio_dur,
@@ -173,7 +189,7 @@ def execute_lesson_scenes(
                 feedback: str,
                 *,
                 _scene: SceneSpec = scene,
-                _prompt: str = scene_prompt,
+                _prompt: str = axes_prompt,
                 _prev: AxesPlotSpec | None = compiled_spec,
                 _audio_dur: float | None = audio_dur,
             ) -> str | None:
@@ -192,6 +208,7 @@ def execute_lesson_scenes(
 
         render_kwargs: dict[str, Any] = {
             "topic": scene_prompt,
+            "vqa_topic": vqa_topic,
             "agent": coder,
             "output_dir": work_dir,
             "output_name": f"scene_{scene.scene_number:02d}",
@@ -253,15 +270,32 @@ def execute_lesson_scenes(
                     shared_continuity=plan.shared_continuity,
                     previous_summaries=list(scene_ledger),
                 )
+                replan_axes_prompt = (
+                    build_scene_prompt(
+                        lesson_topic=plan.topic,
+                        scene=scene,
+                        total_scenes=total_scenes,
+                        previous_summary=scene_ledger[-1] if scene_ledger else None,
+                        style_guide=plan.style_guide,
+                        target_duration_seconds=(audio_dur + 0.4) if audio_dur else None,
+                        shared_continuity=plan.shared_continuity,
+                        previous_summaries=list(scene_ledger),
+                        include_code_hints=False,
+                    )
+                    if scene.visual_archetype == "axes_plot"
+                    else replan_prompt
+                )
+                replan_vqa_topic = f"{plan.topic} | Scene {scene.scene_number}: {scene.scene_title} | {scene.caption_summary}"
                 replan_initial_code, _replan_spec = _maybe_compile_axes_plot(
                     scene=scene,
-                    scene_prompt=replan_prompt,
+                    scene_prompt=replan_axes_prompt,
                     coder=coder,
                     style_guide=plan.style_guide,
                     audio_dur=audio_dur,
                 )
                 retry_res = render_with_self_healing(
                     topic=replan_prompt,
+                    vqa_topic=replan_vqa_topic,
                     agent=coder,
                     output_dir=work_dir,
                     output_name=f"scene_{scene.scene_number:02d}_replan",

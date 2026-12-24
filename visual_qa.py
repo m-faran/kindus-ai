@@ -315,6 +315,19 @@ def extract_contact_sheet(
     return output_png
 
 
+VISUAL_QA_SYSTEM_PROMPT = (
+    "You inspect a 2x2 steady-hold keyframe contact sheet for an educational Manim animation.\n\n"
+    "Check ONLY for real visual defects:\n"
+    "1. Overlapping text or labels colliding with each other OR with shapes, circles, arrows, lines, or axes.\n"
+    "2. Text occluded/hidden behind filled shapes, or double-exposed mid-transition overlapping captions.\n"
+    "3. Text or key diagram labels clipped/cut off at the frame edges.\n"
+    "4. Obvious scientific symbol/formula typos (e.g., wrong particle symbol on a nucleus or broken flat notation).\n"
+    "5. 2 or more panels completely blank/empty black.\n\n"
+    "Ignore minor stylistic preferences. Output ONLY valid JSON:\n"
+    '{"passed": true/false, "issues": ["short issue if any"], "suggested_fix": "concrete Manim layout fix if failed"}'
+)
+
+
 def inspect_video_keyframes(
     mp4_path: Path,
     topic: str,
@@ -358,18 +371,9 @@ def inspect_video_keyframes(
             vision_model = model or os.getenv("VISION_QA_MODEL", "").strip() or DEFAULT_VISION_MODEL
             ts_summary = ", ".join(f"{t:.1f}s" for t in timestamps)
 
-            prompt = (
-                f"You are inspecting a 2x2 steady-hold keyframe contact sheet "
-                f"(sampled at {ts_summary} of {duration:.1f}s) "
-                f"for an educational Manim animation on: {topic}\n\n"
-                "Check ONLY for real visual defects:\n"
-                "1. Overlapping text or labels colliding with each other OR with shapes, circles, arrows, lines, or axes.\n"
-                "2. Text occluded/hidden behind filled shapes, or double-exposed mid-transition overlapping captions.\n"
-                "3. Text or key diagram labels clipped/cut off at the frame edges.\n"
-                "4. Obvious scientific symbol/formula typos (e.g., wrong particle symbol on a nucleus or broken flat notation).\n"
-                "5. 2 or more panels completely blank/empty black.\n\n"
-                "Ignore minor stylistic preferences. Output ONLY valid JSON:\n"
-                '{"passed": true/false, "issues": ["short issue if any"], "suggested_fix": "concrete Manim layout fix if failed"}'
+            user_prompt = (
+                f"Sampled at {ts_summary} of {duration:.1f}s "
+                f"for an educational Manim animation on: {topic}"
             )
 
             resp = vision_client.chat.completions.create(
@@ -377,16 +381,17 @@ def inspect_video_keyframes(
                 temperature=0.0,
                 response_format={"type": "json_object"},
                 messages=[
+                    {"role": "system", "content": VISUAL_QA_SYSTEM_PROMPT},
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": prompt},
+                            {"type": "text", "text": user_prompt},
                             {
                                 "type": "image_url",
                                 "image_url": {"url": f"data:image/png;base64,{b64_png}"},
                             },
                         ],
-                    }
+                    },
                 ],
             )
             data = parse_first_json_object(resp.choices[0].message.content or "{}")

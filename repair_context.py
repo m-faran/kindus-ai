@@ -9,7 +9,6 @@ from typing import Any
 
 MANIM_SYMBOLS: tuple[str, ...] = (
     "Axes.plot",
-    "Axes.get_area",
     "Axes.get_axis_labels",
     "Axes.c2p",
     "Axes",

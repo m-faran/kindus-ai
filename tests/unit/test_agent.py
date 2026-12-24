@@ -486,7 +486,8 @@ def test_repair_memory_signatures_and_attempt3_helium_escalation(monkeypatch: py
     assert "Prior Attempts Failure Ledger" in prompt_2
     assert "Attempt 1:" in prompt_2
     assert "Skeleton axes_plot" in prompt_2
-    assert format_helper_signatures() in prompt_2
+    assert format_helper_signatures() in calls[-1]["messages"][0]["content"]
+    assert format_helper_signatures() not in prompt_2
 
     # Attempt 3 escalates to gemini-helium.
     agent.repair_scene_code(
@@ -778,3 +779,76 @@ def test_circuit_breaker_cooldown_is_role_isolated_and_expires_after_60s(
     models_seen.clear()
     agent.repair_scene_code("Torque", "bad code", "overlap", attempt=3)
     assert models_seen == ["gemini-helium"]
+
+
+def test_build_scene_prompt_omits_code_hints_when_disabled() -> None:
+    scene = SceneSpec(
+        scene_number=1,
+        scene_title="Action Potential Graph",
+        visual_archetype="axes_plot",
+        visual_instructions="Plot membrane potential versus time with threshold at -55 mV.",
+        caption_summary="Voltage rises sharply above -55 mV.",
+        recommended_primitives=["Axes", "Dot"],
+    )
+    prompt = build_scene_prompt(
+        "Neuron Action Potential",
+        scene,
+        3,
+        target_duration_seconds=8.4,
+        shared_continuity=SharedContinuity(canonical_equations=["V_rest = -70 mV"]),
+        include_code_hints=False,
+    )
+    assert "Action Potential Graph" in prompt
+    assert "Plot membrane potential versus time" in prompt
+    assert "V_rest = -70 mV" in prompt
+    assert "8.4 seconds" in prompt
+    assert "self.wait()" not in prompt
+    assert "FadeOut(*self.mobjects)" not in prompt
+    assert "manim_layout" not in prompt
+    assert "Recommended Manim primitives" not in prompt
+
+
+def test_repair_scene_code_puts_helper_sigs_in_system_skeleton_first_and_dedups_get_area() -> None:
+    from repair_context import format_helper_signatures
+
+    calls: list[dict] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): pass\n"
+                        )
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid",
+        api_key="k",
+        model="gemini-3.5-flash-lite",
+        repair_model="gemini-3.5-flash-lite",
+    )
+    agent = ManimAgent(cfg, client=fake_client)
+    broken = "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        axes.get_area(c1, bottom_curve=c2)\n"
+    agent.repair_scene_code(
+        "Area Between Curves",
+        broken,
+        "TypeError: Axes.get_area() got an unexpected keyword argument 'bottom_curve'",
+        attempt=3,
+        failure_history=["Attempt 1: AST validation failed:\n- Bad kwarg"],
+        skeleton_ctx="Skeleton axes_plot",
+    )
+    sys_msg = calls[-1]["messages"][0]["content"]
+    user_msg = calls[-1]["messages"][1]["content"]
+    helper_sigs = format_helper_signatures()
+    assert helper_sigs in sys_msg
+    assert helper_sigs not in user_msg
+    assert user_msg.index("Skeleton axes_plot") < user_msg.index("Topic: Area Between Curves")
+    assert user_msg.index("Topic: Area Between Curves") < user_msg.index("Prior Attempts Failure Ledger")
+    assert "- Axes.get_area(" not in user_msg

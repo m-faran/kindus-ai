@@ -150,6 +150,7 @@ def render_with_self_healing(
     scene_badge: str | None = None,
     initial_code: str | None = None,
     recompile_fn: Callable[[str], str | None] | None = None,
+    vqa_topic: str | None = None,
 ) -> RenderResult:
     """Generate, AST-validate, layout-guard, visual-QA, and render with self-healing."""
     start_time = time.monotonic()
@@ -226,7 +227,7 @@ def render_with_self_healing(
                         code,
                         last_error,
                         attempt=attempt,
-                        failure_history=list(repair_history),
+                        failure_history=list(repair_history[:-1]),
                         skeleton_ctx=extra_context,
                     )
             else:
@@ -236,7 +237,7 @@ def render_with_self_healing(
                     code,
                     last_error,
                     attempt=attempt,
-                    failure_history=list(repair_history),
+                    failure_history=list(repair_history[:-1]),
                     skeleton_ctx=extra_context,
                 )
 
@@ -364,7 +365,7 @@ def render_with_self_healing(
                 if enable_visual_qa:
                     qa_res = inspect_video_keyframes(
                         rendered_mp4,
-                        topic=topic,
+                        topic=vqa_topic or topic,
                         single_scene=True,
                         hold_intervals=hold_intervals,
                     )

@@ -337,7 +337,7 @@ def test_visual_qa_transport_exceptions_return_none_and_prompt_uses_real_timesta
 
     class _OkCompletions:
         def create(self, **kwargs):
-            captured_prompts.append(kwargs["messages"][0]["content"][0]["text"])
+            captured_prompts.append(kwargs["messages"][1]["content"][0]["text"])
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content='{"passed": true, "issues": [], "suggested_fix": ""}'))]
             )
@@ -388,3 +388,128 @@ def test_visual_qa_transport_exceptions_return_none_and_prompt_uses_real_timesta
     assert err_timeout.passed is None
     assert err_timeout.issues == []
     assert err_timeout.skipped_reason is not None
+
+
+def test_visual_qa_uses_static_system_prompt_and_renderer_passes_vqa_topic(
+    tmp_path: Path,
+) -> None:
+    fake_mp4 = tmp_path / "scene.mp4"
+    fake_mp4.write_bytes(b"fake")
+    captured_messages: list[list[dict]] = []
+
+    def _fake_sheet(mp4_path, out_png, **kwargs):
+        out_png.write_bytes(b"png")
+        return out_png
+
+    class _OkCompletions:
+        def create(self, **kwargs):
+            captured_messages.append(kwargs["messages"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"passed": true, "issues": [], "suggested_fix": ""}'))]
+            )
+
+    with (
+        patch("visual_qa._get_video_duration", return_value=9.6),
+        patch("visual_qa.extract_contact_sheet", side_effect=_fake_sheet),
+    ):
+        res = inspect_video_keyframes(
+            fake_mp4,
+            topic="Quadratic Graphs | Scene 1: Parabola Vertex",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_OkCompletions())),
+            single_scene=True,
+            hold_intervals=[(5.3, 6.9), (7.6, 9.6)],
+        )
+
+    assert res.passed is True
+    msgs = captured_messages[0]
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "system"
+    assert "Check ONLY for real visual defects" in msgs[0]["content"]
+    assert "5.9s" not in msgs[0]["content"]
+    assert "Quadratic Graphs" not in msgs[0]["content"]
+    assert msgs[1]["role"] == "user"
+    user_text = msgs[1]["content"][0]["text"]
+    assert "Quadratic Graphs | Scene 1: Parabola Vertex" in user_text
+    assert "5.9s" in user_text
+    assert "Check ONLY for real visual defects" not in user_text
+
+    seen_vqa_topics: list[str] = []
+
+    def _capture_vqa(mp4_path, topic, **kwargs):
+        seen_vqa_topics.append(topic)
+        return VisualQAResult(passed=True)
+
+    with (
+        patch("renderer.subprocess.run", side_effect=lambda cmd, **kw: _write_fake_mp4_in_media(cmd)),
+        patch("renderer.inspect_video_keyframes", side_effect=_capture_vqa),
+    ):
+        rres = render_with_self_healing(
+            topic="LONG CODE PROMPT with self.wait() and FadeOut(*self.mobjects)",
+            vqa_topic="Short VQA Topic",
+            agent=_StubAgent(VALID_SCENE_A, []),
+            output_dir=tmp_path,
+            max_attempts=1,
+            enable_layout_guard=False,
+            enable_visual_qa=True,
+        )
+
+    assert rres.success is True
+    assert seen_vqa_topics == ["Short VQA Topic"]
+
+
+def test_renderer_does_not_duplicate_latest_error_in_failure_history(
+    tmp_path: Path,
+) -> None:
+    bad_ast = "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): MathTex('x')\n"
+    repair_calls: list[dict] = []
+
+    class _RecordingAgent:
+        config = SimpleNamespace(provider="gemini", model="gemini-3.5-flash-lite")
+
+        def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
+            return bad_ast
+
+        def repair_scene_code(
+            self,
+            topic: str,
+            broken_code: str,
+            error_feedback: str,
+            *,
+            attempt: int = 2,
+            failure_history: list[str] | None = None,
+            skeleton_ctx: str | None = None,
+        ) -> str:
+            repair_calls.append(
+                {
+                    "attempt": attempt,
+                    "error_feedback": error_feedback,
+                    "failure_history": list(failure_history or []),
+                }
+            )
+            return VALID_SCENE_A
+
+    vqa_seq = [
+        VisualQAResult(passed=False, issues=["Label clipped on right edge"], suggested_fix="Shift left"),
+        VisualQAResult(passed=True),
+    ]
+
+    with (
+        patch("renderer.subprocess.run", side_effect=lambda cmd, **kw: _write_fake_mp4_in_media(cmd)),
+        patch("renderer.inspect_video_keyframes", side_effect=vqa_seq),
+    ):
+        res = render_with_self_healing(
+            topic="Torque",
+            agent=_RecordingAgent(),
+            output_dir=tmp_path,
+            max_attempts=3,
+            enable_layout_guard=False,
+            enable_visual_qa=True,
+        )
+
+    assert res.success is True
+    assert [c["attempt"] for c in repair_calls] == [2, 3]
+    assert "AST validation failed" in repair_calls[0]["error_feedback"]
+    assert repair_calls[0]["failure_history"] == []
+    assert "Multimodal Visual QA rejected keyframes" in repair_calls[1]["error_feedback"]
+    assert len(repair_calls[1]["failure_history"]) == 1
+    assert "Attempt 1: AST validation failed" in repair_calls[1]["failure_history"][0]

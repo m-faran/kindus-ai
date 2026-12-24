@@ -111,7 +111,7 @@ Schema:
 }
 """
 
-REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Python script.
+_BASE_REPAIR_SYSTEM_PROMPT = """You are repairing a broken Manim Community (v0.18+) Python script.
 
 Fix ONLY the exact error shown in the validation or Manim traceback while strictly preserving:
 1. ZERO LATEX: NEVER use `MathTex`, `Tex`, `Title`, `DecimalNumber`, `Integer`, `Variable`, `.add_coordinates()`, `include_numbers=True`, or `axes.get_graph_label(...)`. Pass explicit `Text(...)` objects to `axes.get_axis_labels(...)`. Format math/chemistry/nuclear symbols with Unicode (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻`, `₀₁₂₃₄₅₆₇₈₉`, `α`, `β`, `γ`, `→`), never flat ASCII like `Ca2+` or `A Z X*`.
@@ -123,6 +123,14 @@ Fix ONLY the exact error shown in the validation or Manim traceback while strict
 
 Output ONLY the complete, fixed raw Python script (no markdown fences, no commentary).
 """
+
+REPAIR_SYSTEM_PROMPT = (
+    f"{_BASE_REPAIR_SYSTEM_PROMPT}\n"
+    "7. EXACT `manim_layout.py` & `Axes.get_area` SIGNATURES (DO NOT GUESS KWARGS):\n"
+    f"{_HELPER_SIGNATURES}\n"
+    if _HELPER_SIGNATURES
+    else _BASE_REPAIR_SYSTEM_PROMPT
+)
 
 AXES_PLOT_SPEC_SYSTEM_PROMPT = """You are an expert STEM visualization designer outputting a compact typed JSON specification for a deterministic Manim `axes_plot` compiler.
 
@@ -417,17 +425,25 @@ def build_scene_prompt(
     target_duration_seconds: float | None = None,
     shared_continuity: SharedContinuity | None = None,
     previous_summaries: list[str] | None = None,
+    *,
+    include_code_hints: bool = True,
 ) -> str:
-    """Build a focused Stage B codegen prompt from a Stage A SceneSpec, StyleGuide, and continuity state."""
-    primitives = ", ".join(scene.recommended_primitives) if scene.recommended_primitives else "Text, Dot, Arrow"
+    """Build a focused Stage B prompt from a Stage A SceneSpec, StyleGuide, and continuity state."""
+    archetype_line = (
+        f"Layout Archetype: {scene.visual_archetype} (prefer `manim_layout` builders matching the skeleton)"
+        if include_code_hints
+        else f"Layout Archetype: {scene.visual_archetype}"
+    )
     parts = [
         f"Lesson Topic: {lesson_topic}",
         f"Scene {scene.scene_number} of {total_scenes}: {scene.scene_title}",
-        f"Layout Archetype: {scene.visual_archetype} (prefer `manim_layout` builders matching the skeleton)",
+        archetype_line,
         f"Visual Instructions: {scene.visual_instructions}",
         f"Key Caption / Takeaway to display cleanly at the bottom: {scene.caption_summary}",
-        f"Recommended Manim primitives: {primitives}",
     ]
+    if include_code_hints:
+        primitives = ", ".join(scene.recommended_primitives) if scene.recommended_primitives else "Text, Dot, Arrow"
+        parts.append(f"Recommended Manim primitives: {primitives}")
     if scene.narration_script:
         parts.append(f"Voiceover Narration Script (visuals must illustrate this): {scene.narration_script}")
     if scene.transition_note:
@@ -469,17 +485,28 @@ def build_scene_prompt(
     elif previous_summary:
         parts.append(f"Context from previous scene: {previous_summary}")
     if target_duration_seconds is not None:
+        if include_code_hints:
+            parts.append(
+                f"Target animation duration: pace your animations and self.wait() pauses to total "
+                f"approximately {target_duration_seconds:.1f} seconds so the visuals align smoothly with the voiceover, "
+                "and keep the culminating visual diagram and final takeaway caption visible during the final self.wait() "
+                "(NEVER call FadeOut(*self.mobjects) at the end of the scene)."
+            )
+        else:
+            parts.append(
+                f"Target animation duration: approximately {target_duration_seconds:.1f} seconds to align "
+                "smoothly with the voiceover, keeping the culminating visual diagram and final takeaway caption visible at the end."
+            )
+    elif include_code_hints:
         parts.append(
-            f"Target animation duration: pace your animations and self.wait() pauses to total "
-            f"approximately {target_duration_seconds:.1f} seconds so the visuals align smoothly with the voiceover, "
+            "Keep this scene self-contained, 6-10 seconds long, visually uncluttered, "
             "and keep the culminating visual diagram and final takeaway caption visible during the final self.wait() "
             "(NEVER call FadeOut(*self.mobjects) at the end of the scene)."
         )
     else:
         parts.append(
             "Keep this scene self-contained, 6-10 seconds long, visually uncluttered, "
-            "and keep the culminating visual diagram and final takeaway caption visible during the final self.wait() "
-            "(NEVER call FadeOut(*self.mobjects) at the end of the scene)."
+            "and keep the culminating visual diagram and final takeaway caption visible at the end."
         )
     return "\n".join(parts)
 
@@ -920,22 +947,17 @@ class ManimAgent:
     ) -> str:
         """Patch a broken Manim script with failure ledger, live signatures, and Attempt-3 escalation."""
         smart_context = build_repair_context(broken_code, error_feedback)
-        sections = [f"Topic: {topic}"]
-        ledger = format_failure_ledger(failure_history)
-        if ledger:
-            sections.append(
-                "Prior Attempts Failure Ledger (do NOT repeat these earlier errors):\n" + ledger
-            )
-        helper_sigs = format_helper_signatures()
-        if helper_sigs:
-            sections.append(
-                "Exact `manim_layout.py` & `Axes.get_area` Signatures (DO NOT guess kwargs):\n"
-                + helper_sigs
-            )
+        sections: list[str] = []
         if skeleton_ctx and skeleton_ctx.strip():
             sections.append(
                 "Layout Archetype Skeleton (preserve this safe 3-zone structure):\n"
                 + skeleton_ctx.strip()
+            )
+        sections.append(f"Topic: {topic}")
+        ledger = format_failure_ledger(failure_history)
+        if ledger:
+            sections.append(
+                "Prior Attempts Failure Ledger (do NOT repeat these earlier errors):\n" + ledger
             )
         sections.append(smart_context)
         sections.append(

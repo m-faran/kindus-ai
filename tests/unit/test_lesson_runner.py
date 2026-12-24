@@ -125,13 +125,11 @@ def test_renderer_passes_attempt_failure_history_and_skeleton_ctx(tmp_path: Path
     assert res.success is True
     assert res.attempts == 3
     assert [c["attempt"] for c in repair_calls] == [2, 3]
-    assert len(repair_calls[0]["failure_history"]) == 1
-    assert "Attempt 1: AST validation failed" in repair_calls[0]["failure_history"][0]
+    assert repair_calls[0]["failure_history"] == []
     assert repair_calls[0]["skeleton_ctx"] == "Skeleton geometric_diagram"
 
-    assert len(repair_calls[1]["failure_history"]) == 2
+    assert len(repair_calls[1]["failure_history"]) == 1
     assert "Attempt 1: AST validation failed" in repair_calls[1]["failure_history"][0]
-    assert "Attempt 2: Multimodal Visual QA rejected keyframes" in repair_calls[1]["failure_history"][1]
     assert repair_calls[1]["skeleton_ctx"] == "Skeleton geometric_diagram"
 
 
@@ -275,3 +273,93 @@ def test_execute_lesson_scenes_propagates_failure_when_replan_raises(tmp_path: P
                 enable_tts=False,
                 strict=True,
             )
+
+
+def test_execute_lesson_scenes_omits_code_hints_for_axes_and_sends_concise_vqa_topic(
+    tmp_path: Path,
+) -> None:
+    from schemas import AxesPlotSpec, PlotCurveSpec, SharedContinuity, StyleGuide
+
+    plan = LessonPlan(
+        topic="Quadratic Graphs",
+        target_grade="high school",
+        style_guide=StyleGuide(),
+        shared_continuity=SharedContinuity(canonical_equations=["y = x^2"]),
+        scenes=[
+            SceneSpec(
+                scene_number=1,
+                scene_title="Parabola Vertex",
+                visual_archetype="axes_plot",
+                visual_instructions="Plot y = x^2 on [-3, 3] and highlight the vertex at (0, 0).",
+                caption_summary="The vertex sits at the origin.",
+                narration_script="Notice the vertex sits at the origin.",
+                recommended_primitives=["Axes", "Dot"],
+            )
+            for _ in range(3)
+        ],
+    )
+    for idx, sc in enumerate(plan.scenes, start=1):
+        sc.scene_number = idx
+
+    axes_prompts: list[str] = []
+    render_calls: list[dict] = []
+    mp4 = tmp_path / "ok.mp4"
+    mp4.write_bytes(b"mp4")
+
+    class _FakeAxesCoder:
+        def generate_axes_plot_spec(self, scene_prompt: str, **kwargs) -> AxesPlotSpec:
+            axes_prompts.append(scene_prompt)
+            return AxesPlotSpec(
+                title="Parabola Vertex",
+                x_range=[-3, 3, 1],
+                y_range=[-1, 9, 2],
+                curves=[PlotCurveSpec(expr="x**2", label="y = x^2", color="BLUE")],
+                captions=["The vertex sits at the origin."],
+            )
+
+    def _fake_render(**kwargs) -> RenderResult:
+        render_calls.append(kwargs)
+        return RenderResult(
+            success=True,
+            topic=kwargs["topic"],
+            provider="gemini",
+            model="m",
+            mp4_path=str(mp4),
+            attempts=1,
+            duration_seconds=1.0,
+            visual_qa_passed=True,
+        )
+
+    with (
+        patch("lesson_runner.render_with_self_healing", side_effect=_fake_render),
+        patch("lesson_runner.stitch_videos", side_effect=lambda mp4s, out, **kw: out.write_bytes(b"final")),
+        patch("lesson_runner.probe_mp4", return_value={"duration_seconds": 10.0, "pix_fmt": "yuv420p"}),
+    ):
+        res = execute_lesson_scenes(
+            plan=plan,
+            work_dir=tmp_path / "work",
+            final_mp4_path=tmp_path / "final.mp4",
+            coder=_FakeAxesCoder(),
+            max_attempts=3,
+            enable_tts=False,
+            strict=True,
+        )
+
+    assert res.success is True
+    assert len(axes_prompts) == 3
+    for ap in axes_prompts:
+        assert "Parabola Vertex" in ap
+        assert "self.wait()" not in ap
+        assert "FadeOut(*self.mobjects)" not in ap
+        assert "manim_layout" not in ap
+        assert "Recommended Manim primitives" not in ap
+
+    assert len(render_calls) == 3
+    vqa_topic = render_calls[0].get("vqa_topic")
+    assert vqa_topic is not None
+    assert "Quadratic Graphs" in vqa_topic
+    assert "Parabola Vertex" in vqa_topic
+    assert "The vertex sits at the origin." in vqa_topic
+    assert "self.wait()" not in vqa_topic
+    assert "FadeOut(*self.mobjects)" not in vqa_topic
+    assert "Visual Instructions:" not in vqa_topic
