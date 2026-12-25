@@ -1,0 +1,331 @@
+"""Unit tests for AgentLLMClient tool calling, telemetry, cooldowns, and structured parsing."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from openai import APIStatusError, APITimeoutError, BadRequestError, RateLimitError
+from openai.types.chat import ChatCompletionMessageToolCall
+from openai.types.chat.chat_completion_message_tool_call import Function
+from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
+from pydantic import BaseModel
+
+import agent as legacy_agent
+from agent import LLMConfig
+from kindus_agent import AgentLLMClient, ToolCallRequest
+
+pytestmark = pytest.mark.unit
+
+
+class _SampleDecision(BaseModel):
+    action: str
+    confidence: float
+
+
+def _make_config() -> LLMConfig:
+    return LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid/v1",
+        api_key="test-key",
+        model="coder-fallback",
+        planner_model="planner-primary",
+        planner_fallback_model="planner-secondary",
+        planner_tertiary_model="planner-tertiary",
+        repair_model="coder-fallback",
+        repair_escalation_model="worker-primary",
+        repair_escalation_fallback_model="worker-secondary",
+    )
+
+
+def _http_error(cls: type[APIStatusError], status_code: int, message: str = "error") -> APIStatusError:
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    response = httpx.Response(status_code=status_code, request=request)
+    return cls(message=message, response=response, body={"error": {"message": message}})
+
+
+def _timeout_error() -> APITimeoutError:
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    return APITimeoutError(request=request)
+
+
+def _fake_completion(
+    *,
+    content: str = "",
+    tool_calls: list[Any] | None = None,
+    usage: Any = None,
+    finish_reason: str = "stop",
+    parsed: Any = None,
+) -> Any:
+    msg = SimpleNamespace(content=content, tool_calls=tool_calls, parsed=parsed)
+    choice = SimpleNamespace(message=msg, finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice], usage=usage)
+
+
+class _FakeCompletions:
+    def __init__(self, create_handler=None, parse_handler=None) -> None:
+        self._create_handler = create_handler
+        self._parse_handler = parse_handler
+        self.create_calls: list[dict[str, Any]] = []
+        self.parse_calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.create_calls.append(kwargs)
+        assert self._create_handler is not None
+        return self._create_handler(kwargs)
+
+    def parse(self, **kwargs: Any) -> Any:
+        self.parse_calls.append(kwargs)
+        assert self._parse_handler is not None
+        return self._parse_handler(kwargs)
+
+
+def _fake_client(create_handler=None, parse_handler=None) -> tuple[Any, _FakeCompletions]:
+    completions = _FakeCompletions(create_handler=create_handler, parse_handler=parse_handler)
+    return SimpleNamespace(chat=SimpleNamespace(completions=completions)), completions
+
+
+def test_chat_with_tools_parses_tool_calls_and_cached_tokens_telemetry() -> None:
+    tool_call = ChatCompletionMessageToolCall(
+        id="call_abc123",
+        type="function",
+        function=Function(name="search_curriculum", arguments='{"query":"Hooke law"}'),
+    )
+    usage = CompletionUsage(
+        prompt_tokens=2400,
+        completion_tokens=120,
+        total_tokens=2520,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=1800),
+    )
+    fake_sdk, completions = _fake_client(
+        create_handler=lambda _: _fake_completion(
+            content="Searching OpenStax first.",
+            tool_calls=[tool_call],
+            usage=usage,
+            finish_reason="tool_calls",
+        )
+    )
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    result = llm.chat_with_tools(
+        messages=[{"role": "system", "content": "System"}, {"role": "user", "content": "Go"}],
+        tools=[{"type": "function", "function": {"name": "search_curriculum", "parameters": {}}}],
+        role_label="Orchestrator",
+        slot0_sha256="deadbeef",
+    )
+
+    assert result.model_used == "planner-primary"
+    assert result.content == "Searching OpenStax first."
+    assert result.finish_reason == "tool_calls"
+    assert result.tool_calls == [
+        ToolCallRequest(
+            call_id="call_abc123",
+            name="search_curriculum",
+            arguments_json='{"query":"Hooke law"}',
+        )
+    ]
+    assert result.raw_assistant_message["role"] == "assistant"
+    assert result.raw_assistant_message["tool_calls"][0]["id"] == "call_abc123"
+    assert result.usage.prompt_tokens == 2400
+    assert result.usage.cached_tokens == 1800
+    assert result.usage.completion_tokens == 120
+    assert result.usage.total_tokens == 2520
+    assert result.usage.cached_tokens_supported is True
+    assert result.usage.model == "planner-primary"
+    assert result.usage.slot0_sha256 == "deadbeef"
+    assert completions.create_calls[0]["model"] == "planner-primary"
+
+
+def test_chat_with_tools_handles_missing_prompt_tokens_details() -> None:
+    usage = CompletionUsage(prompt_tokens=500, completion_tokens=50, total_tokens=550)
+    fake_sdk, _ = _fake_client(
+        create_handler=lambda _: _fake_completion(content="Done.", usage=usage)
+    )
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    result = llm.chat_with_tools(
+        messages=[{"role": "user", "content": "Hello"}],
+        role_label="Worker",
+    )
+
+    assert result.model_used == "worker-primary"
+    assert result.tool_calls == []
+    assert "tool_calls" not in result.raw_assistant_message
+    assert result.usage.cached_tokens == 0
+    assert result.usage.cached_tokens_supported is False
+
+
+def test_rate_limit_429_triggers_isolated_cooldown_without_mutating_legacy_agent() -> None:
+    legacy_agent.reset_model_cooldowns()
+    calls: list[str] = []
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "planner-primary":
+            raise _http_error(RateLimitError, 429, "quota exceeded")
+        return _fake_completion(content=f"ok from {model}")
+
+    fake_sdk, _ = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk, cooldown_seconds=60.0)
+
+    first = llm.chat_with_tools(messages=[{"role": "user", "content": "1"}], role_label="Planner")
+    second = llm.chat_with_tools(messages=[{"role": "user", "content": "2"}], role_label="Planner")
+
+    assert first.model_used == "planner-secondary"
+    assert second.model_used == "planner-secondary"
+    assert calls == ["planner-primary", "planner-secondary", "planner-secondary"]
+    assert legacy_agent._MODEL_COOLDOWN_UNTIL == {}
+
+    llm.reset_cooldowns()
+    third = llm.chat_with_tools(messages=[{"role": "user", "content": "3"}], role_label="Planner")
+    assert third.model_used == "planner-secondary"
+    assert calls == [
+        "planner-primary",
+        "planner-secondary",
+        "planner-secondary",
+        "planner-primary",
+        "planner-secondary",
+    ]
+
+
+def test_two_streak_503_or_timeout_triggers_cooldown() -> None:
+    calls: list[str] = []
+    primary_failures = [
+        _http_error(APIStatusError, 503, "service unavailable"),
+        _timeout_error(),
+    ]
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "worker-primary":
+            raise primary_failures.pop(0)
+        return _fake_completion(content=f"served by {model}")
+
+    fake_sdk, _ = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk, cooldown_seconds=60.0)
+
+    r1 = llm.chat_with_tools(messages=[{"role": "user", "content": "1"}], role_label="Worker")
+    r2 = llm.chat_with_tools(messages=[{"role": "user", "content": "2"}], role_label="Worker")
+    r3 = llm.chat_with_tools(messages=[{"role": "user", "content": "3"}], role_label="Worker")
+
+    assert [r1.model_used, r2.model_used, r3.model_used] == [
+        "worker-secondary",
+        "worker-secondary",
+        "worker-secondary",
+    ]
+    assert calls == [
+        "worker-primary",
+        "worker-secondary",
+        "worker-primary",
+        "worker-secondary",
+        "worker-secondary",
+    ]
+
+
+def test_chat_with_tools_strips_strict_and_additional_properties_on_bad_request() -> None:
+    def handler(kwargs: dict[str, Any]) -> Any:
+        tool_fn = kwargs["tools"][0]["function"]
+        if "strict" in tool_fn or "additionalProperties" in tool_fn["parameters"]:
+            raise _http_error(
+                BadRequestError,
+                400,
+                "Invalid schema: strict and additionalProperties are not supported",
+            )
+        return _fake_completion(content="Recovered after stripping strict.")
+
+    fake_sdk, completions = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "validate_scene_code",
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"code": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    result = llm.chat_with_tools(
+        messages=[{"role": "user", "content": "Check"}],
+        tools=tools,
+        role_label="Worker",
+    )
+
+    assert result.content == "Recovered after stripping strict."
+    assert len(completions.create_calls) == 2
+    assert "strict" not in completions.create_calls[1]["tools"][0]["function"]
+    assert "additionalProperties" not in completions.create_calls[1]["tools"][0]["function"]["parameters"]
+
+
+def test_parse_structured_native_parse_and_bad_request_json_fallback() -> None:
+    usage = CompletionUsage(
+        prompt_tokens=300,
+        completion_tokens=40,
+        total_tokens=340,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=150),
+    )
+
+    native_sdk, _ = _fake_client(
+        parse_handler=lambda _: _fake_completion(
+            parsed=_SampleDecision(action="render", confidence=0.95),
+            usage=usage,
+        )
+    )
+    llm_native = AgentLLMClient(_make_config(), client=native_sdk)
+    decision, telemetry = llm_native.parse_structured(
+        messages=[{"role": "user", "content": "Decide"}],
+        response_model=_SampleDecision,
+        role_label="Orchestrator",
+        slot0_sha256="hash1",
+    )
+    assert decision == _SampleDecision(action="render", confidence=0.95)
+    assert telemetry.cached_tokens == 150
+    assert telemetry.cached_tokens_supported is True
+    assert telemetry.slot0_sha256 == "hash1"
+
+    fallback_sdk, completions = _fake_client(
+        parse_handler=lambda _: (_ for _ in ()).throw(
+            _http_error(BadRequestError, 400, "response_format json_schema unsupported")
+        ),
+        create_handler=lambda _: _fake_completion(
+            content='```json\n{"action": "reflect", "confidence": 0.8}\n```',
+            usage=CompletionUsage(prompt_tokens=200, completion_tokens=25, total_tokens=225),
+        ),
+    )
+    llm_fallback = AgentLLMClient(_make_config(), client=fallback_sdk)
+    decision_fb, telemetry_fb = llm_fallback.parse_structured(
+        messages=[{"role": "user", "content": "Decide"}],
+        response_model=_SampleDecision,
+        role_label="Worker",
+    )
+    assert decision_fb == _SampleDecision(action="reflect", confidence=0.8)
+    assert telemetry_fb.prompt_tokens == 200
+    assert telemetry_fb.cached_tokens_supported is False
+    assert len(completions.parse_calls) == 1
+    assert len(completions.create_calls) == 1
+
+
+def test_default_candidates_deduplicates_per_role() -> None:
+    cfg = _make_config()
+    llm = AgentLLMClient(cfg, client=SimpleNamespace())
+    assert llm.default_candidates("Orchestrator") == [
+        "planner-primary",
+        "planner-secondary",
+        "planner-tertiary",
+        "coder-fallback",
+    ]
+    assert llm.default_candidates("Worker") == [
+        "worker-primary",
+        "worker-secondary",
+        "coder-fallback",
+    ]
+    assert llm.default_candidates("Agent") == ["coder-fallback"]
