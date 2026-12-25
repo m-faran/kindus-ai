@@ -1,0 +1,412 @@
+"""Unit tests for kindus_agent.tools registry, sandbox confinement, and adapters."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+import visual_qa
+from kindus_agent.tools import (
+    RunSandbox,
+    SandboxPathError,
+    ToolRegistry,
+    build_default_tool_registry,
+    register_manim_tools,
+    register_media_tools,
+)
+from kindus_agent.types import ToolCallRequest, ToolObservation
+
+pytestmark = pytest.mark.unit
+
+_EXPECTED_TOOLS = [
+    "compile_axes_plot",
+    "extract_contact_sheet",
+    "get_layout_skeleton",
+    "inspect_keyframes_vqa",
+    "inspect_manim_api",
+    "mux_scene_audio",
+    "render_scene_guarded",
+    "stitch_lesson",
+    "synthesize_audio",
+    "validate_scene_code",
+]
+
+
+def _quadratic_axes_args(output_name: str = "quad_scene.py") -> dict:
+    return {
+        "spec": {
+            "title": "Quadratic Vertex Form",
+            "x_range": [-1, 5, 1],
+            "y_range": [0, 10, 2],
+            "x_label": "x",
+            "y_label": "f(x)",
+            "x_ticks": [0, 2, 4],
+            "y_ticks": [2, 4, 8],
+            "curves": [
+                {
+                    "expr": "(x - 2)**2 + 1",
+                    "label": "f(x)",
+                    "color": "YELLOW",
+                }
+            ],
+            "points_on_curve": [
+                {
+                    "curve_index": 0,
+                    "x": 2.0,
+                    "label": "Vertex (2, 1)",
+                    "color": "ORANGE",
+                }
+            ],
+            "equation_box": "f(x) = (x - 2)^2 + 1",
+            "captions": [
+                "The vertex at (2, 1) marks the minimum value of the parabola."
+            ],
+        },
+        "output_name": output_name,
+    }
+
+
+def _call(
+    registry: ToolRegistry,
+    name: str,
+    arguments: dict | str,
+    call_id: str = "call_1",
+) -> ToolObservation:
+    args_json = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    return registry.dispatch(
+        ToolCallRequest(call_id=call_id, name=name, arguments_json=args_json)
+    )
+
+
+def test_all_registered_tools_export_valid_deterministic_openai_schemas(tmp_path: Path) -> None:
+    sandbox_a = RunSandbox("run_a", base_dir=tmp_path)
+    registry_a = build_default_tool_registry(sandbox_a)
+
+    sandbox_b = RunSandbox("run_b", base_dir=tmp_path)
+    registry_b = ToolRegistry(sandbox_b)
+    register_media_tools(registry_b)
+    register_manim_tools(registry_b)
+
+    assert registry_a.tool_names() == _EXPECTED_TOOLS
+    assert registry_b.tool_names() == _EXPECTED_TOOLS
+
+    tools_a = registry_a.openai_tools()
+    tools_b = registry_b.openai_tools()
+    assert len(tools_a) == len(_EXPECTED_TOOLS)
+    assert [t["function"]["name"] for t in tools_a] == _EXPECTED_TOOLS
+    assert json.dumps(tools_a, sort_keys=True) == json.dumps(tools_b, sort_keys=True)
+
+    for tool in tools_a:
+        assert tool["type"] == "function"
+        fn = tool["function"]
+        assert isinstance(fn["name"], str) and fn["name"]
+        assert isinstance(fn["description"], str) and fn["description"]
+        assert fn["parameters"]["type"] == "object"
+
+
+def test_sandbox_path_confinement_rejects_traversal_absolute_and_symlink_escapes(
+    tmp_path: Path,
+) -> None:
+    for unsafe_run_id in ("", " ", "../escape", "a/b", "a\\b", ".", ".."):
+        with pytest.raises(SandboxPathError):
+            RunSandbox(unsafe_run_id, base_dir=tmp_path)
+
+    sandbox = RunSandbox("run_confined", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    outside_file = tmp_path / "secret.py"
+    outside_file.write_text("print('outside')", encoding="utf-8")
+    escape_link = sandbox.artifacts_dir / "escape_link.py"
+    escape_link.symlink_to(outside_file)
+
+    for bad_path in (
+        "../escape.py",
+        "artifacts/../../escape.py",
+        "/etc/passwd",
+        str(outside_file),
+        "escape_link.py",
+        "artifacts/escape_link.py",
+    ):
+        obs = _call(registry, "validate_scene_code", {"artifact_path": bad_path})
+        assert obs.ok is False
+        assert obs.error_code == "path_violation"
+        assert len(obs.to_tool_message_content()) < 2_500
+
+    obs_write = _call(registry, "compile_axes_plot", _quadratic_axes_args(output_name="../evil.py"))
+    assert obs_write.ok is False
+    assert obs_write.error_code == "path_violation"
+
+    obs_stitch = _call(
+        registry,
+        "stitch_lesson",
+        {"scene_paths": ["../outside.mp4"], "output_name": "lesson.mp4"},
+    )
+    assert obs_stitch.ok is False
+    assert obs_stitch.error_code == "path_violation"
+
+
+def test_malformed_args_and_unknown_tool_return_structured_errors(tmp_path: Path) -> None:
+    sandbox = RunSandbox("run_errors", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    unknown = _call(registry, "nonexistent_tool", {"x": 1}, call_id="c_unknown")
+    assert unknown.ok is False
+    assert unknown.error_code == "unknown_tool"
+    assert unknown.call_id == "c_unknown"
+
+    bad_json = _call(registry, "get_layout_skeleton", "{not valid json", call_id="c_json")
+    assert bad_json.ok is False
+    assert bad_json.error_code == "validation_error"
+
+    non_object = _call(registry, "get_layout_skeleton", "[1, 2, 3]", call_id="c_list")
+    assert non_object.ok is False
+    assert non_object.error_code == "validation_error"
+
+    bad_enum = _call(
+        registry,
+        "get_layout_skeleton",
+        {"archetype": "not_a_real_archetype"},
+        call_id="c_enum",
+    )
+    assert bad_enum.ok is False
+    assert bad_enum.error_code == "validation_error"
+
+    extra_field = _call(
+        registry,
+        "get_layout_skeleton",
+        {"archetype": "axes_plot", "unexpected": True},
+        call_id="c_extra",
+    )
+    assert extra_field.ok is False
+    assert extra_field.error_code == "validation_error"
+
+
+def test_compile_axes_plot_and_validate_scene_code_roundtrip(tmp_path: Path) -> None:
+    sandbox = RunSandbox("run_axes", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    compiled = _call(registry, "compile_axes_plot", _quadratic_axes_args(), call_id="c_compile")
+    assert compiled.ok is True
+    assert compiled.error_code is None
+    assert compiled.truncated is False
+    assert len(compiled.artifacts) == 1
+    art = compiled.artifacts[0]
+    assert art.kind == "manim_source"
+    assert art.byte_size > 200
+    assert len(art.sha256) == 64
+
+    disk_path = sandbox.resolve_path(art.path)
+    assert disk_path.exists()
+    assert "make_equation_box" in disk_path.read_text(encoding="utf-8")
+
+    validated = _call(
+        registry,
+        "validate_scene_code",
+        {"artifact_path": art.path},
+        call_id="c_validate",
+    )
+    assert validated.ok is True
+    assert validated.error_code is None
+    assert validated.payload["valid"] is True
+    assert validated.payload["errors"] == []
+
+    skel = _call(registry, "get_layout_skeleton", {"archetype": "energy_stack"}, call_id="c_skel")
+    assert skel.ok is True
+    assert skel.payload["archetype"] == "energy_stack"
+    assert len(skel.artifacts) == 1
+    assert sandbox.resolve_path(skel.artifacts[0].path).exists()
+
+    api_obs = _call(
+        registry,
+        "inspect_manim_api",
+        {"code": "axes.plot(lambda x: x**2)", "include_helpers": True, "max_sigs": 3},
+        call_id="c_api",
+    )
+    assert api_obs.ok is True
+    assert len(api_obs.to_tool_message_content()) < 2_500
+
+
+def test_broken_manim_code_returns_validation_failed_with_concrete_errors(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("run_broken", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    broken_code = """from manim import *
+
+class GeneratedScene(Scene):
+    def construct(self):
+        eq = MathTex("x^2")
+        self.play(GrowFromBottom(eq))
+"""
+    obs = _call(registry, "validate_scene_code", {"code": broken_code}, call_id="c_broken")
+    assert obs.ok is False
+    assert obs.error_code == "validation_failed"
+    assert obs.payload["valid"] is False
+    joined_errors = "\n".join(obs.payload["errors"])
+    assert "MathTex" in joined_errors
+    assert "GrowFromBottom" in joined_errors
+
+
+def test_oversized_payload_projects_under_budget_with_overflow_artifact(tmp_path: Path) -> None:
+    sandbox = RunSandbox("run_overflow", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox, max_observation_chars=2_400)
+
+    class NoisyArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        size: int = 12_000
+
+    def _noisy_handler(args: NoisyArgs, _sb: RunSandbox) -> ToolObservation:
+        return ToolObservation(
+            call_id="",
+            tool_name="noisy_tool",
+            ok=True,
+            summary="Noisy output " + ("A" * 500),
+            payload={
+                "stdout": "L" * args.size,
+                "extra_blob": "Z" * 4_000,
+            },
+        )
+
+    registry.register(
+        name="noisy_tool",
+        description="Emit oversized payload to test deterministic projection.",
+        args_model=NoisyArgs,
+        handler=_noisy_handler,
+    )
+
+    obs = _call(registry, "noisy_tool", {"size": 12_500}, call_id="call_big_01")
+    serialized = obs.to_tool_message_content()
+
+    assert obs.ok is True
+    assert obs.truncated is True
+    assert len(serialized) < 2_500
+    assert len(serialized.encode("utf-8")) < 4_096
+    assert obs.payload["truncated_keys"] == ["extra_blob", "stdout"]
+    assert obs.artifacts and obs.artifacts[-1].artifact_id == obs.payload["overflow_artifact_id"]
+
+    overflow_file = sandbox.resolve_path(obs.payload["overflow_path"])
+    assert overflow_file.exists()
+    raw = json.loads(overflow_file.read_text(encoding="utf-8"))
+    assert len(raw["payload"]["stdout"]) == 12_500
+    assert len(raw["payload"]["extra_blob"]) == 4_000
+
+
+def test_render_scene_guarded_failure_projects_focused_lines_without_progress_bars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = RunSandbox("run_render_fail", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    fake_stdout = (
+        "Animation 0:  10%|█         | 1/10 [00:00<00:01]\n"
+        "Animation 0: 100%|██████████| 10/10 [00:01<00:00]\n"
+    )
+    fake_stderr = (
+        "Rendering GuardedGeneratedScene\n"
+        "Traceback (most recent call last):\n"
+        '  File "scene_01.py", line 5, in construct\n'
+        "    self.play(Create(missing_obj))\n"
+        "NameError: name 'missing_obj' is not defined\n"
+    )
+
+    def _fake_run(*_args, **_kwargs):
+        return subprocess.CompletedProcess(
+            args=["manim"],
+            returncode=1,
+            stdout=fake_stdout,
+            stderr=fake_stderr,
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    source = (
+        "from manim import *\n\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        self.play(Create(missing_obj))\n"
+    )
+    obs = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": source, "scene_label": "scene_01"},
+        call_id="c_render_fail",
+    )
+    serialized = obs.to_tool_message_content()
+    assert obs.ok is False
+    assert obs.error_code == "render_failed"
+    assert obs.payload["exit_code"] == 1
+    focused = obs.payload["focused_error_lines"]
+    assert 1 <= len(focused) <= 25
+    assert not any("Animation 0:" in line for line in focused)
+    assert any("NameError" in line for line in focused)
+    assert len(serialized) < 2_500
+    assert len(serialized.encode("utf-8")) < 4_096
+
+    log_artifact = next(a for a in obs.artifacts if a.kind == "traceback")
+    log_text = sandbox.resolve_path(log_artifact.path).read_text(encoding="utf-8")
+    assert "NameError" in log_text
+
+
+def test_inspect_keyframes_vqa_uses_injected_client_and_registers_sheet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = RunSandbox("run_vqa", base_dir=tmp_path)
+    video_file = sandbox.artifacts_dir / "scene.mp4"
+    video_file.write_bytes(b"fake-mp4-bytes")
+
+    class _FakeCompletions:
+        def create(self, **_kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "passed": True,
+                                    "issues": [],
+                                    "suggested_fix": "",
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=_FakeCompletions())
+    )
+
+    def _fake_extract(_mp4: Path, out_png: Path, **_kwargs) -> Path:
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        return out_png
+
+    monkeypatch.setattr(visual_qa, "_get_video_duration", lambda _p: 4.0)
+    monkeypatch.setattr(visual_qa, "_pick_steady_timestamps", lambda *_a, **_kw: [1.0, 2.0, 3.0, 3.5])
+    monkeypatch.setattr(visual_qa, "extract_contact_sheet", _fake_extract)
+
+    registry = build_default_tool_registry(sandbox, vqa_client=fake_client)
+    obs = _call(
+        registry,
+        "inspect_keyframes_vqa",
+        {
+            "video_path": "artifacts/scene.mp4",
+            "topic": "Quadratic vertex form",
+            "contact_sheet_path": "vqa_sheet.png",
+        },
+        call_id="c_vqa",
+    )
+    assert obs.ok is True
+    assert obs.payload["passed"] is True
+    assert obs.payload["issues"] == []
+    assert obs.payload["contact_sheet_path"] == "artifacts/vqa_sheet.png"
+    assert len(obs.artifacts) == 1
+    assert obs.artifacts[0].kind == "contact_sheet_png"
+    assert len(obs.to_tool_message_content()) < 2_500
