@@ -88,7 +88,12 @@ def make_title(
     max_width: float = 10.2,
 ) -> Text:
     """Build a bounded top title kept clear of the top-right scene badge."""
-    mob = Text(text, font_size=font_size, color=resolve_color(color), font=font)
+    mob = Text(
+        _normalize_inline_latex_to_unicode(text),
+        font_size=font_size,
+        color=resolve_color(color),
+        font=font,
+    )
     if mob.width > max_width:
         mob.scale_to_fit_width(max_width)
     mob.to_edge(UP, buff=0.35)
@@ -118,7 +123,12 @@ class CaptionManager:
 
     def build(self, text: str) -> Text:
         """Create a fitted caption mobject positioned in the bottom caption band."""
-        cap = Text(text, font_size=self.font_size, color=self.color, font=self.font)
+        cap = Text(
+            _normalize_inline_latex_to_unicode(text),
+            font_size=self.font_size,
+            color=self.color,
+            font=self.font,
+        )
         if cap.width > self.max_width:
             cap.scale_to_fit_width(self.max_width)
         cap.to_edge(DOWN, buff=0.3)
@@ -307,6 +317,162 @@ _SQRT_PAREN_RE = re.compile(r"√\(([^()]+)\)")
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
 _MATH_NOTATION_RE = re.compile(r"[=^_⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂₃₄₅₆₇₈₉πθωΔαβγλμστφ√]")
 _LONG_WORD_RE = re.compile(r"\b[A-Za-z]{4,}\b")
+_SUPERSCRIPT_INV: dict[str, str] = {v: k for k, v in _SUPERSCRIPT_MAP.items()}
+_SUBSCRIPT_INV: dict[str, str] = {v: k for k, v in _SUBSCRIPT_MAP.items()}
+_TEX_TO_UNICODE_MAP: dict[str, str] = {
+    **{
+        tex.strip()[1:]: uni
+        for uni, tex in _UNICODE_TEX_MAP
+        if tex.strip().startswith("\\")
+    },
+    "rightarrow": "→",
+    "leq": "≤",
+    "geq": "≥",
+    "ne": "≠",
+    "circ": "°",
+}
+_GREEK_TEX_COMMANDS: frozenset[str] = frozenset(
+    {
+        "pi",
+        "theta",
+        "omega",
+        "Delta",
+        "alpha",
+        "beta",
+        "gamma",
+        "lambda",
+        "mu",
+        "sigma",
+        "tau",
+        "phi",
+    }
+)
+_INLINE_MATH_SPAN_RE = re.compile(
+    r"\$\$([^$]+?)\$\$|\\\((.+?)\\\)|\\\[(.+?)\\\]|\$([^$\n]+?)\$",
+    re.DOTALL,
+)
+_LATEX_WRAPPER_RE = re.compile(r"\\(frac|sqrt|text|mathrm|ce)\b[ \t]*")
+_DEGREE_SUP_RE = re.compile(r"\^(?:\{\\circ\}|\\circ\b)")
+_SUP_BRACED_RE = re.compile(r"\^\{([^{}]+)\}")
+_SUP_SINGLE_RE = re.compile(r"\^([0-9+-])")
+_SUB_BRACED_RE = re.compile(r"_\{([^{}]+)\}")
+_SUB_SINGLE_RE = re.compile(r"_([0-9])")
+_TEX_TOKEN_RE = re.compile(r"\\([A-Za-z]+)([ \t]*)")
+_GREEK_FOLLOW_RE = re.compile(r"[A-Za-z](?![a-z])")
+
+
+def _extract_braced_group(text: str, start: int) -> tuple[str, int] | None:
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    idx = start
+    while idx < len(text):
+        ch = text[idx]
+        if ch == "\\" and idx + 1 < len(text):
+            idx += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : idx], idx + 1
+        idx += 1
+    return None
+
+
+def _expand_latex_wrappers(text: str) -> str:
+    out: list[str] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        if text[idx] == "\\":
+            match = _LATEX_WRAPPER_RE.match(text, idx)
+            if match:
+                cmd = match.group(1)
+                pos = match.end()
+                if cmd == "frac":
+                    first = _extract_braced_group(text, pos)
+                    if first is not None:
+                        num, after_num = first
+                        while after_num < n and text[after_num] in " \t":
+                            after_num += 1
+                        second = _extract_braced_group(text, after_num)
+                        if second is not None:
+                            den, after_den = second
+                            out.append(f"{_expand_latex_wrappers(num)}/{_expand_latex_wrappers(den)}")
+                            idx = after_den
+                            continue
+                else:
+                    group = _extract_braced_group(text, pos)
+                    if group is not None:
+                        inner, after_inner = group
+                        expanded = _expand_latex_wrappers(inner)
+                        out.append(f"√({expanded})" if cmd == "sqrt" else expanded)
+                        idx = after_inner
+                        continue
+        out.append(text[idx])
+        idx += 1
+    return "".join(out)
+
+
+def _convert_latex_fragment(fragment: str, *, convert_scripts: bool) -> str:
+    converted = _expand_latex_wrappers(fragment)
+    converted = _DEGREE_SUP_RE.sub("°", converted)
+    converted = re.sub(r"\\[,;:]", " ", converted)
+    converted = converted.replace(r"\!", "")
+
+    def _replace_cmd(match: re.Match[str]) -> str:
+        cmd = match.group(1)
+        ws = match.group(2)
+        if cmd in ("left", "right"):
+            return ""
+        sym = _TEX_TO_UNICODE_MAP.get(cmd)
+        if sym is None:
+            return match.group(0)
+        if ws and cmd in _GREEK_TEX_COMMANDS and _GREEK_FOLLOW_RE.match(converted, match.end()):
+            return sym
+        return sym + ws
+
+    converted = _TEX_TOKEN_RE.sub(_replace_cmd, converted)
+    if convert_scripts:
+        converted = _SUP_BRACED_RE.sub(
+            lambda m: "".join(_SUPERSCRIPT_INV[c] for c in m.group(1))
+            if all(c in _SUPERSCRIPT_INV for c in m.group(1))
+            else m.group(0),
+            converted,
+        )
+        converted = _SUP_SINGLE_RE.sub(lambda m: _SUPERSCRIPT_INV[m.group(1)], converted)
+        converted = _SUB_BRACED_RE.sub(
+            lambda m: "".join(_SUBSCRIPT_INV[c] for c in m.group(1))
+            if all(c in _SUBSCRIPT_INV for c in m.group(1))
+            else m.group(0),
+            converted,
+        )
+        converted = _SUB_SINGLE_RE.sub(lambda m: _SUBSCRIPT_INV[m.group(1)], converted)
+    return re.sub(r"[ \t]{2,}", " ", converted)
+
+
+def _normalize_inline_latex_to_unicode(text: str) -> str:
+    if "$" not in text and "\\" not in text:
+        return text
+
+    saw_span = False
+
+    def _replace_span(match: re.Match[str]) -> str:
+        nonlocal saw_span
+        saw_span = True
+        inner = next(g for g in match.groups() if g is not None)
+        return _convert_latex_fragment(inner.strip(), convert_scripts=True)
+
+    normalized = _INLINE_MATH_SPAN_RE.sub(_replace_span, text)
+    if not saw_span:
+        if "\\" not in normalized:
+            return text
+        normalized = _convert_latex_fragment(normalized, convert_scripts=True)
+    elif "\\" in normalized:
+        normalized = _convert_latex_fragment(normalized, convert_scripts=False)
+    return re.sub(r"[ \t]{2,}", " ", normalized).strip()
 _MATH_FUNCTION_WORDS: frozenset[str] = frozenset(
     {
         "sin",

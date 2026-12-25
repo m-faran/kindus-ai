@@ -240,6 +240,50 @@ def test_compiled_axes_specs_pass_ast_validation() -> None:
 
 
 @pytest.mark.unit
+def test_vertical_line_constant_curve_coerces_to_parametric_vertical_line() -> None:
+    spec = AxesPlotSpec(
+        title="Quadratic Vertex and Axis of Symmetry",
+        x_range=[-1, 5, 1],
+        y_range=[-2, 6, 1],
+        curves=[
+            PlotCurveSpec(expr="x**2 - 4*x + 3", label="f(x) = x² - 4x + 3", color="BLUE"),
+            PlotCurveSpec(expr="2", label="x = 2", color="YELLOW"),
+        ],
+        captions=["The axis of symmetry is the vertical line x = 2."],
+    )
+
+    code = compile_axes_plot_scene(spec)
+    ast_res = validate_manim_code(code)
+    assert ast_res.valid, f"Compiled vertical line scene failed AST guard: {ast_res.errors}"
+    assert "import numpy as np" in code
+    assert "axes.plot_parametric_curve(lambda t: np.array([2.0, t, 0.0]), t_range=[-2.0, 6.0," in code
+    assert "axes.plot(lambda x: 2," not in code
+
+
+@pytest.mark.unit
+def test_horizontal_constant_curve_remains_horizontal_plot() -> None:
+    spec = AxesPlotSpec(
+        title="Action Potential Threshold",
+        x_range=[0, 10, 2],
+        y_range=[-80, 40, 20],
+        curves=[
+            PlotCurveSpec(expr="-55", label="Threshold y = -55", color="RED"),
+            PlotCurveSpec(expr="2", label="y = 2", color="GREEN"),
+            PlotCurveSpec(expr="-70", label="Resting", color="BLUE"),
+        ],
+        captions=["Horizontal constant reference lines stay horizontal."],
+    )
+
+    code = compile_axes_plot_scene(spec)
+    ast_res = validate_manim_code(code)
+    assert ast_res.valid, f"Compiled horizontal line scene failed AST guard: {ast_res.errors}"
+    assert "axes.plot(lambda x: -55," in code
+    assert "axes.plot(lambda x: 2," in code
+    assert "axes.plot(lambda x: -70," in code
+    assert "plot_parametric_curve" not in code
+
+
+@pytest.mark.unit
 def test_renderer_recompiles_axes_plot_before_raw_repair(tmp_path: Path) -> None:
     repair_calls: list[int] = []
     recompile_feedbacks: list[str] = []

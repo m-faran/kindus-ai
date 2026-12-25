@@ -5,12 +5,45 @@ from __future__ import annotations
 import math
 import re
 
-from schemas import AxesPlotSpec, StyleGuide, eval_safe_math_expr, validate_safe_math_expr
+from schemas import AxesPlotSpec, PlotCurveSpec, StyleGuide, eval_safe_math_expr, validate_safe_math_expr
 
 _MATH_MODULE_FUNCS = ("sin", "cos", "tan", "exp", "log10", "log", "sqrt")
 _MATH_MODULE_CONSTS = ("pi", "e")
 _FUNC_RE = re.compile(r"\b(" + "|".join(_MATH_MODULE_FUNCS) + r")\b")
 _CONST_RE = re.compile(r"\b(" + "|".join(_MATH_MODULE_CONSTS) + r")\b")
+_NUMERIC_CONST_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
+_VERTICAL_LINE_LABEL_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])x\s*=\s*([+-]?\d+(?:\.\d+)?)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _coerce_vertical_line_curve(curve: PlotCurveSpec, y_lo: float, y_hi: float) -> PlotCurveSpec:
+    if curve.is_parametric or curve.expr is None:
+        return curve
+    expr_str = curve.expr.strip()
+    if not _NUMERIC_CONST_RE.fullmatch(expr_str):
+        return curve
+    const_val = float(expr_str)
+    if not math.isfinite(const_val):
+        return curve
+    label_match = _VERTICAL_LINE_LABEL_RE.search(curve.label.replace("\u2212", "-"))
+    if label_match is None:
+        return curve
+    label_val = float(label_match.group(1))
+    if not math.isfinite(label_val) or abs(label_val - const_val) > 1e-6:
+        return curve
+    return curve.model_copy(
+        update={
+            "expr": None,
+            "x_expr": str(const_val),
+            "y_expr": "t",
+            "t_min": y_lo,
+            "t_max": y_hi,
+            "x_min": None,
+            "x_max": None,
+        }
+    )
 
 
 def _rewrite_math_expr(expr: str, *, var: str = "x") -> str:
@@ -173,9 +206,10 @@ def compile_axes_plot_scene(
     x_lo, x_hi, x_step = [float(v) for v in spec.x_range]
     y_lo, y_hi, y_step = [float(v) for v in spec.y_range]
 
-    has_parametric = any(curve.is_parametric for curve in spec.curves)
+    curves = [_coerce_vertical_line_curve(curve, y_lo, y_hi) for curve in spec.curves]
+    has_parametric = any(curve.is_parametric for curve in curves)
     curve_branches: list[list[tuple[float, float]]] = []
-    for curve in spec.curves:
+    for curve in curves:
         if curve.is_parametric:
             assert curve.x_expr is not None and curve.y_expr is not None
             assert curve.t_min is not None and curve.t_max is not None
@@ -253,7 +287,7 @@ def compile_axes_plot_scene(
 
     lines.extend(["        curves = []", "        curve_labels = []"])
     curve_branch_vars: list[list[tuple[str, float, float]]] = []
-    for idx, (curve, branches) in enumerate(zip(spec.curves, curve_branches)):
+    for idx, (curve, branches) in enumerate(zip(curves, curve_branches)):
         bvars: list[tuple[str, float, float]] = []
         for b_idx, (p_lo, p_hi) in enumerate(branches):
             var_name = f"curve_{idx}" if len(branches) == 1 else f"curve_{idx}_{b_idx}"
@@ -303,6 +337,10 @@ def compile_axes_plot_scene(
             continue
 
         assert sb.curve_index is not None and sb.x_min is not None and sb.x_max is not None
+        if curves[sb.curve_index].is_parametric:
+            continue
+        if sb.other_curve_index is not None and curves[sb.other_curve_index].is_parametric:
+            continue
         primary = _pick_overlapping_branch(curve_branch_vars[sb.curve_index], sb.x_min, sb.x_max)
         if primary is None:
             continue
@@ -332,8 +370,9 @@ def compile_axes_plot_scene(
         if (x_lo - 1e-6) <= pt.x <= (x_hi + 1e-6) and (y_lo - 1e-6) <= pt.y <= (y_hi + 1e-6):
             resolved_points.append((pt.x, pt.y, pt.label, pt.color))
     for pt in spec.points_on_curve:
-        target_curve = spec.curves[pt.curve_index]
-        assert target_curve.expr is not None
+        target_curve = curves[pt.curve_index]
+        if target_curve.expr is None:
+            raise ValueError("points_on_curve cannot target a parametric or vertical curve.")
         y_val = round(eval_safe_math_expr(target_curve.expr, pt.x), 6)
         if (x_lo - 1e-6) <= pt.x <= (x_hi + 1e-6) and (y_lo - 1e-6) <= y_val <= (y_hi + 1e-6):
             resolved_points.append((pt.x, y_val, pt.label, pt.color))
@@ -352,7 +391,7 @@ def compile_axes_plot_scene(
         obstacle_parts.append("eq_box")
     lines.append(f"        obstacles = [{', '.join(obstacle_parts)}]")
 
-    for idx, curve in enumerate(spec.curves):
+    for idx, curve in enumerate(curves):
         if curve.label.strip():
             longest_var, _, _ = max(curve_branch_vars[idx], key=lambda item: item[2] - item[1])
             lines.append(

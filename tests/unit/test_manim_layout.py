@@ -5,17 +5,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import get_args
 
-from manim import Axes, BLUE, Dot, Line, MathTex, RIGHT, Text, UP, YELLOW, tempconfig
+from manim import Axes, BLUE, Dot, Line, MathTex, RIGHT, Scene, Text, UP, YELLOW, tempconfig
 import numpy as np
 import pytest
 
 from manim_layout import (
+    CaptionManager,
     STAGE_TOP,
     _sample_curve_points,
     make_card,
     make_equation_box,
     make_labeled_axes,
     make_math,
+    make_title,
     place_label_with_clearance,
 )
 from schemas import VisualArchetype
@@ -208,3 +210,40 @@ def test_make_equation_box_routes_math_to_mathtex_and_prose_to_text() -> None:
         assert eq.z_index == 10
         assert box.width >= eq.width + 0.85 - 1e-6
         assert box.height >= eq.height + 0.42 - 1e-6
+
+
+def test_make_title_and_caption_normalize_inline_latex_to_unicode() -> None:
+    title = make_title(r"Lowered Barrier, Unchanged $\Delta G$")
+    assert isinstance(title, Text)
+    assert "ΔG" in title.original_text
+    assert "$" not in title.original_text
+    assert r"\Delta" not in title.original_text
+    assert title.original_text == "Lowered Barrier, Unchanged ΔG"
+
+    captions = CaptionManager(Scene())
+    cap = captions.build(r"Enzymes lower activation energy while keeping $\Delta G$ fixed.")
+    assert isinstance(cap, Text)
+    assert cap.original_text == "Enzymes lower activation energy while keeping ΔG fixed."
+    assert "$" not in cap.original_text
+    assert "\\" not in cap.original_text
+
+    formula_cap = captions.build(r"$x^2 + H_2O$")
+    assert formula_cap.original_text == "x² + H₂O"
+
+    rich_cap = captions.build(
+        r"$$\frac{a}{b}$$ and \(\sqrt{x^2 + y^2} \leq r\) with \[\ce{H_2O} \rightarrow \mathrm{OH}^- + \text{H}^+\]"
+    )
+    assert rich_cap.original_text == "a/b and √(x² + y²) ≤ r with H₂O → OH⁻ + H⁺"
+    assert "$" not in rich_cap.original_text
+    assert "\\" not in rich_cap.original_text
+
+
+def test_make_title_and_caption_preserve_plain_strings_unchanged() -> None:
+    plain_title = "Activation Energy and Reaction Rate_1"
+    plain_caption = "Plain caption with spaces   and no math delimiters."
+
+    title = make_title(plain_title)
+    cap = CaptionManager(Scene()).build(plain_caption)
+
+    assert title.original_text == plain_title
+    assert cap.original_text == plain_caption
