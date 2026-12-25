@@ -1,0 +1,1174 @@
+"""Bounded ReAct and Reflexion state-machine loop for Kindus scene workers."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from kindus_agent.context_engine import ContextLedger
+from kindus_agent.llm_client import AgentLLMClient
+from kindus_agent.memory.episodic import (
+    EpisodeRecord,
+    EpisodicMemory,
+    RecallEpisodesArgs,
+)
+from kindus_agent.memory.semantic import SearchCurriculumArgs, SemanticMemory
+from kindus_agent.tools.registry import RunSandbox, ToolRegistry
+from kindus_agent.types import (
+    AgentBudget,
+    AgentGoal,
+    AgentPhase,
+    AgentRunState,
+    ArtifactRef,
+    CompactionCheckpoint,
+    ReflexionNote,
+    SceneArtifactSummary,
+    ToolObservation,
+    VisualArchetype,
+)
+
+LoopEventKind = Literal[
+    "start",
+    "act_complete",
+    "observe_complete",
+    "reflect",
+    "compact",
+    "complete",
+    "fail",
+    "budget_exceeded",
+]
+
+_PHASE_TRANSITIONS: dict[tuple[AgentPhase, LoopEventKind], AgentPhase] = {
+    ("INIT", "start"): "ACTING",
+    ("INIT", "fail"): "FAILED",
+    ("INIT", "budget_exceeded"): "BUDGET_EXCEEDED",
+    ("ACTING", "start"): "ACTING",
+    ("ACTING", "act_complete"): "OBSERVING",
+    ("ACTING", "complete"): "COMPLETED",
+    ("ACTING", "fail"): "FAILED",
+    ("ACTING", "budget_exceeded"): "BUDGET_EXCEEDED",
+    ("OBSERVING", "observe_complete"): "ACTING",
+    ("OBSERVING", "reflect"): "REFLECTING",
+    ("OBSERVING", "compact"): "COMPACTING",
+    ("OBSERVING", "complete"): "COMPLETED",
+    ("OBSERVING", "fail"): "FAILED",
+    ("OBSERVING", "budget_exceeded"): "BUDGET_EXCEEDED",
+    ("REFLECTING", "compact"): "COMPACTING",
+    ("REFLECTING", "observe_complete"): "ACTING",
+    ("REFLECTING", "start"): "ACTING",
+    ("REFLECTING", "fail"): "FAILED",
+    ("REFLECTING", "budget_exceeded"): "BUDGET_EXCEEDED",
+    ("COMPACTING", "observe_complete"): "ACTING",
+    ("COMPACTING", "start"): "ACTING",
+    ("COMPACTING", "fail"): "FAILED",
+    ("COMPACTING", "budget_exceeded"): "BUDGET_EXCEEDED",
+}
+
+_RAW_MANIM_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bfrom\s+manim\s+import\b"), "manim import"),
+    (re.compile(r"\bclass\s+GeneratedScene\b"), "scene class"),
+    (re.compile(r"\bdef\s+construct\s*\("), "construct method("),
+    (re.compile(r"\bself\.play\s*\("), "animation call("),
+    (re.compile(r"\bself\.add\s*\("), "scene add call("),
+    (re.compile(r"```\s*python\b", re.IGNORECASE), "[code]"),
+)
+
+_MAX_EPISODE_TEXT_CHARS = 440
+
+SCENE_WORKER_SYSTEM_PROMPT = """You are the Kindus Scene Worker agent. Your job is to produce one verified, overlap-free Manim Community (v0.18+) educational STEM animation scene using the provided tools.
+
+Follow this workflow strictly:
+1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) to anchor STEM equations and facts, and call `recall_episodes` (using the topic, subject, and archetype) to avoid known pitfalls.
+2. Build and validate the scene:
+   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`) and call `compile_axes_plot`, then `validate_scene_code` on the returned `artifact_path`, then `render_scene_guarded` on that `artifact_path`.
+   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]`, Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible during the final `self.wait(2)`, then call `validate_scene_code` and `render_scene_guarded`.
+3. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
+4. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and optional TTS/VQA passes when requested in the task), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
+
+
+class LoopEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: LoopEventKind
+    detail: str = ""
+    step_index: int = Field(default=0, ge=0)
+
+
+class FinishSceneArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    video_path: str = Field(min_length=1)
+    summary: str = Field(min_length=3, max_length=500)
+    audio_path: str | None = None
+    contact_sheet_path: str | None = None
+    duration_seconds: float | None = Field(default=None, gt=0.0)
+
+
+class AgentLoopResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: AgentRunState
+    scene_summary: SceneArtifactSummary
+    trace_artifact: ArtifactRef | None = None
+    trace: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass
+class _RenderCandidate:
+    video_artifact: ArtifactRef | None
+    video_path: str
+    prism_counts: dict[str, int]
+    prism_total: int
+    duration_seconds: float | None
+    hold_intervals: list[list[float]]
+
+
+def advance_phase(state: AgentRunState, event: LoopEvent) -> AgentRunState:
+    key = (state.phase, event.kind)
+    next_phase = _PHASE_TRANSITIONS.get(key)
+    if next_phase is None:
+        raise ValueError(
+            f"Illegal phase transition from '{state.phase}' on event '{event.kind}'."
+        )
+    updates: dict[str, Any] = {"phase": next_phase}
+    if next_phase in ("FAILED", "BUDGET_EXCEEDED") and event.detail and not state.error:
+        updates["error"] = event.detail
+    if next_phase == "COMPLETED" and event.detail and not state.final_summary:
+        updates["final_summary"] = event.detail
+    return state.model_copy(update=updates)
+
+
+def _sanitize_episode_text(text: str, *, max_chars: int = _MAX_EPISODE_TEXT_CHARS) -> str:
+    collapsed = " ".join(text.split())
+    for pattern, replacement in _RAW_MANIM_REDACTIONS:
+        collapsed = pattern.sub(replacement, collapsed)
+    if len(collapsed) > max_chars:
+        collapsed = collapsed[: max_chars - 3].rstrip() + "..."
+    return collapsed
+
+
+def _register_finish_scene_tool(registry: ToolRegistry) -> None:
+    if "finish_scene" in registry.tool_names():
+        return
+
+    def _handle_finish_scene(
+        args: FinishSceneArgs,
+        sandbox: RunSandbox,
+    ) -> ToolObservation:
+        video = sandbox.resolve_path(args.video_path)
+        if not video.exists() or not video.is_file():
+            return ToolObservation(
+                call_id="",
+                tool_name="finish_scene",
+                ok=False,
+                error_code="file_not_found",
+                summary=f"Video file not found in sandbox: {args.video_path}",
+            )
+
+        artifacts: list[ArtifactRef] = []
+        video_ref = sandbox.register_existing_artifact(
+            "video_mp4",
+            video,
+            summary=args.summary[:120],
+        )
+        artifacts.append(video_ref)
+
+        audio_rel: str | None = None
+        if args.audio_path is not None:
+            audio = sandbox.resolve_path(args.audio_path)
+            if not audio.exists() or not audio.is_file():
+                return ToolObservation(
+                    call_id="",
+                    tool_name="finish_scene",
+                    ok=False,
+                    error_code="file_not_found",
+                    summary=f"Audio file not found in sandbox: {args.audio_path}",
+                )
+            audio_ref = sandbox.register_existing_artifact(
+                "audio_wav",
+                audio,
+                summary=f"Final narration audio for {video.name}",
+            )
+            artifacts.append(audio_ref)
+            audio_rel = audio_ref.path
+
+        sheet_rel: str | None = None
+        if args.contact_sheet_path is not None:
+            sheet = sandbox.resolve_path(args.contact_sheet_path)
+            if not sheet.exists() or not sheet.is_file():
+                return ToolObservation(
+                    call_id="",
+                    tool_name="finish_scene",
+                    ok=False,
+                    error_code="file_not_found",
+                    summary=f"Contact sheet not found in sandbox: {args.contact_sheet_path}",
+                )
+            sheet_ref = sandbox.register_existing_artifact(
+                "contact_sheet_png",
+                sheet,
+                summary=f"Final contact sheet for {video.name}",
+            )
+            artifacts.append(sheet_ref)
+            sheet_rel = sheet_ref.path
+
+        return ToolObservation(
+            call_id="",
+            tool_name="finish_scene",
+            ok=True,
+            summary=f"Finalized scene with verified video at {video_ref.path}.",
+            payload={
+                "video_path": video_ref.path,
+                "audio_path": audio_rel,
+                "contact_sheet_path": sheet_rel,
+                "duration_seconds": args.duration_seconds,
+                "summary": args.summary,
+            },
+            artifacts=artifacts,
+        )
+
+    registry.register(
+        name="finish_scene",
+        description="Complete the scene after verifying the rendered sandbox MP4 has 0 PRISM violations.",
+        args_model=FinishSceneArgs,
+        handler=_handle_finish_scene,
+    )
+
+
+def register_memory_tools(
+    registry: ToolRegistry,
+    *,
+    semantic_memory: SemanticMemory | None = None,
+    episodic_memory: EpisodicMemory | None = None,
+) -> None:
+    existing = set(registry.tool_names())
+
+    if semantic_memory is not None and "search_curriculum" not in existing:
+        def _handle_search_curriculum(
+            args: SearchCurriculumArgs,
+            sandbox: RunSandbox,
+        ) -> ToolObservation:
+            _ = sandbox
+            result = semantic_memory.search(
+                args.query,
+                subject=args.subject,
+                grade=args.grade,
+                top_k=args.top_k,
+            )
+            return semantic_memory.to_tool_observation("", result)
+
+        registry.register(
+            name="search_curriculum",
+            description="Search OpenStax Hybrid RAG curriculum chunks for authoritative STEM facts and formulas.",
+            args_model=SearchCurriculumArgs,
+            handler=_handle_search_curriculum,
+        )
+
+    if episodic_memory is not None and "recall_episodes" not in existing:
+        def _handle_recall_episodes(
+            args: RecallEpisodesArgs,
+            sandbox: RunSandbox,
+        ) -> ToolObservation:
+            _ = sandbox
+            result = episodic_memory.recall_episodes(
+                args.query,
+                subject=args.subject,
+                archetype=args.archetype,
+                top_k=args.top_k,
+                max_tokens=args.max_tokens,
+            )
+            return episodic_memory.to_tool_observation("", result)
+
+        registry.register(
+            name="recall_episodes",
+            description="Recall compact prior scene episodes and Reflexion do-not-repeat rules for similar topics.",
+            args_model=RecallEpisodesArgs,
+            handler=_handle_recall_episodes,
+        )
+
+
+def _initial_open_work(enable_tts: bool, enable_vqa: bool) -> list[str]:
+    items = [
+        "Ground STEM facts with search_curriculum and check recall_episodes",
+        "Build and validate Manim scene code",
+        "Render scene via render_scene_guarded with 0 PRISM violations",
+    ]
+    if enable_tts:
+        items.append("Synthesize narration audio and mux into scene MP4")
+    if enable_vqa:
+        items.append("Verify steady keyframes with inspect_keyframes_vqa")
+    items.append("Call finish_scene with verified sandbox video_path")
+    return items
+
+
+def _build_bootstrap_message(
+    goal: AgentGoal,
+    *,
+    scene_label: str,
+    enable_tts: bool,
+    enable_vqa: bool,
+) -> str:
+    payload: dict[str, Any] = {
+        "topic": goal.topic,
+        "subject": goal.subject,
+        "grade": goal.grade,
+        "scene_number": goal.scene_number if goal.scene_number is not None else 1,
+        "scene_title": goal.scene_title or goal.topic,
+        "scene_label": scene_label,
+        "visual_archetype": goal.visual_archetype or "process_flow",
+        "visual_instructions": goal.visual_instructions,
+        "caption_summary": goal.caption_summary,
+        "enable_tts": enable_tts,
+        "enable_vqa": enable_vqa,
+    }
+    if goal.narration_script:
+        payload["narration_script"] = goal.narration_script
+    if goal.style_guide is not None:
+        payload["style_guide"] = goal.style_guide.model_dump(mode="json")
+    if goal.shared_continuity is not None:
+        payload["shared_continuity"] = goal.shared_continuity.model_dump(mode="json")
+
+    sections = [
+        "[SCENE_TASK]",
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2),
+    ]
+    if goal.curriculum_facts.strip():
+        sections.append(goal.curriculum_facts.strip())
+    return "\n\n".join(sections)
+
+
+def _extract_prism_total(prism_counts: dict[str, Any]) -> tuple[dict[str, int], int]:
+    cleaned: dict[str, int] = {}
+    for key, val in prism_counts.items():
+        cleaned[str(key)] = max(0, int(val))
+    if "total" in cleaned:
+        total = cleaned["total"]
+    else:
+        total = sum(v for k, v in cleaned.items() if k != "total")
+        cleaned["total"] = total
+    return cleaned, total
+
+
+def _recover_overflow_payload(
+    obs: ToolObservation,
+    sandbox: RunSandbox,
+) -> dict[str, Any]:
+    if not obs.truncated:
+        return obs.payload
+    overflow_path = obs.payload.get("overflow_path")
+    if not isinstance(overflow_path, str) or not overflow_path:
+        return obs.payload
+    try:
+        resolved = sandbox.resolve_path(overflow_path)
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("payload"), dict):
+            return raw["payload"]
+    except Exception:  # noqa: BLE001
+        return obs.payload
+    return obs.payload
+
+
+def _build_reflexion_note(
+    obs: ToolObservation,
+    step_index: int,
+) -> ReflexionNote | None:
+    if obs.tool_name == "validate_scene_code" and not obs.ok:
+        errors = obs.payload.get("errors")
+        first_err = str(errors[0]) if isinstance(errors, list) and errors else obs.summary
+        return ReflexionNote(
+            failure_kind="ast_validation",
+            root_cause=_sanitize_episode_text(f"AST validation failed: {first_err}"),
+            do_not_repeat=_sanitize_episode_text(
+                f"Avoid invalid Manim code pattern: {first_err}"
+            ),
+            next_action=(
+                "Fix the reported syntax or disallowed API call and re-run "
+                "validate_scene_code before rendering."
+            ),
+            step_index=step_index,
+        )
+
+    if obs.tool_name == "render_scene_guarded" and not obs.ok:
+        focused = obs.payload.get("focused_error_lines")
+        err_excerpt = obs.summary
+        if isinstance(focused, list) and focused:
+            non_code = [
+                str(line).strip()
+                for line in focused
+                if str(line).strip()
+                and not str(line).strip().startswith(">>")
+                and not str(line).strip().startswith("Broken Python Script")
+            ]
+            err_excerpt = non_code[-1] if non_code else str(focused[-1])
+        failure_kind = (
+            "render_timeout" if obs.error_code == "render_timeout" else "render_runtime"
+        )
+        return ReflexionNote(
+            failure_kind=failure_kind,
+            root_cause=_sanitize_episode_text(f"Manim render failed: {err_excerpt}"),
+            do_not_repeat=_sanitize_episode_text(
+                f"Do not trigger render error: {err_excerpt}"
+            ),
+            next_action=(
+                "Inspect Manim helper signatures if needed, fix the runtime error, "
+                "validate_scene_code, and re-run render_scene_guarded."
+            ),
+            step_index=step_index,
+        )
+
+    if obs.tool_name == "render_scene_guarded" and obs.ok:
+        raw_counts = obs.payload.get("prism_counts")
+        if isinstance(raw_counts, dict):
+            counts, total = _extract_prism_total(raw_counts)
+            if total > 0:
+                active = [
+                    f"{k}={v}"
+                    for k, v in sorted(counts.items())
+                    if k != "total" and v > 0
+                ]
+                violations = obs.payload.get("violations")
+                first_v = (
+                    str(violations[0])
+                    if isinstance(violations, list) and violations
+                    else ", ".join(active)
+                )
+                return ReflexionNote(
+                    failure_kind="prism_layout",
+                    root_cause=_sanitize_episode_text(
+                        f"PRISM reported {total} violation(s) ({', '.join(active)}): {first_v}"
+                    ),
+                    do_not_repeat=_sanitize_episode_text(
+                        f"Avoid PRISM violation ({', '.join(active)}): {first_v}"
+                    ),
+                    next_action=(
+                        "Adjust mobject positions, font sizes, margins, or sequential "
+                        "fade-outs so all elements stay separated inside safe bounds, "
+                        "then re-render."
+                    ),
+                    step_index=step_index,
+                )
+        return None
+
+    if obs.tool_name == "inspect_keyframes_vqa" and obs.ok:
+        if obs.payload.get("passed") is False:
+            issues = obs.payload.get("issues")
+            first_issue = (
+                str(issues[0]) if isinstance(issues, list) and issues else obs.summary
+            )
+            suggested = str(obs.payload.get("suggested_fix") or "").strip()
+            return ReflexionNote(
+                failure_kind="vqa_visual",
+                root_cause=_sanitize_episode_text(f"Visual QA failed: {first_issue}"),
+                do_not_repeat=_sanitize_episode_text(
+                    f"Avoid visual defect: {first_issue}"
+                ),
+                next_action=_sanitize_episode_text(
+                    suggested
+                    or "Fix the visual clarity issue reported by VQA, validate, and re-render."
+                ),
+                step_index=step_index,
+            )
+        return None
+
+    if not obs.ok:
+        failure_kind = obs.error_code or f"{obs.tool_name}_error"
+        return ReflexionNote(
+            failure_kind=failure_kind,
+            root_cause=_sanitize_episode_text(
+                f"Tool '{obs.tool_name}' failed: {obs.summary}"
+            ),
+            do_not_repeat=_sanitize_episode_text(
+                f"Do not repeat invalid '{obs.tool_name}' call: {obs.summary}"
+            ),
+            next_action=_sanitize_episode_text(
+                f"Correct arguments or prerequisites for '{obs.tool_name}' before retrying."
+            ),
+            step_index=step_index,
+        )
+
+    return None
+
+
+def _build_checkpoint(
+    state: AgentRunState,
+    *,
+    epoch: int,
+    enable_tts: bool,
+    enable_vqa: bool,
+) -> CompactionCheckpoint:
+    goal = state.goal
+    total_tokens = state.total_prompt_tokens + state.total_completion_tokens
+    goal_and_constraints: dict[str, Any] = {
+        "run_id": state.run_id,
+        "topic": goal.topic,
+        "subject": goal.subject,
+        "grade": goal.grade,
+        "scene_number": goal.scene_number if goal.scene_number is not None else 1,
+        "scene_title": goal.scene_title or goal.topic,
+        "visual_archetype": goal.visual_archetype or "process_flow",
+        "enable_tts": enable_tts,
+        "enable_vqa": enable_vqa,
+        "remaining_steps": max(0, state.budget.max_steps - state.step_count),
+        "remaining_tokens": max(0, state.budget.max_tokens - total_tokens),
+    }
+    shared_continuity: dict[str, Any] = (
+        goal.shared_continuity.model_dump(mode="json")
+        if goal.shared_continuity is not None
+        else {}
+    )
+    if goal.style_guide is not None:
+        shared_continuity["style_guide"] = goal.style_guide.model_dump(mode="json")
+
+    return CompactionCheckpoint(
+        goal_and_constraints=goal_and_constraints,
+        shared_continuity=shared_continuity,
+        verified_artifacts=list(state.verified_artifacts),
+        open_work=list(state.open_work),
+        active_reflexions=list(state.active_reflexions),
+        curriculum_facts=list(state.curriculum_facts),
+        epoch=max(1, epoch),
+        compacted_turn_count=0,
+    )
+
+
+class AgentLoop:
+    """Explicit state-machine ReAct + Reflexion loop over ContextLedger and ToolRegistry."""
+
+    def __init__(
+        self,
+        *,
+        llm_client: AgentLLMClient,
+        registry: ToolRegistry,
+        semantic_memory: SemanticMemory | None = None,
+        episodic_memory: EpisodicMemory | None = None,
+        system_prompt: str = SCENE_WORKER_SYSTEM_PROMPT,
+        role_label: str = "SceneWorker",
+        model_candidates: list[str] | None = None,
+        enable_tts: bool = False,
+        enable_vqa: bool = False,
+        persist_episode: bool = True,
+        high_water_ratio: float = 0.70,
+        low_water_ratio: float = 0.35,
+        keep_recent_turns: int = 2,
+    ) -> None:
+        self.llm_client = llm_client
+        self.registry = registry
+        self.semantic_memory = semantic_memory
+        self.episodic_memory = episodic_memory
+        self.system_prompt = system_prompt
+        self.role_label = role_label
+        self.model_candidates = list(model_candidates) if model_candidates is not None else None
+        self.enable_tts = enable_tts
+        self.enable_vqa = enable_vqa
+        self.persist_episode = persist_episode
+        self.high_water_ratio = high_water_ratio
+        self.low_water_ratio = low_water_ratio
+        self.keep_recent_turns = keep_recent_turns
+
+        register_memory_tools(
+            self.registry,
+            semantic_memory=self.semantic_memory,
+            episodic_memory=self.episodic_memory,
+        )
+        _register_finish_scene_tool(self.registry)
+
+    def _effective_model_candidates(self) -> list[str] | None:
+        if self.model_candidates is not None:
+            return self.model_candidates
+        if self.role_label.strip().lower() != "sceneworker":
+            return None
+        cfg = getattr(self.llm_client, "config", None)
+        if cfg is None:
+            return None
+        raw = [
+            getattr(cfg, "model", None),
+            getattr(cfg, "planner_tertiary_model", None),
+            getattr(cfg, "repair_escalation_fallback_model", None),
+            getattr(cfg, "repair_escalation_model", None),
+        ]
+        chain: list[str] = []
+        for item in raw:
+            if item and item not in chain:
+                chain.append(item)
+        return chain or None
+
+    def run(
+        self,
+        goal: AgentGoal,
+        budget: AgentBudget | None = None,
+    ) -> AgentLoopResult:
+        t_start = time.monotonic()
+        active_budget = budget or AgentBudget()
+        scene_number = goal.scene_number if goal.scene_number is not None else 1
+        scene_label = f"scene_{scene_number:02d}"
+        archetype: VisualArchetype = goal.visual_archetype or "process_flow"
+
+        initial_facts = [goal.curriculum_facts.strip()] if goal.curriculum_facts.strip() else []
+        state = AgentRunState(
+            run_id=goal.run_id,
+            phase="INIT",
+            goal=goal,
+            budget=active_budget,
+            curriculum_facts=initial_facts,
+            open_work=_initial_open_work(self.enable_tts, self.enable_vqa),
+        )
+
+        bootstrap_cap = min(2_000, max(256, active_budget.working_context_tokens // 2))
+        ledger = ContextLedger(
+            system_prompt=self.system_prompt,
+            tools=self.registry.openai_tools(),
+            working_context_tokens=active_budget.working_context_tokens,
+            high_water_ratio=self.high_water_ratio,
+            low_water_ratio=self.low_water_ratio,
+            keep_recent_turns=self.keep_recent_turns,
+            bootstrap_max_tokens=bootstrap_cap,
+        )
+        ledger.set_bootstrap(
+            _build_bootstrap_message(
+                goal,
+                scene_label=scene_label,
+                enable_tts=self.enable_tts,
+                enable_vqa=self.enable_vqa,
+            )
+        )
+
+        initial_slot0_sha256 = ledger.slot0_sha256
+        slot0_sha256_drift_count = 0
+        phase_history: list[dict[str, Any]] = []
+        step_records: list[dict[str, Any]] = []
+        compaction_events: list[dict[str, Any]] = []
+
+        best_render: _RenderCandidate | None = None
+        final_video_artifact: ArtifactRef | None = None
+        final_audio_artifact: ArtifactRef | None = None
+        final_contact_sheet_artifact: ArtifactRef | None = None
+        final_duration_seconds: float | None = None
+        latest_muxed_artifact: ArtifactRef | None = None
+        latest_vqa_passed: bool | None = None
+        latest_vqa_issues: list[str] = []
+        seen_reflexions: set[tuple[str, str]] = set()
+        seen_artifact_ids: set[str] = set()
+        seen_facts: set[str] = set(initial_facts)
+
+        def _transition(cur_state: AgentRunState, event: LoopEvent) -> AgentRunState:
+            prev = cur_state.phase
+            updated = advance_phase(cur_state, event)
+            phase_history.append(
+                {
+                    "from_phase": prev,
+                    "to_phase": updated.phase,
+                    "event": event.kind,
+                    "detail": event.detail,
+                    "step_index": event.step_index,
+                }
+            )
+            return updated
+
+        def _check_budget(cur_state: AgentRunState) -> str | None:
+            elapsed = time.monotonic() - t_start
+            total_tokens = cur_state.total_prompt_tokens + cur_state.total_completion_tokens
+            if cur_state.step_count >= active_budget.max_steps:
+                return f"max_steps ({active_budget.max_steps}) reached"
+            if total_tokens >= active_budget.max_tokens:
+                return f"max_tokens ({active_budget.max_tokens}) exceeded ({total_tokens})"
+            if elapsed >= active_budget.max_wall_seconds:
+                return f"max_wall_seconds ({active_budget.max_wall_seconds:.1f}s) exceeded"
+            return None
+
+        def _remove_open_work(prefix: str) -> None:
+            state.open_work[:] = [
+                item for item in state.open_work if not item.startswith(prefix)
+            ]
+
+        while True:
+            budget_reason = _check_budget(state)
+            if budget_reason is not None:
+                state = _transition(
+                    state,
+                    LoopEvent(
+                        kind="budget_exceeded",
+                        detail=budget_reason,
+                        step_index=state.step_count,
+                    ),
+                )
+                break
+
+            elapsed = time.monotonic() - t_start
+            total_tokens = state.total_prompt_tokens + state.total_completion_tokens
+            util_candidates = [
+                (state.step_count / active_budget.max_steps, "step budget"),
+                (total_tokens / active_budget.max_tokens, "token budget"),
+                (elapsed / active_budget.max_wall_seconds, "wall-time budget"),
+            ]
+            max_util, max_label = max(util_candidates, key=lambda pair: pair[0])
+            ledger.maybe_append_budget_warning(max_util, max_label)
+
+            act_event_kind: LoopEventKind = (
+                "start" if state.phase in ("INIT", "ACTING") else "observe_complete"
+            )
+            state = _transition(
+                state,
+                LoopEvent(
+                    kind=act_event_kind,
+                    detail=f"step {state.step_count + 1}",
+                    step_index=state.step_count,
+                ),
+            )
+
+            try:
+                turn = self.llm_client.chat_with_tools(
+                    ledger.build_messages(),
+                    ledger.tools,
+                    role_label=self.role_label,
+                    model_candidates=self._effective_model_candidates(),
+                    slot0_sha256=ledger.slot0_sha256,
+                )
+            except Exception as exc:  # noqa: BLE001
+                state = _transition(
+                    state,
+                    LoopEvent(
+                        kind="fail",
+                        detail=f"LLM call failed ({type(exc).__name__}): {exc}",
+                        step_index=state.step_count,
+                    ),
+                )
+                break
+
+            usage = turn.usage
+            if ledger.slot0_sha256 != initial_slot0_sha256 or (
+                usage.slot0_sha256 and usage.slot0_sha256 != initial_slot0_sha256
+            ):
+                slot0_sha256_drift_count += 1
+
+            state = state.model_copy(
+                update={
+                    "step_count": state.step_count + 1,
+                    "total_prompt_tokens": state.total_prompt_tokens + usage.prompt_tokens,
+                    "total_cached_tokens": state.total_cached_tokens + usage.cached_tokens,
+                    "total_completion_tokens": (
+                        state.total_completion_tokens + usage.completion_tokens
+                    ),
+                    "usage_log": [*state.usage_log, usage],
+                    "elapsed_seconds": time.monotonic() - t_start,
+                }
+            )
+            ledger.append_assistant_message(turn.content, turn.tool_calls)
+
+            step_record: dict[str, Any] = {
+                "step_index": state.step_count,
+                "model": turn.model_used,
+                "prompt_tokens": usage.prompt_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "latency_ms": round(usage.latency_ms, 2),
+                "tool_calls": [tc.name for tc in turn.tool_calls],
+                "observations": [],
+            }
+            step_records.append(step_record)
+
+            if not turn.tool_calls:
+                tts_ready = (not self.enable_tts) or (latest_muxed_artifact is not None)
+                vqa_ready = (not self.enable_vqa) or (latest_vqa_passed is True)
+                if best_render is not None and best_render.prism_total == 0 and tts_ready and vqa_ready:
+                    state = state.model_copy(update={"open_work": []})
+                    summary_text = (
+                        turn.content.strip()[:500]
+                        or f"Completed {scene_label} with verified 0-PRISM render."
+                    )
+                    state = _transition(
+                        state,
+                        LoopEvent(
+                            kind="complete",
+                            detail=summary_text,
+                            step_index=state.step_count,
+                        ),
+                    )
+                    break
+
+                if state.step_count < active_budget.max_steps:
+                    if best_render is not None and best_render.prism_total == 0:
+                        nudge = (
+                            f"You have a clean 0-PRISM render at '{best_render.video_path}'. "
+                            "Call `finish_scene` with this `video_path` (after any required "
+                            "TTS/VQA steps) to complete the scene."
+                        )
+                    else:
+                        nudge = (
+                            "No tool call was emitted. Call the next required tool "
+                            "(`search_curriculum`, `compile_axes_plot`/`get_layout_skeleton`, "
+                            "`validate_scene_code`, `render_scene_guarded`, or `finish_scene`) "
+                            "to progress."
+                        )
+                    ledger.append_user_message(nudge)
+                    continue
+
+                state = _transition(
+                    state,
+                    LoopEvent(
+                        kind="budget_exceeded",
+                        detail=f"max_steps ({active_budget.max_steps}) reached without tool calls",
+                        step_index=state.step_count,
+                    ),
+                )
+                break
+
+            state = _transition(
+                state,
+                LoopEvent(
+                    kind="act_complete",
+                    detail=", ".join(tc.name for tc in turn.tool_calls),
+                    step_index=state.step_count,
+                ),
+            )
+
+            step_observations: list[ToolObservation] = []
+            finish_succeeded = False
+            finish_summary = ""
+
+            for tc in turn.tool_calls:
+                obs = self.registry.dispatch(tc)
+                step_observations.append(obs)
+                state = state.model_copy(
+                    update={"tool_calls_total": state.tool_calls_total + 1}
+                )
+                step_record["observations"].append(
+                    {
+                        "tool_name": obs.tool_name,
+                        "ok": obs.ok,
+                        "error_code": obs.error_code,
+                        "summary": obs.summary,
+                    }
+                )
+
+                if obs.ok:
+                    for art in obs.artifacts:
+                        if art.kind != "traceback" and art.artifact_id not in seen_artifact_ids:
+                            seen_artifact_ids.add(art.artifact_id)
+                            state.verified_artifacts.append(art)
+
+                if tc.name == "search_curriculum" and obs.ok:
+                    full_payload = _recover_overflow_payload(obs, self.registry.sandbox)
+                    tier = str(full_payload.get("matched_tier") or "unknown")
+                    state = state.model_copy(
+                        update={
+                            "rag_queries_count": state.rag_queries_count + 1,
+                            "rag_filter_tiers": [*state.rag_filter_tiers, tier],
+                        }
+                    )
+                    facts = str(full_payload.get("curriculum_facts") or "").strip()
+                    if facts and facts not in seen_facts:
+                        seen_facts.add(facts)
+                        state.curriculum_facts.append(facts)
+                    _remove_open_work("Ground STEM facts")
+
+                elif tc.name == "recall_episodes" and obs.ok:
+                    state = state.model_copy(
+                        update={"episode_recalls": state.episode_recalls + 1}
+                    )
+
+                elif tc.name == "validate_scene_code" and obs.ok:
+                    _remove_open_work("Build and validate")
+
+                elif tc.name == "render_scene_guarded" and obs.ok:
+                    raw_counts = obs.payload.get("prism_counts")
+                    counts, total = _extract_prism_total(
+                        raw_counts if isinstance(raw_counts, dict) else {}
+                    )
+                    video_art = next(
+                        (a for a in obs.artifacts if a.kind == "video_mp4"),
+                        None,
+                    )
+                    video_path = str(
+                        obs.payload.get("video_path")
+                        or (video_art.path if video_art is not None else "")
+                    )
+                    if video_art is None and video_path:
+                        try:
+                            resolved = self.registry.sandbox.resolve_path(video_path)
+                            if resolved.exists() and resolved.is_file():
+                                video_art = self.registry.sandbox.register_existing_artifact(
+                                    "video_mp4",
+                                    resolved,
+                                    summary=f"Rendered MP4 for {scene_label}",
+                                )
+                                if video_art.artifact_id not in seen_artifact_ids:
+                                    seen_artifact_ids.add(video_art.artifact_id)
+                                    state.verified_artifacts.append(video_art)
+                        except Exception:  # noqa: BLE001
+                            video_art = None
+
+                    dur_raw = obs.payload.get("duration_seconds")
+                    dur = float(dur_raw) if isinstance(dur_raw, (int, float)) else None
+                    holds_raw = obs.payload.get("hold_intervals")
+                    holds = holds_raw if isinstance(holds_raw, list) else []
+
+                    candidate = _RenderCandidate(
+                        video_artifact=video_art,
+                        video_path=video_path,
+                        prism_counts=counts,
+                        prism_total=total,
+                        duration_seconds=dur,
+                        hold_intervals=holds,
+                    )
+                    if best_render is None or candidate.prism_total <= best_render.prism_total:
+                        best_render = candidate
+                    if total == 0:
+                        _remove_open_work("Render scene via render_scene_guarded")
+
+                elif tc.name == "synthesize_audio" and obs.ok:
+                    audio_art = next(
+                        (a for a in obs.artifacts if a.kind == "audio_wav"),
+                        None,
+                    )
+                    if audio_art is not None:
+                        final_audio_artifact = audio_art
+
+                elif tc.name == "mux_scene_audio" and obs.ok:
+                    mux_art = next(
+                        (a for a in obs.artifacts if a.kind == "video_mp4"),
+                        None,
+                    )
+                    if mux_art is not None:
+                        latest_muxed_artifact = mux_art
+                    _remove_open_work("Synthesize narration audio")
+
+                elif tc.name == "extract_contact_sheet" and obs.ok:
+                    sheet_art = next(
+                        (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
+                        None,
+                    )
+                    if sheet_art is not None:
+                        final_contact_sheet_artifact = sheet_art
+
+                elif tc.name == "inspect_keyframes_vqa" and obs.ok:
+                    passed_val = obs.payload.get("passed")
+                    latest_vqa_passed = (
+                        bool(passed_val) if isinstance(passed_val, bool) else None
+                    )
+                    issues_raw = obs.payload.get("issues")
+                    latest_vqa_issues = (
+                        [str(item) for item in issues_raw]
+                        if isinstance(issues_raw, list)
+                        else []
+                    )
+                    sheet_art = next(
+                        (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
+                        None,
+                    )
+                    if sheet_art is not None:
+                        final_contact_sheet_artifact = sheet_art
+                    if latest_vqa_passed is True:
+                        _remove_open_work("Verify steady keyframes")
+
+                elif tc.name == "finish_scene" and obs.ok:
+                    finish_succeeded = True
+                    finish_summary = str(obs.payload.get("summary") or obs.summary)
+                    vid_art = next(
+                        (a for a in obs.artifacts if a.kind == "video_mp4"),
+                        None,
+                    )
+                    aud_art = next(
+                        (a for a in obs.artifacts if a.kind == "audio_wav"),
+                        None,
+                    )
+                    sht_art = next(
+                        (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
+                        None,
+                    )
+                    if vid_art is not None:
+                        final_video_artifact = vid_art
+                    if aud_art is not None:
+                        final_audio_artifact = aud_art
+                    if sht_art is not None:
+                        final_contact_sheet_artifact = sht_art
+                    dur_val = obs.payload.get("duration_seconds")
+                    if isinstance(dur_val, (int, float)):
+                        final_duration_seconds = float(dur_val)
+
+                ledger.append_tool_observation(obs)
+
+            if finish_succeeded:
+                state = state.model_copy(update={"open_work": []})
+                state = _transition(
+                    state,
+                    LoopEvent(
+                        kind="complete",
+                        detail=finish_summary,
+                        step_index=state.step_count,
+                    ),
+                )
+                break
+
+            step_notes: list[ReflexionNote] = []
+            for obs in step_observations:
+                note = _build_reflexion_note(obs, state.step_count)
+                if note is not None:
+                    step_notes.append(note)
+
+            if step_notes:
+                state = _transition(
+                    state,
+                    LoopEvent(
+                        kind="reflect",
+                        detail=", ".join(n.failure_kind for n in step_notes),
+                        step_index=state.step_count,
+                    ),
+                )
+                reflexion_lines: list[str] = []
+                for note in step_notes:
+                    dedupe_key = (note.failure_kind, note.do_not_repeat.strip().lower())
+                    if dedupe_key not in seen_reflexions:
+                        seen_reflexions.add(dedupe_key)
+                        state.active_reflexions.append(note)
+                    reflexion_lines.append(
+                        f"- [{note.failure_kind}] DO NOT REPEAT: {note.do_not_repeat} | "
+                        f"NEXT ACTION: {note.next_action}"
+                    )
+                ledger.append_user_message(
+                    "[REFLEXION]\n" + "\n".join(reflexion_lines)
+                )
+
+            if (
+                ledger.needs_compaction()
+                and state.compaction_count < active_budget.max_compactions
+            ):
+                state = _transition(
+                    state,
+                    LoopEvent(
+                        kind="compact",
+                        detail=f"tokens={ledger.estimated_tokens()}/{active_budget.working_context_tokens}",
+                        step_index=state.step_count,
+                    ),
+                )
+                checkpoint = _build_checkpoint(
+                    state,
+                    epoch=ledger.epoch + 1,
+                    enable_tts=self.enable_tts,
+                    enable_vqa=self.enable_vqa,
+                )
+                comp_result = ledger.compact(checkpoint)
+                if comp_result.tier_used != "none":
+                    state = state.model_copy(
+                        update={"compaction_count": state.compaction_count + 1}
+                    )
+                    compaction_events.append(comp_result.model_dump(mode="json"))
+
+        elapsed_total = time.monotonic() - t_start
+        state = state.model_copy(update={"elapsed_seconds": elapsed_total})
+
+        resolved_video = (
+            final_video_artifact
+            or latest_muxed_artifact
+            or (best_render.video_artifact if best_render is not None else None)
+        )
+        resolved_duration = (
+            final_duration_seconds
+            if final_duration_seconds is not None
+            else (best_render.duration_seconds if best_render is not None else None)
+        )
+        resolved_prism = (
+            dict(best_render.prism_counts) if best_render is not None else {}
+        )
+
+        status: Literal["completed", "failed", "budget_exceeded"]
+        if state.phase == "COMPLETED":
+            status = "completed"
+        elif state.phase == "BUDGET_EXCEEDED":
+            status = "budget_exceeded"
+        else:
+            status = "failed"
+
+        scene_summary = SceneArtifactSummary(
+            scene_number=scene_number,
+            scene_title=goal.scene_title or goal.topic,
+            visual_archetype=archetype,
+            status=status,
+            video_artifact=resolved_video,
+            audio_artifact=final_audio_artifact,
+            contact_sheet_artifact=final_contact_sheet_artifact,
+            duration_seconds=resolved_duration,
+            prism_counts=resolved_prism,
+            vqa_passed=latest_vqa_passed,
+            vqa_issues=list(latest_vqa_issues),
+            reflexions=list(state.active_reflexions),
+            steps_used=state.step_count,
+            compactions_used=state.compaction_count,
+            error=state.error,
+        )
+
+        episode_id: str | None = None
+        if self.persist_episode and self.episodic_memory is not None:
+            candidate_episode_id = f"{goal.run_id}_s{scene_number:02d}_{uuid.uuid4().hex[:8]}"
+            episode = EpisodeRecord(
+                episode_id=candidate_episode_id,
+                run_id=goal.run_id,
+                topic=_sanitize_episode_text(goal.topic, max_chars=480),
+                subject=goal.subject,
+                grade=goal.grade,
+                archetype=archetype,
+                outcome=status,
+                prism_counts={k: max(0, int(v)) for k, v in resolved_prism.items()},
+                vqa_issues=[
+                    _sanitize_episode_text(issue, max_chars=480)
+                    for issue in latest_vqa_issues
+                ],
+                reflexion_notes=list(state.active_reflexions),
+            )
+            episode_id = self.episodic_memory.record_episode(episode)
+
+        subsequent_usage = state.usage_log[1:]
+        subsequent_prompt = sum(u.prompt_tokens for u in subsequent_usage)
+        subsequent_cached = sum(u.cached_tokens for u in subsequent_usage)
+        kv_cache_hit_ratio = (
+            round(subsequent_cached / subsequent_prompt, 4)
+            if subsequent_prompt > 0
+            else 0.0
+        )
+
+        trace: dict[str, Any] = {
+            "run_id": state.run_id,
+            "phase_history": phase_history,
+            "steps": step_records,
+            "kv_cache_hit_ratio": kv_cache_hit_ratio,
+            "slot0_sha256": ledger.slot0_sha256,
+            "slot0_sha256_drift_count": slot0_sha256_drift_count,
+            "compaction_events": compaction_events,
+            "rag_queries_count": state.rag_queries_count,
+            "rag_filter_tiers": list(state.rag_filter_tiers),
+            "episode_recalls": state.episode_recalls,
+            "reflexions": [r.model_dump(mode="json") for r in state.active_reflexions],
+            "tool_calls_total": state.tool_calls_total,
+            "wall_seconds": round(elapsed_total, 3),
+            "episode_id": episode_id,
+        }
+
+        trace_artifact = self.registry.sandbox.write_artifact(
+            "json_trace",
+            f"{scene_label}_trace.json",
+            json.dumps(trace, indent=2, ensure_ascii=False, default=str),
+            summary=f"AgentLoop trace for {scene_label} ({state.phase})",
+        )
+
+        return AgentLoopResult(
+            state=state,
+            scene_summary=scene_summary,
+            trace_artifact=trace_artifact,
+            trace=trace,
+        )
+
+
+__all__ = [
+    "AgentLoop",
+    "AgentLoopResult",
+    "FinishSceneArgs",
+    "LoopEvent",
+    "LoopEventKind",
+    "SCENE_WORKER_SYSTEM_PROMPT",
+    "advance_phase",
+    "register_memory_tools",
+]
