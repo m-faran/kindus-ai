@@ -126,13 +126,26 @@ def _parse_tool_calls(raw_tool_calls: Any) -> list[ToolCallRequest]:
             fn = tc.get("function", {}) or {}
             name = str(fn.get("name", ""))
             args = fn.get("arguments", "{}")
+            extra_content = tc.get("extra_content")
         else:
             call_id = str(getattr(tc, "id", ""))
             fn = getattr(tc, "function", None)
             name = str(getattr(fn, "name", ""))
             args = getattr(fn, "arguments", "{}")
+            extra_content = getattr(tc, "extra_content", None)
+            if extra_content is None:
+                model_extra = getattr(tc, "model_extra", None)
+                if isinstance(model_extra, dict):
+                    extra_content = model_extra.get("extra_content")
         args_json = args if isinstance(args, str) else json.dumps(args, sort_keys=True)
-        parsed.append(ToolCallRequest(call_id=call_id, name=name, arguments_json=args_json))
+        parsed.append(
+            ToolCallRequest(
+                call_id=call_id,
+                name=name,
+                arguments_json=args_json,
+                extra_content=copy.deepcopy(extra_content) if isinstance(extra_content, dict) else None,
+            )
+        )
     return parsed
 
 
@@ -154,7 +167,7 @@ class AgentLLMClient:
         client: Any | None = None,
         *,
         cooldown_seconds: float = DEFAULT_MODEL_COOLDOWN_SECONDS,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float = 45.0,
         final_fallback_retries: int = 3,
     ) -> None:
         self.config = config
@@ -321,14 +334,17 @@ class AgentLLMClient:
 
         raw_assistant_message: dict[str, Any] = {"role": "assistant", "content": content}
         if tool_calls:
-            raw_assistant_message["tool_calls"] = [
-                {
+            serialized_calls: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                entry: dict[str, Any] = {
                     "id": tc.call_id,
                     "type": "function",
                     "function": {"name": tc.name, "arguments": tc.arguments_json},
                 }
-                for tc in tool_calls
-            ]
+                if tc.extra_content is not None:
+                    entry["extra_content"] = copy.deepcopy(tc.extra_content)
+                serialized_calls.append(entry)
+            raw_assistant_message["tool_calls"] = serialized_calls
 
         usage = _extract_usage(
             response,

@@ -86,7 +86,7 @@ SCENE_WORKER_SYSTEM_PROMPT = """You are the Kindus Scene Worker agent. Your job 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) to anchor STEM equations and facts, and call `recall_episodes` (using the topic, subject, and archetype) to avoid known pitfalls.
 2. Build and validate the scene:
-   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`) and call `compile_axes_plot`, then `validate_scene_code` on the returned `artifact_path`, then `render_scene_guarded` on that `artifact_path`.
+   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then `validate_scene_code` with `artifact_path` (`code: null`), then `render_scene_guarded` with `artifact_path` (`code: null`).
    - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]`, Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible during the final `self.wait(2)`, then call `validate_scene_code` and `render_scene_guarded`.
 3. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
 4. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and optional TTS/VQA passes when requested in the task), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
@@ -1006,7 +1006,14 @@ class AgentLoop:
 
             step_notes: list[ReflexionNote] = []
             for obs in step_observations:
-                note = _build_reflexion_note(obs, state.step_count)
+                recovered = (
+                    obs.model_copy(
+                        update={"payload": _recover_overflow_payload(obs, self.registry.sandbox)}
+                    )
+                    if obs.truncated
+                    else obs
+                )
+                note = _build_reflexion_note(recovered, state.step_count)
                 if note is not None:
                     step_notes.append(note)
 

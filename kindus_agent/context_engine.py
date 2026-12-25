@@ -293,14 +293,17 @@ class ContextLedger:
     ) -> None:
         msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
         if tool_calls:
-            msg["tool_calls"] = [
-                {
+            serialized_calls: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                entry: dict[str, Any] = {
                     "id": tc.call_id,
                     "type": "function",
                     "function": {"name": tc.name, "arguments": tc.arguments_json},
                 }
-                for tc in tool_calls
-            ]
+                if tc.extra_content is not None:
+                    entry["extra_content"] = copy.deepcopy(tc.extra_content)
+                serialized_calls.append(entry)
+            msg["tool_calls"] = serialized_calls
         self._history.append(_HistoryEntry(message=msg))
 
     def append_tool_observation(

@@ -52,6 +52,30 @@ class CompileAxesPlotArgs(BaseModel):
     target_duration_seconds: float | None = Field(default=None, gt=0.0)
     output_name: str = "compiled_axes_scene.py"
 
+    @classmethod
+    def _clean_curve_dict(cls, curve: Any) -> Any:
+        if not isinstance(curve, dict):
+            return curve
+        cleaned = dict(curve)
+        for key in ("expr", "x_expr", "y_expr"):
+            if isinstance(cleaned.get(key), str) and not cleaned[key].strip():
+                cleaned[key] = None
+        if cleaned.get("expr") is not None and cleaned.get("x_expr") is None and cleaned.get("y_expr") is None:
+            cleaned["t_min"] = None
+            cleaned["t_max"] = None
+        return cleaned
+
+    @classmethod
+    def model_validate(cls, obj: Any, *args: Any, **kwargs: Any) -> "CompileAxesPlotArgs":
+        if isinstance(obj, dict) and isinstance(obj.get("spec"), dict):
+            normalized = dict(obj)
+            spec_copy = dict(obj["spec"])
+            if isinstance(spec_copy.get("curves"), list):
+                spec_copy["curves"] = [cls._clean_curve_dict(c) for c in spec_copy["curves"]]
+            normalized["spec"] = spec_copy
+            obj = normalized
+        return super().model_validate(obj, *args, **kwargs)
+
 
 class ValidateSceneCodeArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -104,9 +128,9 @@ def _load_scene_source(
     artifact_path: str | None,
     sandbox: RunSandbox,
 ) -> tuple[str | None, ToolObservation | None]:
-    if code is not None:
+    if code is not None and code.strip():
         return code, None
-    if artifact_path is not None:
+    if artifact_path is not None and artifact_path.strip():
         resolved = sandbox.resolve_path(artifact_path)
         if not resolved.exists() or not resolved.is_file():
             return None, ToolObservation(
@@ -117,6 +141,8 @@ def _load_scene_source(
                 summary=f"Scene artifact not found: {artifact_path}",
             )
         return resolved.read_text(encoding="utf-8"), None
+    if code is not None:
+        return code, None
     return None, ToolObservation(
         call_id="",
         tool_name="",
@@ -137,7 +163,7 @@ def _find_guarded_mp4(media_dir: Path, runner_stem: str) -> Path | None:
     return matches[0] if matches else None
 
 
-def _focused_repair_lines(source: str, stderr: str, stdout: str, max_lines: int = 25) -> list[str]:
+def _focused_repair_lines(source: str, stderr: str, stdout: str, max_lines: int = 25, max_chars: int = 1_350) -> list[str]:
     clean_err = _strip_progress_bars(stderr)
     clean_out = _strip_progress_bars(stdout)
     tail = renderer.extract_stderr_tail(clean_err, clean_out, max_lines=max_lines)
@@ -158,7 +184,26 @@ def _focused_repair_lines(source: str, stderr: str, stdout: str, max_lines: int 
                 selected.append(line)
             continue
         selected.append(line)
-    return selected[:max_lines]
+    clipped = selected[:max_lines]
+    bounded: list[str] = []
+    used = 0
+    for line in clipped:
+        short = line[:180]
+        if used + len(short) + 1 > max_chars and bounded:
+            break
+        bounded.append(short)
+        used += len(short) + 1
+    return bounded
+
+
+def _extract_primary_exception_line(stderr: str, stdout: str) -> str:
+    clean_err = _strip_progress_bars(stderr)
+    clean_out = _strip_progress_bars(stdout)
+    lines = [ln.strip() for ln in (clean_err + "\n" + clean_out).splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):", ln):
+            return ln[:200]
+    return lines[-1][:200] if lines else "unknown error"
 
 
 def _handle_get_layout_skeleton(
@@ -277,8 +322,24 @@ def _handle_validate_scene_code(
     warnings = list(getattr(result, "warnings", []))[:10]
     errors = list(result.errors)[:10]
 
+    artifacts: list[ArtifactRef] = []
+    saved_artifact_path = args.artifact_path
     if result.valid:
-        summary = f"AST validation passed for scene '{args.scene_name}'."
+        if args.code is not None and args.code.strip():
+            saved_ref = sandbox.write_artifact(
+                "manim_source",
+                "validated_scene.py",
+                source,
+                summary=f"Validated Manim scene '{args.scene_name}'",
+            )
+            artifacts.append(saved_ref)
+            saved_artifact_path = saved_ref.path
+        summary = (
+            f"AST validation passed for scene '{args.scene_name}'. "
+            f"Pass artifact_path='{saved_artifact_path}' with code=null to render_scene_guarded."
+            if saved_artifact_path
+            else f"AST validation passed for scene '{args.scene_name}'."
+        )
         error_code = None
     else:
         summary = (
@@ -287,19 +348,24 @@ def _handle_validate_scene_code(
         )
         error_code = "validation_failed"
 
+    payload: dict[str, Any] = {
+        "valid": result.valid,
+        "scene_name": args.scene_name,
+        "error_count": len(result.errors),
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if saved_artifact_path:
+        payload["artifact_path"] = saved_artifact_path
+
     return ToolObservation(
         call_id="",
         tool_name="validate_scene_code",
         ok=result.valid,
         error_code=error_code,
         summary=summary,
-        payload={
-            "valid": result.valid,
-            "scene_name": args.scene_name,
-            "error_count": len(result.errors),
-            "errors": errors,
-            "warnings": warnings,
-        },
+        payload=payload,
+        artifacts=artifacts,
     )
 
 
@@ -402,15 +468,17 @@ def _handle_render_scene_guarded(
             summary=f"Manim render traceback log for {scene_label}",
         )
         focused_lines = _focused_repair_lines(source, proc.stderr, proc.stdout, max_lines=25)
+        exc_line = _extract_primary_exception_line(proc.stderr, proc.stdout)
         return ToolObservation(
             call_id="",
             tool_name="render_scene_guarded",
             ok=False,
             error_code="render_failed",
-            summary=f"Manim render for '{scene_label}' failed with exit code {proc.returncode}.",
+            summary=f"Manim render for '{scene_label}' failed (exit {proc.returncode}): {exc_line}",
             payload={
                 "exit_code": proc.returncode,
                 "scene_label": scene_label,
+                "error_line": exc_line,
                 "log_path": log_ref.path,
                 "focused_error_lines": focused_lines,
             },
