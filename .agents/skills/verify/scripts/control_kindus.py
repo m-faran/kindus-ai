@@ -441,6 +441,48 @@ def cmd_launch(args: argparse.Namespace) -> int:
         return 1
 
 
+def _inspect_texmf_hardening() -> dict[str, Any]:
+    candidates: list[Path] = []
+    tinytex_cnf = Path.home() / ".TinyTeX" / "texmf.cnf"
+    if tinytex_cnf.exists():
+        candidates.append(tinytex_cnf)
+    kpsewhich = shutil.which("kpsewhich")
+    if kpsewhich:
+        proc = subprocess.run(
+            [kpsewhich, "-a", "texmf.cnf"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                p = Path(line.strip())
+                if p.exists() and p not in candidates:
+                    candidates.append(p)
+    if not candidates:
+        return {"path": None, "shell_escape": None, "openout_any": None, "hardened": False}
+    target = candidates[0]
+    shell_escape = None
+    openout_any = None
+    for raw_line in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.split("%", 1)[0].strip()
+        if not line:
+            continue
+        match = re.match(r"^(shell_escape|openout_any)\s*=\s*(\S+)$", line)
+        if match:
+            if match.group(1) == "shell_escape":
+                shell_escape = match.group(2)
+            elif match.group(1) == "openout_any":
+                openout_any = match.group(2)
+    return {
+        "path": str(target),
+        "shell_escape": shell_escape,
+        "openout_any": openout_any,
+        "hardened": shell_escape == "f" and openout_any == "p",
+    }
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     state = _load_state(args.run_id)
     pid = int(state["pid"])
@@ -533,10 +575,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     emb_cfg = embeddings.resolve_embedding_config()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    latex_bin = shutil.which("latex")
+    dvisvgm_bin = shutil.which("dvisvgm")
     checks["tooling"] = {
         "ffmpeg": shutil.which("ffmpeg"),
         "ffprobe": shutil.which("ffprobe"),
         "manim_version": manim_proc.stdout.strip() if manim_proc.returncode == 0 else None,
+        "latex": latex_bin,
+        "dvisvgm": dvisvgm_bin,
+        "latex_available": bool(latex_bin and dvisvgm_bin),
+        "texmf_cnf_hardening": _inspect_texmf_hardening(),
         "tts_available": tts.is_tts_available(),
         "embedding_provider": emb_cfg.provider,
         "embedding_model": emb_cfg.model,
@@ -724,9 +772,10 @@ def cmd_rag_search(args: argparse.Namespace) -> int:
     import db  # noqa: E402
     from embeddings import embed_text  # noqa: E402
 
-    vec = embed_text(args.query, mode="query")
+    normalized_query = db.build_curriculum_query(args.query)
+    vec = embed_text(normalized_query, mode="query")
     hits = db.search_curriculum(
-        query=args.query,
+        query=normalized_query,
         query_embedding=vec,
         subject=args.subject,
         grade=args.grade,
@@ -739,6 +788,7 @@ def cmd_rag_search(args: argparse.Namespace) -> int:
             "section_heading": h.section_heading,
             "subject": h.subject,
             "grade": h.grade,
+            "filter_tier": h.filter_tier,
             "score": round(h.score, 6),
             "cosine_sim": round(h.cosine_sim, 6),
             "preview": h.content[:180],
@@ -750,10 +800,12 @@ def cmd_rag_search(args: argparse.Namespace) -> int:
         "db_name": state["db_name"],
         "kind": "curriculum",
         "query": args.query,
+        "normalized_query": normalized_query,
         "subject": args.subject,
         "normalized_subject": db.normalize_subject(args.subject),
         "grade": args.grade,
         "top_k": args.top_k,
+        "matched_tier": hits[0].filter_tier if hits else "abstained",
         "count": len(results),
         "results": results,
     }

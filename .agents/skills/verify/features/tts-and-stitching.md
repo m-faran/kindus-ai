@@ -8,7 +8,7 @@ Voiceover TTS & Audio-Video Stitching converts math, trig, and chemistry narrati
 - `tts-synthesize` generates a valid non-empty 24 kHz WAV clip using local Kokoro ONNX models with zero API rate limits.
 - `stitch-zero-drift-mux` aligns video duration to audio duration (`tpad=stop_mode=clone` + `apad=whole_dur=...`) so narration never clips.
 - `stitch-concat` concatenates multiple muxed scene clips into one `+faststart` H.264/AAC MP4 and records post-mux `scene_durations` in `lesson_runner.py` (`_probe_clip_duration`).
-- `qa-scene-aware-sheet` extracts 4 steady late-hold keyframes into a 1280x720 2x2 contact sheet via `visual_qa.extract_contact_sheet(..., scene_durations=...)` (2-scene: 45-65%/75-95%; 3-scene: 70-95% of s0/s1 plus 45-65% and 80-96% of s2; 4+: 70-95% per scene; fallback quartiles `0.15-0.30, 0.40-0.55, 0.65-0.80, 0.85-0.96`).
+- `qa-scene-aware-sheet` extracts 4 steady keyframes into a 1280x720 2x2 contact sheet via `visual_qa.extract_contact_sheet(..., scene_durations=..., single_scene=..., hold_intervals=..., timestamps=...)`. `_pick_steady_timestamps` prioritizes recorded `wait()` `hold_intervals` (`_sample_hold_timestamps`, fractions `0.15/0.40/0.65/0.90`), then `scene_durations` (2-scene `45-65%/75-95%`; 3-scene `70-95%` of s0 and s1 plus `45-65%` and `80-96%` of s2; 4-scene `70-95%` per scene; `n_scenes > 4` samples scenes `[0, 1, n_scenes-2, n_scenes-1]`), then `single_scene=True` post-animation windows (`0.65-0.73, 0.73-0.81, 0.81-0.89, 0.89-0.97`), and finally quartile fallback (`0.15-0.30, 0.40-0.55, 0.65-0.80, 0.85-0.96`).
 
 ## How to get to it (user POV)
 

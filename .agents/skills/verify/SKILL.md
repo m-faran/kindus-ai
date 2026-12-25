@@ -12,7 +12,7 @@ Drive the real Kindus application stack without touching the development databas
 - **Primary surface:** FastAPI REST API (`main.py` via Uvicorn): `GET /health`, `POST /lessons`, `GET /lessons`, `GET /lessons/{job_id}`, `GET /videos/{job_id}.mp4`, and `/docs` / `/openapi.json`.
 - **Secondary CLI surfaces:**
   - `ingest.py` — OpenStax token-bounded Markdown chunking, stale-row pruning, and `fastembed` (`BAAI/bge-base-en-v1.5`) Postgres ingestion.
-  - `renderer.py` — Single-scene self-healing Manim Community (`854x480 @ 15fps`) CLI renderer with `manim_layout.py`, `scene_compiler.py` (`AxesPlotSpec`), `validator.py`, and deduplicated `layout_guard.py`.
+  - `renderer.py` runs the single-scene self-healing Manim Community (`854x480 @ 15fps`) CLI with `manim_layout.py` (sanitized TinyTeX `make_math` and `make_equation_box`, inline LaTeX Unicode normalization), `scene_compiler.py` (`AxesPlotSpec` parametric curves, bands, leader lines, and attempt-2 recompile), `validator.py` plus `repair_context.py` (AST raw-LaTeX bans and live Manim API introspection), and `layout_guard.py` (deduplicated PRISM checks, leaf-opacity `MathTex` tracking, title/caption zones, blank final-frame checks, and `hold_intervals` recording).
   - `tts.py` + `video_stitcher.py` + `lesson_runner.py` — Local Kokoro ONNX (`24 kHz`) speech synthesis, FFmpeg `tpad`/`apad` zero-drift audio/video muxing and stitching, and `scene_durations` recording for scene-aware late-hold contact sheets (`visual_qa.py`).
   - `fetch_openstax.py`, `eval.py`, `benchmark.py` — OpenStax CNXML-to-Markdown conversion and STEM video/RAG benchmark suites.
 - **Side-by-side isolation:** Each `control-kindus launch` creates:
@@ -52,15 +52,15 @@ Doctor verifies:
 - `GET /openapi.json` returns HTTP `200` with title `Kindus API` and expected lesson/video routes.
 - Disposable Postgres DB `kindus_verify_<run_id>` has `vector` extension installed and reports row counts for `curriculum_chunks` and `jobs`, plus `embedding_signature` from `rag_metadata`.
 - `git` HEAD matches the SHA recorded at `launch`.
-- `ffmpeg`, `ffprobe`, `manim` are runnable, and reports `tts_available`, active `embedding_provider`/`embedding_model`, and boolean presence of `GEMINI_API_KEY` and `GROQ_API_KEY` (never values).
+- `ffmpeg`, `ffprobe`, and `manim` are runnable. Doctor also reports TinyTeX availability (`latex`, `dvisvgm`, `latex_available`, and `texmf_cnf_hardening` for `shell_escape = f` and `openout_any = p`), `tts_available`, active `embedding_provider` and `embedding_model`, and boolean presence of `GEMINI_API_KEY` and `GROQ_API_KEY` (never values).
 
 ## Drive
 
 Read [features/README.md](./features/README.md) and follow the matching feature recipe:
 
 - [Lesson Generation & Video API](./features/lesson-api.md) — `control-kindus api` and `control-kindus poll-lesson` for `POST /lessons`, `GET /lessons/{job_id}`, `GET /videos/{job_id}.mp4`, error codes, and Postgres `jobs` persistence.
-- [Curriculum Ingestion & Hybrid RAG](./features/rag-pipeline.md) — `control-kindus ingest`, `control-kindus db-query`, and `control-kindus rag-search` for incremental SHA-256 skipping, stale-row pruning, `--force`, token-bounded chunking, subject alias normalization, and grade fallback.
-- [Single-Scene Self-Healing Render CLI](./features/single-scene-render.md) — Direct `renderer.py` CLI invocation, `manim_layout.py` deterministic builders, `templates/layout_skeletons.py` archetypes, `validator.py` AST guardrails, `layout_guard.py` bounds/overlap checks, and `control-kindus probe-media`.
+- [Curriculum Ingestion & Hybrid RAG](./features/rag-pipeline.md) covers `control-kindus ingest`, `control-kindus db-query`, and `control-kindus rag-search` for incremental SHA-256 skipping, stale-row pruning, `--force`, token-bounded chunking, `build_curriculum_query`, subject alias normalization, base-section `(Part N)` deduplication, progressive `filter_tier` fallback, and `<curriculum_facts>` compaction.
+- [Single-Scene Self-Healing Render CLI](./features/single-scene-render.md) covers direct `renderer.py` CLI invocation, `manim_layout.py` deterministic builders and sanitized TinyTeX `make_math`, `scene_compiler.py` `AxesPlotSpec` compilation, `templates/layout_skeletons.py` archetypes, `validator.py` AST and live-API introspection guardrails, `layout_guard.py` bounds, zone, and leaf-opacity checks, and `control-kindus probe-media`.
 - [Voiceover TTS & Audio-Video Stitching](./features/tts-and-stitching.md) — `control-kindus tts-stitch` and `control-kindus probe-media` for Kokoro ONNX speech normalization and FFmpeg `tpad`/`apad` + `yuv420p` + `aac` stitching.
 - [OpenStax Conversion & Benchmark Suites](./features/openstax-and-benchmarks.md) — `fetch_openstax.py`, `benchmark.py --suite rag_retrieval`, and `eval.py`.
 
