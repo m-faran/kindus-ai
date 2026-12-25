@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections.abc import Callable
-from typing import Any, Literal
+from contextlib import contextmanager
+from typing import Any, Iterator, Literal
 
 import psycopg
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -231,9 +233,43 @@ class EpisodicMemory:
     ) -> None:
         self._conn_factory: ConnFactory = conn_factory or db.get_connection
         self._embed_fn: EmbedFn = embed_fn or embeddings.embed_text
+        self._local = threading.local()
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+            self._local.dsn = None
+
+    @contextmanager
+    def _connection(self) -> Iterator[Any]:
+        if self._conn_factory is not db.get_connection:
+            with self._conn_factory() as conn:
+                yield conn
+            return
+
+        dsn = db.get_database_url()
+        conn = getattr(self._local, "conn", None)
+        cached_dsn = getattr(self._local, "dsn", None)
+        if conn is None or getattr(conn, "closed", True) or cached_dsn != dsn:
+            self.close()
+            conn = self._conn_factory()
+            self._local.conn = conn
+            self._local.dsn = dsn
+
+        try:
+            yield conn
+        except psycopg.OperationalError:
+            self.close()
+            raise
 
     def init_schema(self) -> None:
         if self._conn_factory is db.get_connection:
+            self.close()
             with psycopg.connect(db.get_database_url()) as conn:
                 with conn.cursor() as cur:
                     cur.execute(_EPISODES_DDL)
@@ -299,7 +335,7 @@ class EpisodicMemory:
             json.dumps([note.model_dump(mode="json") for note in validated.reflexion_notes]),
             vector,
         )
-        with self._conn_factory() as conn:
+        with self._connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(_UPSERT_EPISODE_SQL, params)
             conn.commit()
@@ -359,7 +395,7 @@ class EpisodicMemory:
         """
         params: tuple[Any, ...] = (vector, *where_params, vector, args.top_k)
 
-        with self._conn_factory() as conn:
+        with self._connection() as conn:
             with conn.cursor() as cur:
                 if where_clauses:
                     try:
@@ -368,6 +404,7 @@ class EpisodicMemory:
                         conn.rollback()
                 cur.execute(sql, params)
                 rows = cur.fetchall()
+            conn.commit()
 
         candidates: list[RecalledEpisode] = []
         for row in rows:
