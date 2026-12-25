@@ -11,10 +11,12 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from agent import (
     LLMConfig,
@@ -32,6 +34,11 @@ from db import (
 )
 from embeddings import embed_text
 from lesson_runner import execute_lesson_scenes
+from kindus_agent.llm_client import AgentLLMClient
+from kindus_agent.memory.episodic import EpisodicMemory
+from kindus_agent.orchestrator import LessonOrchestrator
+from kindus_agent.runs_db import AgentRunsDB
+from kindus_agent.types import AgentRunResponse, SceneArtifactSummary
 from schemas import LessonRequest, LessonStatusResponse, SceneProgress
 from tts import is_tts_available
 
@@ -42,7 +49,23 @@ logger = logging.getLogger(__name__)
 VIDEOS_DIR = Path("output/videos")
 JOBS_WORK_DIR = Path("output/jobs")
 RENDER_SEMAPHORE = asyncio.Semaphore(2)
+AGENT_VIDEOS_DIR = Path("output/agent_videos")
+AGENT_RUNS_DIR = Path("output/agent_runs")
+AGENT_RENDER_SEMAPHORE = asyncio.Semaphore(1)
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+agent_runs_db = AgentRunsDB()
+
+
+class AgentLessonRequest(BaseModel):
+    topic: str = Field(min_length=3, max_length=300)
+    subject: str = Field(default="physics", max_length=60)
+    grade: str | None = Field(default=None, max_length=30)
+    provider: Literal["groq", "gemini"] | None = None
+    model: str | None = None
+    enable_tts: bool | None = None
+    enable_vqa: bool = False
+    voice: str | None = None
+    max_concurrency: int = Field(default=2, ge=1, le=2)
 
 
 def _validate_job_id(job_id: str) -> str:
@@ -54,6 +77,8 @@ def _validate_job_id(job_id: str) -> str:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    AgentRunsDB().init_schema()
+    EpisodicMemory().init_schema()
     yield
 
 
@@ -290,3 +315,148 @@ def get_video(job_id: str) -> FileResponse:
     if not resolved.exists():
         raise HTTPException(status_code=404, detail=f"Video for job '{job_id}' not found.")
     return FileResponse(resolved, media_type="video/mp4", filename=f"{job_id}.mp4")
+
+
+async def run_agent_lesson_job(
+    run_id: str,
+    request: AgentLessonRequest,
+    config: LLMConfig,
+) -> None:
+    """Execute Lead Orchestrator lesson generation and persist updates to agent_runs."""
+    run = await asyncio.to_thread(agent_runs_db.get_run, run_id)
+    if run is None:
+        return
+
+    runs_root = AGENT_RUNS_DIR.resolve()
+    videos_root = AGENT_VIDEOS_DIR.resolve()
+    run_dir = (AGENT_RUNS_DIR / run_id).resolve()
+    final_mp4 = (AGENT_VIDEOS_DIR / f"{run_id}.mp4").resolve()
+    if not run_dir.is_relative_to(runs_root) or not final_mp4.is_relative_to(videos_root):
+        failed = run.model_copy(
+            update={"status": "failed", "error": "Invalid run_id path.", "updated_at": _now_iso()}
+        )
+        await asyncio.to_thread(agent_runs_db.save_run, failed)
+        return
+
+    try:
+        async with AGENT_RENDER_SEMAPHORE:
+            tts_requested = (
+                request.enable_tts
+                if request.enable_tts is not None
+                else os.getenv("ENABLE_TTS", "true").strip().lower() == "true"
+            )
+            tts_enabled = tts_requested and is_tts_available()
+
+            def _on_status(
+                status: str,
+                scenes: list[SceneArtifactSummary],
+                telemetry: dict[str, Any],
+            ) -> None:
+                updated = run.model_copy(
+                    update={
+                        "status": status,
+                        "scenes": list(scenes),
+                        "telemetry": dict(telemetry),
+                        "updated_at": _now_iso(),
+                    }
+                )
+                agent_runs_db.save_run(updated)
+
+            orchestrator = LessonOrchestrator(
+                llm_client=AgentLLMClient(config),
+                episodic_memory=EpisodicMemory(),
+                runs_base_dir=AGENT_RUNS_DIR,
+                videos_dir=AGENT_VIDEOS_DIR,
+                max_concurrency=request.max_concurrency,
+                enable_tts=tts_enabled,
+                enable_vqa=request.enable_vqa,
+                voice=request.voice,
+                status_callback=_on_status,
+            )
+            result = await asyncio.to_thread(
+                orchestrator.run,
+                request.topic,
+                subject=request.subject,
+                grade=request.grade,
+                run_id=run_id,
+            )
+            final_response = result.response.model_copy(
+                update={"created_at": run.created_at, "updated_at": _now_iso()}
+            )
+            await asyncio.to_thread(
+                agent_runs_db.save_run,
+                final_response,
+                video_path=result.video_path,
+                trace=result.trace,
+            )
+    except Exception as exc:  # noqa: BLE001
+        failed = run.model_copy(
+            update={"status": "failed", "error": str(exc), "updated_at": _now_iso()}
+        )
+        await asyncio.to_thread(agent_runs_db.save_run, failed)
+
+
+@app.post("/agent/lessons", status_code=202, response_model=AgentRunResponse)
+def create_agent_lesson(
+    request: AgentLessonRequest,
+    background_tasks: BackgroundTasks,
+) -> AgentRunResponse:
+    try:
+        config = resolve_llm_config(provider=request.provider, model=request.model)
+    except SystemExit as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    run_id = uuid.uuid4().hex[:12]
+    now = _now_iso()
+    run = AgentRunResponse(
+        run_id=run_id,
+        topic=request.topic,
+        subject=request.subject,
+        grade=request.grade,
+        status="queued",
+        provider=config.provider,
+        model=config.model,
+        created_at=now,
+        updated_at=now,
+    )
+    agent_runs_db.save_run(run)
+    background_tasks.add_task(run_agent_lesson_job, run_id, request, config)
+    return run
+
+
+@app.get("/agent/lessons", response_model=list[AgentRunResponse])
+def list_agent_lessons() -> list[AgentRunResponse]:
+    return agent_runs_db.list_runs()
+
+
+@app.get("/agent/lessons/{run_id}", response_model=AgentRunResponse)
+def get_agent_lesson(run_id: str) -> AgentRunResponse:
+    _validate_job_id(run_id)
+    run = agent_runs_db.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Agent run '{run_id}' not found.")
+    return run
+
+
+@app.get("/agent/lessons/{run_id}/trace")
+def get_agent_lesson_trace(run_id: str) -> dict[str, Any]:
+    _validate_job_id(run_id)
+    record = agent_runs_db.get_run_record(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Agent run '{run_id}' not found.")
+    return record["trace"]
+
+
+@app.get("/agent/videos/{run_id}.mp4")
+def get_agent_video(run_id: str) -> FileResponse:
+    _validate_job_id(run_id)
+    record = agent_runs_db.get_run_record(run_id)
+    videos_root = AGENT_VIDEOS_DIR.resolve()
+    raw_video_path = record.get("video_path") if record else None
+    candidate = Path(raw_video_path) if raw_video_path else AGENT_VIDEOS_DIR / f"{run_id}.mp4"
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(videos_root):
+        raise HTTPException(status_code=400, detail="Video path outside authorized directory.")
+    if not resolved.exists():
+        raise HTTPException(status_code=404, detail=f"Video for agent run '{run_id}' not found.")
+    return FileResponse(resolved, media_type="video/mp4", filename=f"{run_id}.mp4")

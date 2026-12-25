@@ -1,0 +1,868 @@
+"""Unit tests for LessonOrchestrator, bounded Scene Workers, AgentRunsDB, and agent_cli."""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from openai.types.chat import ChatCompletionMessageToolCall
+from openai.types.chat.chat_completion_message_tool_call import Function
+from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
+
+import agent_cli
+import tts
+import video_stitcher
+from agent import LLMConfig
+from db import CurriculumChunk
+from kindus_agent.llm_client import AgentLLMClient
+from kindus_agent.loop import AgentLoopResult
+from kindus_agent.memory.episodic import RecallEpisodesResult
+from kindus_agent.memory.semantic import SemanticMemory
+from kindus_agent.orchestrator import (
+    LessonOrchestrator,
+    ORCHESTRATOR_SYSTEM_PROMPT,
+)
+from kindus_agent.runs_db import AgentRunsDB
+from kindus_agent.tools.registry import RunSandbox
+from kindus_agent.types import (
+    AgentBudget,
+    AgentGoal,
+    AgentRunResponse,
+    AgentRunState,
+    SceneArtifactSummary,
+    ToolObservation,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def _make_llm_config() -> LLMConfig:
+    return LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid/v1",
+        api_key="test-key",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-helium",
+        planner_fallback_model="gemini-4-hydrogen",
+        planner_tertiary_model="gemini-3.8-flash",
+    )
+
+
+def _tool_call(call_id: str, name: str, args: dict[str, Any]) -> ChatCompletionMessageToolCall:
+    return ChatCompletionMessageToolCall(
+        id=call_id,
+        type="function",
+        function=Function(name=name, arguments=json.dumps(args, sort_keys=True)),
+    )
+
+
+def _fake_completion(
+    *,
+    content: str = "",
+    tool_calls: list[ChatCompletionMessageToolCall] | None = None,
+    prompt_tokens: int = 900,
+    cached_tokens: int = 450,
+    completion_tokens: int = 120,
+) -> Any:
+    usage = CompletionUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens),
+    )
+    msg = SimpleNamespace(content=content, tool_calls=tool_calls or [], parsed=None)
+    choice = SimpleNamespace(
+        message=msg,
+        finish_reason="tool_calls" if tool_calls else "stop",
+    )
+    return SimpleNamespace(choices=[choice], usage=usage)
+
+
+class _ScriptedOpenAIClient:
+    def __init__(self, turns: list[Any]) -> None:
+        self._turns = list(turns)
+        self.recorded_requests: list[dict[str, Any]] = []
+        self.chat = SimpleNamespace(completions=self)
+
+    def create(self, **kwargs: Any) -> Any:
+        self.recorded_requests.append(copy.deepcopy(kwargs))
+        assert self._turns, f"Unexpected extra LLM turn #{len(self.recorded_requests)}"
+        return self._turns.pop(0)
+
+
+class _FakeEpisodicMemory:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def recall_episodes(
+        self,
+        query: str,
+        *,
+        subject: str | None = None,
+        archetype: Any = None,
+        top_k: int = 4,
+        max_tokens: int = 1_200,
+    ) -> RecallEpisodesResult:
+        self.calls.append({"query": query, "subject": subject, "archetype": archetype})
+        return RecallEpisodesResult(episodes=[], estimated_tokens=0, truncated_count=0)
+
+    def to_tool_observation(
+        self,
+        call_id: str,
+        result: RecallEpisodesResult,
+    ) -> ToolObservation:
+        return ToolObservation(
+            call_id=call_id,
+            tool_name="recall_episodes",
+            ok=True,
+            summary="No matching prior episodes recalled.",
+            payload={
+                "episodes": [ep.model_dump(mode="json") for ep in result.episodes],
+                "estimated_tokens": result.estimated_tokens,
+                "truncated_count": result.truncated_count,
+            },
+        )
+
+
+def _make_fake_semantic_memory() -> SemanticMemory:
+    chunk = CurriculumChunk(
+        id=42,
+        source_title="OpenStax Chemistry 2e",
+        section_heading="9.2 Relating Pressure, Volume, Amount, and Temperature",
+        content="Boyle's law states that P1*V1 = P2*V2 at constant temperature and moles.",
+        subject="chemistry",
+        grade="10",
+        score=0.032,
+        cosine_sim=0.91,
+        filter_tier="subject_grade",
+    )
+    return SemanticMemory(
+        embed_fn=lambda text, mode="query": [0.1] * 768,
+        search_fn=lambda **kwargs: [chunk],
+    )
+
+
+def _sample_lesson_plan(num_scenes: int = 3) -> dict[str, Any]:
+    archetypes = [
+        "two_panel_comparison",
+        "axes_plot",
+        "particle_motion",
+        "process_flow",
+    ]
+    return {
+        "topic": "Boyle's Law P1V1 = P2V2",
+        "target_grade": "10",
+        "style_guide": {
+            "primary_color": "BLUE",
+            "secondary_color": "YELLOW",
+            "accent_color": "ORANGE",
+            "muted_color": "GRAY_B",
+            "background_color": "#0F172A",
+            "font_family": "DejaVu Sans",
+            "title_font_size": 28,
+            "caption_font_size": 22,
+            "entity_colors": {"gas": "BLUE", "piston": "ORANGE"},
+            "notation_conventions": ["P1 V1 = P2 V2"],
+        },
+        "shared_continuity": {
+            "canonical_equations": ["P_1 V_1 = P_2 V_2"],
+            "key_values": {"P1": "1 atm", "V1": "4 L", "P2": "2 atm", "V2": "2 L"},
+            "axes_range": "V in [1, 5], P in [0, 5]",
+            "entity_roles": {"piston": "compresses gas at constant T"},
+        },
+        "scenes": [
+            {
+                "scene_number": i,
+                "scene_title": f"Boyle Scene {i}",
+                "visual_archetype": archetypes[(i - 1) % len(archetypes)],
+                "visual_instructions": (
+                    f"Show stage {i} of Boyle's law compression clearly inside safe bounds."
+                ),
+                "caption_summary": f"Scene {i}: P1 V1 equals P2 V2.",
+                "narration_script": f"In scene {i}, halving the volume doubles the gas pressure.",
+                "transition_note": "Keep constant temperature T.",
+                "recommended_primitives": ["make_title", "CaptionManager"],
+            }
+            for i in range(1, num_scenes + 1)
+        ],
+    }
+
+
+def _fake_stitch_videos(
+    scene_paths: list[Path],
+    output_path: Path,
+    has_audio: bool = False,
+) -> dict[str, str]:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    combined = b"stitched:" + b"+".join(p.read_bytes() for p in scene_paths)
+    output_path.write_bytes(combined)
+    info = {"codec": "h264", "pix_fmt": "yuv420p", "duration": "24.0"}
+    if has_audio:
+        info["audio_codec"] = "aac"
+    return info
+
+
+def _fake_probe_media_streams(media_path: Path) -> dict[str, Any]:
+    return {
+        "video": {
+            "codec_name": "h264",
+            "pix_fmt": "yuv420p",
+            "width": 854,
+            "height": 480,
+            "duration": "24.0",
+            "r_frame_rate": "15/1",
+        },
+        "audio": {
+            "codec_name": "aac",
+            "sample_rate": "24000",
+            "channels": 1,
+            "duration": "24.0",
+        },
+    }
+
+
+def _make_worker_result(
+    goal: AgentGoal,
+    worker_sandbox: RunSandbox,
+    *,
+    status: str = "completed",
+    error: str | None = None,
+) -> AgentLoopResult:
+    scene_num = goal.scene_number or 1
+    raw_manim_script = (
+        "from manim import *\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        self.wait(1)\n"
+    )
+    worker_sandbox.write_artifact(
+        "manim_source",
+        f"scene_{scene_num:02d}.py",
+        raw_manim_script,
+        summary="Worker raw Manim script",
+    )
+    video_ref = None
+    if status == "completed":
+        video_ref = worker_sandbox.write_artifact(
+            "video_mp4",
+            f"scene_{scene_num:02d}.mp4",
+            f"mp4-scene-{scene_num}".encode("utf-8"),
+            summary=f"Rendered scene {scene_num}",
+        )
+    state = AgentRunState(
+        run_id=goal.run_id,
+        phase="COMPLETED" if status == "completed" else "FAILED",
+        goal=goal,
+        budget=AgentBudget(),
+        step_count=3,
+        compaction_count=0,
+        rag_queries_count=1,
+        elapsed_seconds=1.25,
+        error=error,
+    )
+    summary = SceneArtifactSummary(
+        scene_number=scene_num,
+        scene_title=goal.scene_title or f"Scene {scene_num}",
+        visual_archetype=goal.visual_archetype or "process_flow",
+        status=status,  # type: ignore[arg-type]
+        video_artifact=video_ref,
+        duration_seconds=8.0 if status == "completed" else None,
+        prism_counts={
+            "overlap": 0,
+            "out_of_bounds": 0,
+            "leakage": 0,
+            "occlusion": 0,
+            "shape_overlap": 0,
+            "total": 0,
+        },
+        steps_used=3,
+        compactions_used=0,
+        error=error,
+    )
+    return AgentLoopResult(
+        state=state,
+        scene_summary=summary,
+        trace={
+            "rag_queries_count": 1,
+            "kv_cache_hit_ratio": 0.65,
+            "wall_seconds": 1.25,
+            "episode_id": f"ep_{scene_num}",
+            "raw_source_internal": raw_manim_script,
+            "raw_traceback_internal": (
+                "Traceback (most recent call last):\n"
+                '  File "scene.py", line 4, in construct\n'
+                "ValueError: internal worker detail"
+            ),
+        },
+    )
+
+
+def test_grounding_guard_blocks_delegation_before_search_then_completes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[_tool_call("c1", "delegate_scene_worker", {"lesson_plan": plan})],
+                prompt_tokens=850,
+                cached_tokens=0,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c2",
+                        "search_curriculum",
+                        {"query": "Boyle's Law P1V1 = P2V2", "subject": "chemistry", "grade": "10"},
+                    ),
+                    _tool_call(
+                        "c3",
+                        "recall_episodes",
+                        {"query": "Boyle's Law", "subject": "chemistry"},
+                    ),
+                ],
+                prompt_tokens=1_200,
+                cached_tokens=700,
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c4", "delegate_scene_worker", {"lesson_plan": plan})],
+                prompt_tokens=1_600,
+                cached_tokens=1_000,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c5",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "output_name": "lesson.mp4",
+                            "has_audio": False,
+                        },
+                    )
+                ],
+                prompt_tokens=2_000,
+                cached_tokens=1_400,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c6",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Completed 3-scene Boyle's Law lesson.",
+                        },
+                    )
+                ],
+                prompt_tokens=2_200,
+                cached_tokens=1_600,
+            ),
+        ]
+    )
+    llm_client = AgentLLMClient(_make_llm_config(), client=scripted)
+    runs_dir = tmp_path / "runs"
+    videos_dir = tmp_path / "videos"
+
+    orchestrator = LessonOrchestrator(
+        llm_client=llm_client,
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=runs_dir,
+        videos_dir=videos_dir,
+        max_concurrency=2,
+        enable_tts=False,
+        worker_runner=lambda goal, sb: _make_worker_result(goal, sb),
+    )
+
+    result = orchestrator.run(
+        "Boyle's Law P1V1 = P2V2",
+        subject="chemistry",
+        grade="10",
+        run_id="run_ground01",
+    )
+
+    assert result.response.status == "completed"
+    assert result.response.video_url == "/agent/videos/run_ground01.mp4"
+    published_mp4 = videos_dir / "run_ground01.mp4"
+    assert published_mp4.exists()
+    assert result.video_path == str(published_mp4.resolve())
+    assert published_mp4.read_bytes() == b"stitched:mp4-scene-1+mp4-scene-2+mp4-scene-3"
+
+    first_step_obs = result.trace["steps"][0]["observations"][0]
+    assert first_step_obs["tool_name"] == "delegate_scene_worker"
+    assert first_step_obs["ok"] is False
+    assert first_step_obs["error_code"] == "grounding_required"
+
+    assert result.trace["rag_queries_count"] == 1
+    assert result.trace["episode_recalls"] == 1
+    assert result.trace["max_orchestrator_prompt_tokens"] <= 24_000
+    assert result.trace["orchestrator_compactions"] <= 2
+    assert result.trace["slot0_sha256_drift_count"] == 0
+    assert len(result.trace["retrieved_sources"]) == 1
+    assert len(result.trace["worker_traces"]) == 3
+    assert result.response.telemetry["rag_queries_count"] == 1
+    assert result.response.telemetry["prism_total"] == 0
+
+    exported_tool_names = sorted(
+        t["function"]["name"] for t in scripted.recorded_requests[0]["tools"]
+    )
+    assert exported_tool_names == [
+        "delegate_scene_worker",
+        "finish_lesson",
+        "recall_episodes",
+        "search_curriculum",
+        "stitch_lesson",
+    ]
+    for forbidden in (
+        "render_scene_guarded",
+        "validate_scene_code",
+        "compile_axes_plot",
+        "get_layout_skeleton",
+        "inspect_manim_api",
+    ):
+        assert forbidden not in exported_tool_names
+
+    assert "run_ground01" not in ORCHESTRATOR_SYSTEM_PROMPT
+    assert scripted.recorded_requests[0]["model"] == "gemini-3.5-flash-lite"
+
+
+def test_bounded_concurrency_caps_at_two_for_four_scenes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=4)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                                "artifacts/scene_04.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "4 scenes stitched."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    lock = threading.Lock()
+    active = 0
+    observed_peak = 0
+    both_started = threading.Event()
+
+    def _slow_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        nonlocal active, observed_peak
+        with lock:
+            active += 1
+            if active > observed_peak:
+                observed_peak = active
+            if active >= 2:
+                both_started.set()
+        both_started.wait(timeout=1.5)
+        time.sleep(0.08)
+        try:
+            return _make_worker_result(goal, sb)
+        finally:
+            with lock:
+                active -= 1
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        max_concurrency=2,
+        enable_tts=False,
+        worker_runner=_slow_worker,
+    )
+    result = orchestrator.run("Boyle's Law", subject="chemistry", grade="10", run_id="run_conc04")
+
+    assert result.response.status == "completed"
+    assert observed_peak == 2
+    assert result.trace["peak_concurrent_workers"] == 2
+    assert result.response.telemetry["peak_concurrent_workers"] == 2
+    assert [s.scene_number for s in result.response.scenes] == [1, 2, 3, 4]
+
+
+def test_strict_context_isolation_excludes_manim_code_and_tracebacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("c1", "search_curriculum", {"query": "Boyle's Law", "subject": "chemistry"})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": ["artifacts/scene_01.mp4", "artifacts/scene_03.mp4"],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "Completed available scenes."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    def _noisy_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        if goal.scene_number == 2:
+            return _make_worker_result(
+                goal,
+                sb,
+                status="failed",
+                error=(
+                    "Traceback (most recent call last):\n"
+                    '  File "scene_02.py", line 12, in construct\n'
+                    "from manim import *; class GeneratedScene(Scene): pass\n"
+                    "RuntimeError: boom"
+                ),
+            )
+        return _make_worker_result(goal, sb)
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=False,
+        worker_runner=_noisy_worker,
+    )
+    result = orchestrator.run("Boyle's Law", subject="chemistry", run_id="run_iso01")
+
+    serialized_messages = json.dumps(result.orchestrator_messages, ensure_ascii=False)
+    assert "class GeneratedScene" not in serialized_messages
+    assert "from manim import" not in serialized_messages
+    assert "Traceback (most recent call last)" not in serialized_messages
+
+
+def test_deterministic_tts_muxing_inside_delegate_scene_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stitch_calls: list[dict[str, Any]] = []
+
+    def _recording_stitch(scene_paths: list[Path], output_path: Path, has_audio: bool = False) -> dict[str, str]:
+        stitch_calls.append({"paths": [p.name for p in scene_paths], "has_audio": has_audio})
+        return _fake_stitch_videos(scene_paths, output_path, has_audio=has_audio)
+
+    def _fake_synth(text: str, out_wav: Path, voice: str | None = None, speed: float | None = None) -> float:
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        out_wav.write_bytes(b"RIFF-WAV")
+        return 6.5
+
+    def _fake_mux(video_path: Path, audio_path: Path, out_mp4: Path, tail_pad_seconds: float = 0.35) -> dict[str, Any]:
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(video_path.read_bytes() + b"+aac")
+        return {
+            "video": {"codec_name": "h264", "duration": "6.85"},
+            "audio": {"codec_name": "aac", "sample_rate": "24000", "channels": 1},
+        }
+
+    monkeypatch.setattr(tts, "is_tts_available", lambda: True)
+    monkeypatch.setattr(tts, "synthesize_scene_audio", _fake_synth)
+    monkeypatch.setattr(video_stitcher, "mux_scene_audio", _fake_mux)
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _recording_stitch)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("c1", "search_curriculum", {"query": "Boyle's Law", "subject": "chemistry"})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01_muxed.mp4",
+                                "artifacts/scene_02_muxed.mp4",
+                                "artifacts/scene_03_muxed.mp4",
+                            ],
+                            "has_audio": True,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "Muxed lesson complete."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=True,
+        worker_runner=lambda goal, sb: _make_worker_result(goal, sb),
+    )
+    result = orchestrator.run("Boyle's Law", subject="chemistry", run_id="run_tts01")
+
+    assert result.response.status == "completed"
+    assert len(result.response.scenes) == 3
+    for idx, scene in enumerate(result.response.scenes, start=1):
+        assert scene.video_artifact is not None
+        assert scene.video_artifact.path == f"artifacts/scene_{idx:02d}_muxed.mp4"
+        assert scene.audio_artifact is not None
+        assert scene.audio_artifact.path == f"artifacts/scene_{idx:02d}.wav"
+        assert scene.duration_seconds == 6.85
+    assert stitch_calls == [
+        {
+            "paths": ["scene_01_muxed.mp4", "scene_02_muxed.mp4", "scene_03_muxed.mp4"],
+            "has_audio": True,
+        }
+    ]
+
+
+def test_agent_runs_db_upsert_and_read_roundtrip() -> None:
+    store: dict[str, tuple[Any, ...]] = {}
+    executed_sql: list[str] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._rows: list[tuple[Any, ...]] = []
+
+        def __enter__(self) -> "_FakeCursor":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            executed_sql.append(sql)
+            normalized = " ".join(sql.split()).upper()
+            if normalized.startswith("CREATE TABLE"):
+                return
+            if normalized.startswith("INSERT INTO AGENT_RUNS"):
+                run_id = params[0]
+                existing = store.get(run_id)
+                video_url = params[7] if params[7] is not None else (existing[7] if existing else None)
+                video_path = params[8] if params[8] is not None else (existing[8] if existing else None)
+                trace_json = params[12] if params[15] else (existing[12] if existing else "{}")
+                store[run_id] = (
+                    params[0],
+                    params[1],
+                    params[2],
+                    params[3],
+                    params[4],
+                    params[5],
+                    params[6],
+                    video_url,
+                    video_path,
+                    params[9],
+                    params[10],
+                    params[11],
+                    trace_json,
+                    existing[13] if existing else params[13],
+                    params[14],
+                )
+            elif "WHERE RUN_ID = %S" in normalized:
+                row = store.get(params[0])
+                self._rows = [row] if row is not None else []
+            elif "ORDER BY CREATED_AT DESC" in normalized:
+                self._rows = list(store.values())[: params[0]]
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+    class _FakeConn:
+        def __enter__(self) -> "_FakeConn":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+        def commit(self) -> None:
+            return None
+
+    runs_db = AgentRunsDB(conn_factory=_FakeConn)
+    runs_db.init_schema()
+    assert any("CREATE TABLE IF NOT EXISTS agent_runs" in sql for sql in executed_sql)
+    assert not any("jobs" in sql.lower() or "curriculum_chunks" in sql.lower() for sql in executed_sql)
+
+    initial = AgentRunResponse(
+        run_id="r1",
+        topic="Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        status="queued",
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        created_at="2026-12-25T10:00:00+00:00",
+        updated_at="2026-12-25T10:00:00+00:00",
+    )
+    runs_db.save_run(initial)
+    completed = initial.model_copy(
+        update={
+            "status": "completed",
+            "video_url": "/agent/videos/r1.mp4",
+            "telemetry": {"rag_queries_count": 2},
+            "updated_at": "2026-12-25T10:01:00+00:00",
+        }
+    )
+    runs_db.save_run(
+        completed,
+        video_path="/tmp/r1.mp4",
+        trace={"run_id": "r1", "rag_queries_count": 2},
+    )
+
+    loaded = runs_db.get_run("r1")
+    assert loaded is not None
+    assert loaded.status == "completed"
+    assert loaded.telemetry["rag_queries_count"] == 2
+
+    record = runs_db.get_run_record("r1")
+    assert record is not None
+    assert record["video_path"] == "/tmp/r1.mp4"
+    assert record["trace"]["rag_queries_count"] == 2
+    assert len(runs_db.list_runs()) == 1
+
+
+def test_agent_cli_no_db_json_output(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    fake_response = AgentRunResponse(
+        run_id="cli01",
+        topic="Ohm's Law",
+        subject="physics",
+        grade="10",
+        status="completed",
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        created_at="2026-12-25T10:00:00+00:00",
+        updated_at="2026-12-25T10:01:00+00:00",
+        video_url="/agent/videos/cli01.mp4",
+        telemetry={
+            "rag_queries_count": 1,
+            "prism_total": 0,
+            "kv_cache_hit_ratio": 0.72,
+            "wall_seconds": 12.3,
+        },
+    )
+    fake_result = SimpleNamespace(
+        response=fake_response,
+        video_path=str(tmp_path / "cli01.mp4"),
+        trace={"run_id": "cli01", "rag_queries_count": 1},
+    )
+
+    with (
+        patch("agent_cli.resolve_llm_config", return_value=_make_llm_config()),
+        patch("agent_cli.LessonOrchestrator.run", return_value=fake_result),
+    ):
+        exit_code = agent_cli.main(
+            [
+                "--topic",
+                "Ohm's Law",
+                "--subject",
+                "physics",
+                "--grade",
+                "10",
+                "--no-tts",
+                "--no-db",
+                "--json",
+                "--runs-dir",
+                str(tmp_path / "runs"),
+                "--videos-dir",
+                str(tmp_path / "videos"),
+            ]
+        )
+
+    assert exit_code == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["run"]["run_id"] == "cli01"
+    assert parsed["trace"]["rag_queries_count"] == 1
