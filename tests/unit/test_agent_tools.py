@@ -538,3 +538,65 @@ def test_double_escaped_latex_repair_and_compile_axes_plot_boundary(tmp_path: Pa
     expected_literal = repr(r"P_1 V_1 = P_2 V_2 = 2.0 \text{atm} \cdot \text{L}")
     assert expected_literal in source
     assert r"\\text{atm}" not in source.replace(expected_literal, "")
+
+
+def test_compile_axes_plot_normalizes_horizontal_and_vertical_shaded_regions(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+    from kindus_agent.tools.manim_tools import CompileAxesPlotArgs
+
+    sandbox = RunSandbox("run_shaded_regions", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    inferred_horizontal = _quadratic_axes_args(output_name="inferred_h.py")
+    inferred_horizontal["spec"]["shaded_regions"] = [
+        {"y_min": 1.0, "y_max": 2.0, "label": "band"}
+    ]
+    obs_inferred = _call(registry, "compile_axes_plot", inferred_horizontal, call_id="c_sr_1")
+    assert obs_inferred.ok is True
+    parsed_inferred = CompileAxesPlotArgs.model_validate(inferred_horizontal)
+    region_inferred = parsed_inferred.spec.shaded_regions[0]
+    assert region_inferred.orientation == "horizontal"
+    assert region_inferred.y_min == 1.0
+    assert region_inferred.y_max == 2.0
+
+    explicit_horizontal = _quadratic_axes_args(output_name="explicit_h.py")
+    explicit_horizontal["spec"]["shaded_regions"] = [
+        {
+            "orientation": "horizontal",
+            "y_min": 1.0,
+            "y_max": 2.5,
+            "x_min": 0.0,
+            "x_max": 2.0,
+            "curve_index": 0,
+            "other_curve_index": 0,
+        }
+    ]
+    obs_explicit_h = _call(registry, "compile_axes_plot", explicit_horizontal, call_id="c_sr_2")
+    assert obs_explicit_h.ok is True
+    parsed_explicit_h = CompileAxesPlotArgs.model_validate(explicit_horizontal)
+    region_explicit_h = parsed_explicit_h.spec.shaded_regions[0]
+    assert region_explicit_h.orientation == "horizontal"
+    assert region_explicit_h.x_min is None
+    assert region_explicit_h.x_max is None
+    assert region_explicit_h.curve_index is None
+    assert region_explicit_h.other_curve_index is None
+
+    vertical_with_stray_y = _quadratic_axes_args(output_name="vertical_v.py")
+    vertical_with_stray_y["spec"]["shaded_regions"] = [
+        {"curve_index": 0, "x_min": -1.0, "x_max": 1.0, "y_min": 0.0, "y_max": 3.0}
+    ]
+    obs_vertical = _call(registry, "compile_axes_plot", vertical_with_stray_y, call_id="c_sr_3")
+    assert obs_vertical.ok is True
+    parsed_vertical = CompileAxesPlotArgs.model_validate(vertical_with_stray_y)
+    region_vertical = parsed_vertical.spec.shaded_regions[0]
+    assert region_vertical.orientation == "vertical"
+    assert region_vertical.y_min is None
+    assert region_vertical.y_max is None
+
+    invalid_orientation = _quadratic_axes_args(output_name="invalid_o.py")
+    invalid_orientation["spec"]["shaded_regions"] = [
+        {"orientation": "diagonal", "y_min": 1.0, "y_max": 2.0}
+    ]
+    with pytest.raises(ValidationError):
+        CompileAxesPlotArgs.model_validate(invalid_orientation)
+

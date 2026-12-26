@@ -73,12 +73,23 @@ class CompileAxesPlotArgs(BaseModel):
         if not isinstance(region, dict):
             return region
         cleaned = dict(region)
-        orientation = str(cleaned.get("orientation") or "vertical").strip().lower()
+        raw_orientation = cleaned.get("orientation")
+        orientation = raw_orientation.strip().lower() if isinstance(raw_orientation, str) else ""
+        if not orientation:
+            has_y = cleaned.get("y_min") is not None or cleaned.get("y_max") is not None
+            has_x_or_curve = any(
+                cleaned.get(key) is not None
+                for key in ("curve_index", "other_curve_index", "x_min", "x_max")
+            )
+            orientation = "horizontal" if (has_y and not has_x_or_curve) else "vertical"
         if orientation == "horizontal":
+            cleaned["orientation"] = "horizontal"
             cleaned["x_min"] = None
             cleaned["x_max"] = None
             cleaned["curve_index"] = None
-        else:
+            cleaned["other_curve_index"] = None
+        elif orientation == "vertical":
+            cleaned["orientation"] = "vertical"
             cleaned["y_min"] = None
             cleaned["y_max"] = None
         return cleaned
