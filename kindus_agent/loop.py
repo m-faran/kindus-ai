@@ -577,20 +577,28 @@ class AgentLoop:
         )
         _register_finish_scene_tool(self.registry)
 
-    def _effective_model_candidates(self) -> list[str] | None:
+    def _effective_model_candidates(self, *, escalated: bool = False) -> list[str] | None:
         if self.model_candidates is not None:
-            return self.model_candidates
+            return list(self.model_candidates)
         if self.role_label.strip().lower() != "sceneworker":
             return None
         cfg = getattr(self.llm_client, "config", None)
         if cfg is None:
             return None
-        raw = [
-            getattr(cfg, "model", None),
-            getattr(cfg, "planner_tertiary_model", None),
-            getattr(cfg, "repair_escalation_fallback_model", None),
-            getattr(cfg, "repair_escalation_model", None),
-        ]
+        if escalated:
+            raw = [
+                getattr(cfg, "repair_escalation_model", None),
+                getattr(cfg, "repair_escalation_fallback_model", None),
+                getattr(cfg, "planner_tertiary_model", None),
+                getattr(cfg, "model", None),
+            ]
+        else:
+            raw = [
+                getattr(cfg, "model", None),
+                getattr(cfg, "planner_tertiary_model", None),
+                getattr(cfg, "repair_escalation_fallback_model", None),
+                getattr(cfg, "repair_escalation_model", None),
+            ]
         chain: list[str] = []
         for item in raw:
             if item and item not in chain:
@@ -639,6 +647,7 @@ class AgentLoop:
 
         initial_slot0_sha256 = ledger.slot0_sha256
         slot0_sha256_drift_count = 0
+        escalated_steps = 0
         phase_history: list[dict[str, Any]] = []
         step_records: list[dict[str, Any]] = []
         compaction_events: list[dict[str, Any]] = []
@@ -720,12 +729,13 @@ class AgentLoop:
                 ),
             )
 
+            is_escalated = len(state.active_reflexions) > 0
             try:
                 turn = self.llm_client.chat_with_tools(
                     ledger.build_messages(),
                     ledger.tools,
                     role_label=self.role_label,
-                    model_candidates=self._effective_model_candidates(),
+                    model_candidates=self._effective_model_candidates(escalated=is_escalated),
                     slot0_sha256=ledger.slot0_sha256,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -738,6 +748,9 @@ class AgentLoop:
                     ),
                 )
                 break
+
+            if is_escalated:
+                escalated_steps += 1
 
             usage = turn.usage
             if ledger.slot0_sha256 != initial_slot0_sha256 or (
@@ -1137,10 +1150,13 @@ class AgentLoop:
             else 0.0
         )
 
+        models_used = list(dict.fromkeys(s["model"] for s in step_records if s.get("model")))
         trace: dict[str, Any] = {
             "run_id": state.run_id,
             "phase_history": phase_history,
             "steps": step_records,
+            "models_used": models_used,
+            "escalated_steps": escalated_steps,
             "kv_cache_hit_ratio": kv_cache_hit_ratio,
             "slot0_sha256": ledger.slot0_sha256,
             "slot0_sha256_drift_count": slot0_sha256_drift_count,

@@ -493,3 +493,48 @@ def test_render_scene_guarded_strips_rich_box_drawing_borders_from_error_extract
     assert wrapped_obs.payload["error_line"] == expected_err
     assert expected_err in wrapped_obs.summary
     assert not any("│ │" in line for line in wrapped_obs.payload["focused_error_lines"])
+
+
+def test_make_card_normalizes_literal_newlines_and_inline_latex() -> None:
+    import manim_layout
+
+    card = manim_layout.make_card(
+        r"Boyle's Law ($\Delta T = 0$)",
+        r"P \propto \frac{1}{V}\nP_1 V_1 = P_2 V_2\nT \neq 0",
+    )
+    title_mob, body_mob = card[1][0], card[1][1]
+    assert title_mob.original_text == "Boyle's Law (ΔT = 0)"
+    assert body_mob.original_text == "P ∝ 1/V\nP_1 V_1 = P_2 V_2\nT ≠ 0"
+    assert r"\n" not in body_mob.original_text
+    assert r"\propto" not in body_mob.original_text
+    assert r"\frac" not in body_mob.original_text
+
+    assert manim_layout._unescape_card_newlines(r"c = \lambda \nu\n\nabla \cdot E = 0") == (
+        "c = \\lambda \\nu\n\\nabla \\cdot E = 0"
+    )
+
+
+def test_double_escaped_latex_repair_and_compile_axes_plot_boundary(tmp_path: Path) -> None:
+    import manim_layout
+
+    doubled = r"P_1 V_1 = P_2 V_2 = 2.0 \\text{atm} \\cdot \\text{L}"
+    sanitized = manim_layout._sanitize_latex_expression(doubled)
+    assert sanitized == r"P_1 V_1 = P_2 V_2 = 2.0 \text{atm} \cdot \text{L}"
+
+    linebreak_expr = r"x = 1 \\ y = 2"
+    assert manim_layout._sanitize_latex_expression(linebreak_expr) == linebreak_expr
+
+    control_mangled = "P = \frac{1}{V} \times 2.0 \text{atm} + \rho + \beta"
+    repaired_ctrl = manim_layout._sanitize_latex_expression(control_mangled)
+    assert repaired_ctrl == r"P = \frac{1}{V} \times 2.0 \text{atm} + \rho + \beta"
+
+    sandbox = RunSandbox("run_eq_repair", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+    args = _quadratic_axes_args(output_name="boyle_axes.py")
+    args["spec"]["equation_box"] = doubled
+    obs = _call(registry, "compile_axes_plot", args, call_id="c_eq_repair")
+    assert obs.ok is True
+    source = sandbox.resolve_path(obs.artifacts[0].path).read_text(encoding="utf-8")
+    expected_literal = repr(r"P_1 V_1 = P_2 V_2 = 2.0 \text{atm} \cdot \text{L}")
+    assert expected_literal in source
+    assert r"\\text{atm}" not in source.replace(expected_literal, "")

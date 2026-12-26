@@ -261,20 +261,7 @@ class LessonOrchestrator:
     def _effective_model_candidates(self) -> list[str] | None:
         if self.model_candidates is not None:
             return list(self.model_candidates)
-        cfg = getattr(self.llm_client, "config", None)
-        if cfg is None:
-            return None
-        raw = [
-            getattr(cfg, "model", None),
-            getattr(cfg, "planner_tertiary_model", None),
-            getattr(cfg, "planner_fallback_model", None),
-            getattr(cfg, "planner_model", None),
-        ]
-        chain: list[str] = []
-        for candidate in raw:
-            if candidate and candidate not in chain:
-                chain.append(candidate)
-        return chain or None
+        return self.llm_client.default_candidates("orchestrator")
 
     def _emit_status(
         self,
@@ -459,6 +446,8 @@ class LessonOrchestrator:
                         "kv_cache_hit_ratio": 0.0,
                         "wall_seconds": 0.0,
                         "episode_id": None,
+                        "models_used": [],
+                        "escalated_steps": 0,
                     }
                     return failed_summary, compact_item, trace_entry
                 finally:
@@ -559,6 +548,7 @@ class LessonOrchestrator:
                     "compactions_used": updated_summary.compactions_used,
                     "error": safe_error,
                 }
+                worker_models_used = worker_trace.get("models_used")
                 trace_entry = {
                     "scene_number": updated_summary.scene_number,
                     "scene_title": updated_summary.scene_title,
@@ -575,6 +565,10 @@ class LessonOrchestrator:
                         worker_trace.get("wall_seconds", round(loop_result.state.elapsed_seconds, 3))
                     ),
                     "episode_id": worker_trace.get("episode_id"),
+                    "models_used": (
+                        list(worker_models_used) if isinstance(worker_models_used, list) else []
+                    ),
+                    "escalated_steps": int(worker_trace.get("escalated_steps", 0)),
                 }
                 return updated_summary, compact_item, trace_entry
 
@@ -652,6 +646,8 @@ class LessonOrchestrator:
                             "kv_cache_hit_ratio": 0.0,
                             "wall_seconds": 0.0,
                             "episode_id": None,
+                            "models_used": [],
+                            "escalated_steps": 0,
                         },
                     )
                 ordered_summaries.append(summary_item)
@@ -1106,6 +1102,7 @@ class LessonOrchestrator:
         )
         prism_total = sum(_prism_total(scene.prism_counts) for scene in ctx.scenes)
         wall_seconds = round(time.monotonic() - t_start, 3)
+        models_used = list(dict.fromkeys(s["model"] for s in step_records if s.get("model")))
 
         telemetry: dict[str, Any] = {
             "rag_queries_count": ctx.rag_queries_count,
@@ -1119,6 +1116,7 @@ class LessonOrchestrator:
             "tool_calls_total": tool_calls_total,
             "wall_seconds": wall_seconds,
             "peak_concurrent_workers": ctx.peak_concurrent_workers,
+            "models_used": models_used,
         }
 
         trace: dict[str, Any] = {
@@ -1140,6 +1138,7 @@ class LessonOrchestrator:
             "tool_calls_total": tool_calls_total,
             "wall_seconds": wall_seconds,
             "prism_total": prism_total,
+            "models_used": models_used,
             "compaction_events": compaction_events,
             "steps": step_records,
             "worker_traces": ctx.worker_traces,

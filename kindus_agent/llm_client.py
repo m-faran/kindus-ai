@@ -168,11 +168,13 @@ class AgentLLMClient:
         *,
         cooldown_seconds: float = DEFAULT_MODEL_COOLDOWN_SECONDS,
         timeout_seconds: float = 45.0,
+        frontier_timeout_seconds: float = 90.0,
         final_fallback_retries: int = 3,
     ) -> None:
         self.config = config
         self.cooldown_seconds = cooldown_seconds
         self.timeout_seconds = timeout_seconds
+        self.frontier_timeout_seconds = frontier_timeout_seconds
         self.final_fallback_retries = max(1, final_fallback_retries)
         self.last_model_used: str | None = None
         self.client = (
@@ -191,6 +193,14 @@ class AgentLLMClient:
     def reset_cooldowns(self) -> None:
         self._cooldown_until.clear()
         self._failure_streak.clear()
+
+    def _resolve_timeout(self, candidate: str) -> float:
+        lower = candidate.lower()
+        if self.timeout_seconds >= 30.0 and any(
+            token in lower for token in ("helium", "hydrogen", "pro")
+        ):
+            return max(self.timeout_seconds, self.frontier_timeout_seconds)
+        return self.timeout_seconds
 
     def default_candidates(self, role_label: str) -> list[str]:
         normalized = role_label.strip().lower()
@@ -304,7 +314,7 @@ class AgentLLMClient:
                 "model": candidate,
                 "messages": messages,
                 "temperature": temperature,
-                "timeout": self.timeout_seconds,
+                "timeout": self._resolve_timeout(candidate),
             }
             if tools:
                 kwargs["tools"] = tools
@@ -372,6 +382,7 @@ class AgentLLMClient:
         slot0_sha256: str = "",
     ) -> tuple[T, UsageTelemetry]:
         def _invoke(candidate: str) -> Any:
+            call_timeout = self._resolve_timeout(candidate)
             parse_fn = getattr(self.client.chat.completions, "parse", None)
             if callable(parse_fn):
                 try:
@@ -380,7 +391,7 @@ class AgentLLMClient:
                         messages=messages,
                         response_format=response_model,
                         temperature=temperature,
-                        timeout=self.timeout_seconds,
+                        timeout=call_timeout,
                     )
                 except BadRequestError:
                     pass
@@ -388,7 +399,7 @@ class AgentLLMClient:
                 model=candidate,
                 messages=messages,
                 temperature=temperature,
-                timeout=self.timeout_seconds,
+                timeout=call_timeout,
             )
 
         response, model_used, latency_ms = self._run_with_fallback(

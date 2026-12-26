@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 import layout_guard
+import manim_layout
 import renderer
 import repair_context
 import scene_compiler
@@ -73,6 +74,10 @@ class CompileAxesPlotArgs(BaseModel):
             spec_copy = dict(obj["spec"])
             if isinstance(spec_copy.get("curves"), list):
                 spec_copy["curves"] = [cls._clean_curve_dict(c) for c in spec_copy["curves"]]
+            if isinstance(spec_copy.get("equation_box"), str):
+                spec_copy["equation_box"] = manim_layout._repair_double_escaped_latex(
+                    spec_copy["equation_box"]
+                )
             normalized["spec"] = spec_copy
             obj = normalized
         return super().model_validate(obj, *args, **kwargs)

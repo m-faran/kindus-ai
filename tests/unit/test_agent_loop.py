@@ -400,6 +400,9 @@ def test_clean_one_shot_completion_records_telemetry_and_episode(tmp_path: Path)
     assert result.scene_summary.video_artifact is not None
     assert result.trace["slot0_sha256_drift_count"] == 0
     assert result.trace["kv_cache_hit_ratio"] > 0.75
+    assert result.trace["escalated_steps"] == 0
+    assert result.trace["models_used"] == ["gemini-3.5-flash-lite"]
+    assert all(req["model"] == "gemini-3.5-flash-lite" for req in scripted.recorded_requests)
     assert result.trace["episode_id"] is not None
     assert len(episodic.recorded) == 1
     assert episodic.recorded[0].outcome == "completed"
@@ -496,6 +499,13 @@ def test_ast_validation_failure_triggers_reflexion_then_recovers(tmp_path: Path)
     assert "ast_validation" in reflexion_msgs[0]
     assert len(episodic.recorded) == 1
     assert len(episodic.recorded[0].reflexion_notes) == 1
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-helium",
+        "gemini-helium",
+    ]
+    assert result.trace["escalated_steps"] == 2
+    assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-helium"]
 
 
 def test_prism_failure_triggers_reflexion_deduplicates_then_passes(tmp_path: Path) -> None:
@@ -592,6 +602,14 @@ def test_prism_failure_triggers_reflexion_deduplicates_then_passes(tmp_path: Pat
         if entry["to_phase"] == "REFLECTING"
     ]
     assert len(reflect_transitions) == 2
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-helium",
+        "gemini-helium",
+        "gemini-helium",
+    ]
+    assert result.trace["escalated_steps"] == 3
+    assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-helium"]
 
 
 def test_forced_epoch_compaction_preserves_all_six_pinned_fields(tmp_path: Path) -> None:

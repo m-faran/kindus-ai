@@ -295,6 +295,8 @@ def _make_worker_result(
             "kv_cache_hit_ratio": 0.65,
             "wall_seconds": 1.25,
             "episode_id": f"ep_{scene_num}",
+            "models_used": ["gemini-3.5-flash-lite"],
+            "escalated_steps": 0,
             "raw_source_internal": raw_manim_script,
             "raw_traceback_internal": (
                 "Traceback (most recent call last):\n"
@@ -441,7 +443,11 @@ def test_grounding_guard_blocks_delegation_before_search_then_completes(
         assert forbidden not in exported_tool_names
 
     assert "run_ground01" not in ORCHESTRATOR_SYSTEM_PROMPT
-    assert scripted.recorded_requests[0]["model"] == "gemini-3.5-flash-lite"
+    assert scripted.recorded_requests[0]["model"] == "gemini-helium"
+    assert result.trace["models_used"] == ["gemini-helium"]
+    assert result.response.telemetry["models_used"] == ["gemini-helium"]
+    assert all(wt["models_used"] == ["gemini-3.5-flash-lite"] for wt in result.trace["worker_traces"])
+    assert all(wt["escalated_steps"] == 0 for wt in result.trace["worker_traces"])
 
 
 def test_bounded_concurrency_caps_at_two_for_four_scenes(
@@ -1125,3 +1131,84 @@ def test_redelegating_lesson_plan_skips_already_completed_scenes(
     assert (videos_dir / "run_skip01.mp4").read_bytes() == (
         b"stitched:mp4-scene-1+mp4-scene-2+mp4-scene-3"
     )
+
+
+def test_orchestrator_defaults_to_planner_model_chain_and_propagates_worker_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("c1", "search_curriculum", {"query": "Boyle's Law", "subject": "chemistry"})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "Done."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    def _escalated_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        res = _make_worker_result(goal, sb)
+        res.trace["models_used"] = ["gemini-3.5-flash-lite", "gemini-helium"]
+        res.trace["escalated_steps"] = 2
+        return res
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=False,
+        worker_runner=_escalated_worker,
+    )
+    assert orchestrator._effective_model_candidates() == [
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    result = orchestrator.run("Boyle's Law", subject="chemistry", grade="10", run_id="run_route01")
+
+    assert result.response.status == "completed"
+    assert [req["model"] for req in scripted.recorded_requests] == ["gemini-helium"] * 4
+    assert result.trace["models_used"] == ["gemini-helium"]
+    assert result.response.telemetry["models_used"] == ["gemini-helium"]
+    assert result.trace["worker_traces"][0]["models_used"] == [
+        "gemini-3.5-flash-lite",
+        "gemini-helium",
+    ]
+    assert result.trace["worker_traces"][0]["escalated_steps"] == 2

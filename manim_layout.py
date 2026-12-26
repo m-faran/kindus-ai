@@ -175,13 +175,23 @@ def make_card(
     """Create an auto-sized card with fitted title and optional body text inside."""
     col = resolve_color(color)
     inner_max_w = max(1.2, width - 0.65)
-    title_mob = Text(title, font_size=22, color=col, font=font)
+    title_mob = Text(
+        _normalize_inline_latex_to_unicode(title),
+        font_size=22,
+        color=col,
+        font=font,
+    )
     if title_mob.width > inner_max_w:
         title_mob.scale_to_fit_width(inner_max_w)
     title_mob.set_z_index(10)
 
-    if body.strip():
-        body_mob = Text(body.strip(), font_size=18, color=WHITE, font=font)
+    unescaped_body = _unescape_card_newlines(body).strip()
+    if unescaped_body:
+        normalized_body = "\n".join(
+            _normalize_inline_latex_to_unicode(line) if line.strip() else ""
+            for line in unescaped_body.split("\n")
+        )
+        body_mob = Text(normalized_body, font_size=18, color=WHITE, font=font)
         if body_mob.width > inner_max_w:
             body_mob.scale_to_fit_width(inner_max_w)
         body_mob.set_z_index(10)
@@ -305,6 +315,7 @@ _UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
     ("≥", r"\ge "),
     ("≈", r"\approx "),
     ("≠", r"\neq "),
+    ("∝", r"\propto "),
     ("∞", r"\infty "),
     ("°", r"^\circ "),
     ("√", r"\sqrt "),
@@ -326,9 +337,13 @@ _TEX_TO_UNICODE_MAP: dict[str, str] = {
         if tex.strip().startswith("\\")
     },
     "rightarrow": "→",
+    "leftarrow": "←",
+    "rightleftharpoons": "⇌",
     "leq": "≤",
     "geq": "≥",
     "ne": "≠",
+    "nu": "ν",
+    "nabla": "∇",
     "circ": "°",
 }
 _GREEK_TEX_COMMANDS: frozenset[str] = frozenset(
@@ -359,6 +374,28 @@ _SUB_BRACED_RE = re.compile(r"_\{([^{}]+)\}")
 _SUB_SINGLE_RE = re.compile(r"_([0-9])")
 _TEX_TOKEN_RE = re.compile(r"\\([A-Za-z]+)([ \t]*)")
 _GREEK_FOLLOW_RE = re.compile(r"[A-Za-z](?![a-z])")
+_CARD_LITERAL_NEWLINE_RE = re.compile(
+    r"\\n(?!(?:eq|eg|ewline|earrow|e|u|abla|i|otin|less|gtr|leq|geq|mid|parallel|sim|cong|approx|subset|supset|subseteq|supseteq|oindent|ormalsize|atural|warrow|exists|vdash|leftarrow|rightarrow|leftrightarrow|prec|succ|triangleleft|triangleright)(?![a-zA-Z]))"
+)
+_CTRL_TAB_LATEX_RE = re.compile(r"\t(ext\{|imes\b|heta\b|au\b|o(?=\s|$))")
+_CTRL_FF_LATEX_RE = re.compile(r"\f(rac\{)")
+_CTRL_CR_LATEX_RE = re.compile(r"\r(ho\b|ight(?:arrow\b|leftharpoons\b|\b|(?=[)\]}|.\\])))")
+_CTRL_BS_LATEX_RE = re.compile(r"\x08(eta\b|ar\{)")
+_DOUBLE_ESCAPED_LATEX_CMD_RE = re.compile(
+    r"(?<!\\)\\\\(text|mathrm|mathbf|mathit|cdot|times|frac|sqrt|Delta|delta|alpha|beta|gamma|theta|omega|pi|mu|sigma|lambda|rho|propto|approx|leq|geq|neq|pm|to|rightarrow|leftarrow|rightleftharpoons|ce|left|right|log|ln|sin|cos|tan|lim|sum|int|vec|hat|bar|dot|cancel)\b"
+)
+
+
+def _unescape_card_newlines(text: str) -> str:
+    return _CARD_LITERAL_NEWLINE_RE.sub("\n", text)
+
+
+def _repair_double_escaped_latex(expression: str) -> str:
+    repaired = _CTRL_TAB_LATEX_RE.sub(r"\\t\1", expression)
+    repaired = _CTRL_FF_LATEX_RE.sub(r"\\f\1", repaired)
+    repaired = _CTRL_CR_LATEX_RE.sub(r"\\r\1", repaired)
+    repaired = _CTRL_BS_LATEX_RE.sub(r"\\b\1", repaired)
+    return _DOUBLE_ESCAPED_LATEX_CMD_RE.sub(r"\\\1", repaired)
 
 
 def _extract_braced_group(text: str, start: int) -> tuple[str, int] | None:
@@ -496,7 +533,7 @@ _MATH_FUNCTION_WORDS: frozenset[str] = frozenset(
 
 
 def _sanitize_latex_expression(expression: str) -> str:
-    expr = expression.strip()
+    expr = _repair_double_escaped_latex(expression).strip()
     if not expr or len(expr) > 400:
         raise ValueError("LaTeX expression must be non-empty and at most 400 characters.")
     if re.search(r"\^\^", expr):

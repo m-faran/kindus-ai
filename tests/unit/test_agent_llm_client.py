@@ -329,3 +329,51 @@ def test_default_candidates_deduplicates_per_role() -> None:
         "coder-fallback",
     ]
     assert llm.default_candidates("Agent") == ["coder-fallback"]
+
+
+def test_resolve_timeout_extends_frontier_models_and_keeps_flash_fast() -> None:
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid/v1",
+        api_key="test-key",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-helium",
+        planner_fallback_model="gemini-4-hydrogen",
+        planner_tertiary_model="gemini-3.8-flash",
+    )
+    fake_sdk, completions = _fake_client(
+        create_handler=lambda _: _fake_completion(content="ok"),
+        parse_handler=lambda _: _fake_completion(
+            parsed=_SampleDecision(action="plan", confidence=0.9)
+        ),
+    )
+    llm = AgentLLMClient(cfg, client=fake_sdk, timeout_seconds=45.0, frontier_timeout_seconds=90.0)
+
+    assert llm._resolve_timeout("gemini-helium") == 90.0
+    assert llm._resolve_timeout("gemini-4-hydrogen") == 90.0
+    assert llm._resolve_timeout("gemini-2.5-pro") == 90.0
+    assert llm._resolve_timeout("gemini-3.5-flash-lite") == 45.0
+    assert llm._resolve_timeout("gemini-3.8-flash") == 45.0
+
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "plan"}],
+        role_label="Orchestrator",
+        model_candidates=["gemini-helium"],
+    )
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "code"}],
+        role_label="SceneWorker",
+        model_candidates=["gemini-3.5-flash-lite"],
+    )
+    llm.parse_structured(
+        messages=[{"role": "user", "content": "parse"}],
+        response_model=_SampleDecision,
+        model_candidates=["gemini-4-hydrogen"],
+    )
+
+    assert completions.create_calls[0]["timeout"] == 90.0
+    assert completions.create_calls[1]["timeout"] == 45.0
+    assert completions.parse_calls[0]["timeout"] == 90.0
+
+    short_llm = AgentLLMClient(cfg, client=fake_sdk, timeout_seconds=10.0, frontier_timeout_seconds=90.0)
+    assert short_llm._resolve_timeout("gemini-helium") == 10.0
