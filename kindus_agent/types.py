@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from schemas import LessonPlan, SceneSpec, SharedContinuity, StyleGuide, VisualArchetype
+from schemas import LessonPlan, SceneBeat, SceneSpec, SharedContinuity, StyleGuide, VisualArchetype
 
 AgentPhase = Literal[
     "INIT",
@@ -66,6 +66,8 @@ class AgentGoal(BaseModel):
     style_guide: StyleGuide | None = None
     shared_continuity: SharedContinuity | None = None
     curriculum_facts: str = ""
+    beats: list[SceneBeat] = Field(default_factory=list)
+    target_duration_seconds: float | None = Field(default=None, gt=0.0)
 
 
 class ArtifactRef(BaseModel):
@@ -158,6 +160,7 @@ class SceneArtifactSummary(BaseModel):
     steps_used: int = 0
     compactions_used: int = 0
     error: str | None = None
+    beat_sync_metrics: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentRunState(BaseModel):
@@ -217,6 +220,7 @@ __all__ = [
     "LessonPlan",
     "ReflexionNote",
     "SceneArtifactSummary",
+    "SceneBeat",
     "SceneSpec",
     "SharedContinuity",
     "StyleGuide",

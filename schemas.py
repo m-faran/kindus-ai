@@ -19,6 +19,14 @@ VisualArchetype = Literal[
 ]
 
 
+class SceneBeat(BaseModel):
+    beat_id: int = Field(ge=1, le=8)
+    narration: str = Field(min_length=3, max_length=240)
+    caption: str = Field(min_length=2, max_length=90)
+    visual_action: str = Field(min_length=5, max_length=260)
+    audio_duration_seconds: float | None = Field(default=None, gt=0.0)
+
+
 class SceneSpec(BaseModel):
     scene_number: int = Field(ge=1, le=4)
     scene_title: str = Field(min_length=2, max_length=100)
@@ -28,6 +36,7 @@ class SceneSpec(BaseModel):
     narration_script: str = Field(default="", max_length=450)
     transition_note: str = Field(default="", max_length=250)
     recommended_primitives: list[str] = Field(default_factory=list)
+    beats: list[SceneBeat] = Field(default_factory=list, max_length=6)
 
 
 class StyleGuide(BaseModel):
@@ -291,7 +300,7 @@ class AxesPlotSpec(BaseModel):
     points_on_curve: list[PointOnCurve] = Field(default_factory=list, max_length=4)
     shaded_regions: list[ShadedRegionSpec] = Field(default_factory=list, max_length=6)
     equation_box: str = Field(default="", max_length=90)
-    captions: list[str] = Field(min_length=1, max_length=3)
+    captions: list[str] = Field(min_length=1, max_length=6)
 
     @model_validator(mode="after")
     def _validate_axes_spec(self) -> "AxesPlotSpec":

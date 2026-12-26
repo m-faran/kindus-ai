@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 import re
 import shutil
@@ -143,6 +145,59 @@ class CaptionManager:
         self.scene.play(FadeIn(next_cap), run_time=run_time)
         self.current = next_cap
         return next_cap
+
+
+class BeatClock:
+    """Synchronize Manim animation beats to exact pre-synthesized voiceover durations."""
+
+    def __init__(
+        self,
+        scene: Scene,
+        beat_durations: list[float],
+        *,
+        min_tail_wait: float = 0.25,
+    ) -> None:
+        self.scene = scene
+        self.beat_durations = [max(0.5, float(d)) for d in beat_durations]
+        self.min_tail_wait = max(0.0, float(min_tail_wait))
+        self.timings: list[dict[str, Any]] = []
+        if not hasattr(scene, "_beat_timings"):
+            scene._beat_timings = []
+
+    @contextmanager
+    def beat(
+        self,
+        index: int,
+        caption_mgr: CaptionManager | None = None,
+        caption: str | None = None,
+        *,
+        caption_run_time: float = 0.35,
+    ) -> Iterator[None]:
+        start_t = float(self.scene.renderer.time)
+        target = (
+            self.beat_durations[index]
+            if 0 <= index < len(self.beat_durations)
+            else 2.0
+        )
+        if caption_mgr is not None and caption and caption.strip():
+            caption_mgr.show(caption.strip(), run_time=caption_run_time)
+        yield
+        after_anim_t = float(self.scene.renderer.time)
+        elapsed = max(0.0, after_anim_t - start_t)
+        pad = max(self.min_tail_wait, (target + 0.12) - elapsed) if elapsed < target else 0.0
+        if pad >= 0.05:
+            self.scene.wait(round(pad, 3))
+        end_t = float(self.scene.renderer.time)
+        entry = {
+            "beat_index": int(index),
+            "start_s": round(start_t, 3),
+            "end_s": round(end_t, 3),
+            "target_s": round(target, 3),
+            "anim_s": round(elapsed, 3),
+            "overrun_s": round(max(0.0, elapsed - target), 3),
+        }
+        self.timings.append(entry)
+        self.scene._beat_timings.append(entry)
 
 
 def fit_to_stage(

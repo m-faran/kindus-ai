@@ -430,6 +430,7 @@ class GuardedGeneratedScene(_UserScene):
             "violations": list(dict.fromkeys(self._layout_violations)),
             "prism_counts": dict(self._prism_counts),
             "hold_intervals": list(self._hold_intervals),
+            "beat_timings": list(getattr(self, "_beat_timings", [])),
         }}
         _REPORT_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return super().tear_down()
@@ -449,6 +450,7 @@ def load_layout_report(report_path: Path) -> dict[str, Any]:
             "shape_overlap": 0,
         },
         "hold_intervals": [],
+        "beat_timings": [],
     }
     if not report_path.exists():
         return default
@@ -477,11 +479,31 @@ def load_layout_report(report_path: Path) -> dict[str, Any]:
                     continue
                 if t1 > t0:
                     hold_intervals.append((t0, t1))
+    raw_beats = data.get("beat_timings", [])
+    beat_timings: list[dict[str, Any]] = []
+    if isinstance(raw_beats, list):
+        for item in raw_beats:
+            if not isinstance(item, dict):
+                continue
+            try:
+                beat_timings.append(
+                    {
+                        "beat_index": int(item["beat_index"]),
+                        "start_s": float(item["start_s"]),
+                        "end_s": float(item["end_s"]),
+                        "target_s": float(item["target_s"]),
+                        "anim_s": float(item["anim_s"]),
+                        "overrun_s": float(item.get("overrun_s", 0.0)),
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
     return {
         "checkpoints": int(data.get("checkpoints", 0)),
         "violations": violations,
         "prism_counts": prism_counts,
         "hold_intervals": hold_intervals,
+        "beat_timings": beat_timings,
     }
 
 

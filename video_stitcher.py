@@ -36,6 +36,124 @@ def probe_media_streams(media_path: Path) -> dict[str, Any]:
     return {"video": video, "audio": audio}
 
 
+def assemble_beat_audio(
+    beat_wavs: list[Path],
+    beat_timings: list[dict[str, Any]],
+    output_wav: Path,
+    *,
+    inter_beat_gap_seconds: float = 0.25,
+    tail_pad_seconds: float = 0.30,
+) -> dict[str, Any]:
+    """Place per-beat WAV clips at recorded Manim beat timestamps with anti-overlap protection."""
+    if not beat_wavs:
+        raise ValueError("beat_wavs must contain at least one WAV file.")
+
+    wav_durations: list[float] = []
+    for wav in beat_wavs:
+        meta = probe_media_streams(wav)
+        if not meta["audio"] or meta["audio"].get("duration") is None:
+            raise RuntimeError(f"No valid audio stream in {wav}")
+        wav_durations.append(float(meta["audio"]["duration"]))
+
+    timings_by_idx: dict[int, dict[str, Any]] = {}
+    for entry in beat_timings:
+        if isinstance(entry, dict) and "beat_index" in entry:
+            try:
+                timings_by_idx[int(entry["beat_index"])] = entry
+            except (TypeError, ValueError):
+                continue
+
+    placements: list[dict[str, Any]] = []
+    prev_end = 0.0
+    last_recorded_end = 0.0
+    for idx, (wav, wav_dur) in enumerate(zip(beat_wavs, wav_durations)):
+        timing = timings_by_idx.get(idx)
+        if timing is None and idx < len(beat_timings) and isinstance(beat_timings[idx], dict):
+            timing = beat_timings[idx]
+
+        if timing is not None and timing.get("start_s") is not None:
+            recorded_start = max(0.0, float(timing["start_s"]))
+        else:
+            recorded_start = 0.0 if idx == 0 else prev_end + inter_beat_gap_seconds
+
+        if timing is not None and timing.get("end_s") is not None:
+            last_recorded_end = max(last_recorded_end, float(timing["end_s"]))
+
+        effective_start = recorded_start if idx == 0 else max(recorded_start, prev_end + 0.08)
+        effective_end = effective_start + wav_dur
+        placements.append(
+            {
+                "beat_index": idx,
+                "wav_path": str(wav),
+                "wav_duration_s": round(wav_dur, 3),
+                "recorded_start_s": round(recorded_start, 3),
+                "start_s": round(effective_start, 3),
+                "end_s": round(effective_end, 3),
+            }
+        )
+        prev_end = effective_end
+
+    total_dur = round(max(prev_end + tail_pad_seconds, last_recorded_end), 3)
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = ["ffmpeg", "-y"]
+    for wav in beat_wavs:
+        cmd.extend(["-i", str(wav)])
+
+    if len(beat_wavs) == 1:
+        ms0 = max(0, int(round(placements[0]["start_s"] * 1000)))
+        filter_complex = f"[0:a]adelay={ms0}:all=1,apad=whole_dur={total_dur}[out]"
+    else:
+        stage_filters: list[str] = []
+        mix_labels: list[str] = []
+        for idx, pl in enumerate(placements):
+            ms = max(0, int(round(pl["start_s"] * 1000)))
+            stage_filters.append(f"[{idx}:a]adelay={ms}:all=1[a{idx}]")
+            mix_labels.append(f"[a{idx}]")
+        filter_complex = (
+            ";".join(stage_filters)
+            + f";{''.join(mix_labels)}amix=inputs={len(beat_wavs)}"
+            f":duration=longest:normalize=0:dropout_transition=0,apad=whole_dur={total_dur}[out]"
+        )
+
+    cmd.extend(
+        [
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[out]",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            "-t",
+            f"{total_dur}",
+            str(output_wav),
+        ]
+    )
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"FFmpeg beat audio assembly timed out after {exc.timeout}s.") from exc
+
+    if proc.returncode != 0:
+        tail = extract_stderr_tail(proc.stderr, proc.stdout, max_lines=25)
+        raise RuntimeError(f"FFmpeg beat audio assembly failed (exit {proc.returncode}):\n{tail}")
+
+    out_meta = probe_media_streams(output_wav)
+    if not out_meta["audio"] or out_meta["audio"].get("duration") is None:
+        raise RuntimeError(f"Assembled beat audio has no audio stream: {output_wav}")
+
+    return {
+        "output_wav": str(output_wav),
+        "audio_duration_seconds": round(float(out_meta["audio"]["duration"]), 3),
+        "placements": placements,
+    }
+
+
 def mux_scene_audio(
     video_path: Path,
     audio_path: Path,

@@ -52,6 +52,7 @@ class CompileAxesPlotArgs(BaseModel):
     spec: AxesPlotSpec
     style_guide: StyleGuide | None = None
     target_duration_seconds: float | None = Field(default=None, gt=0.0)
+    beat_durations: list[float] | None = None
     output_name: str = "compiled_axes_scene.py"
 
     @classmethod
@@ -307,6 +308,7 @@ def _handle_compile_axes_plot(
         args.spec,
         style_guide=args.style_guide,
         target_duration_seconds=args.target_duration_seconds,
+        beat_durations=args.beat_durations,
     )
     artifact = sandbox.write_artifact(
         "manim_source",
@@ -565,6 +567,7 @@ def _handle_render_scene_guarded(
     prism_counts["total"] = sum(prism_counts.values())
     violations = list(dict.fromkeys(report["violations"]))
     hold_intervals = [[float(lo), float(hi)] for lo, hi in report.get("hold_intervals", [])]
+    beat_timings = list(report.get("beat_timings", []))
 
     duration_seconds: float | None = None
     try:
@@ -597,6 +600,7 @@ def _handle_render_scene_guarded(
             "violations": violations[:10],
             "violation_count": len(violations),
             "hold_intervals": hold_intervals,
+            "beat_timings": beat_timings,
         },
         artifacts=artifacts,
     )

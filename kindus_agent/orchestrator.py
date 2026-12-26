@@ -41,6 +41,7 @@ from kindus_agent.types import (
     LessonPlan,
     ReflexionNote,
     SceneArtifactSummary,
+    SceneBeat,
     SceneSpec,
     SharedContinuity,
     StyleGuide,
@@ -54,7 +55,7 @@ ORCHESTRATOR_SYSTEM_PROMPT = """You are the Kindus Lead Orchestrator agent. Your
 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) and `recall_episodes` to anchor authoritative OpenStax facts and avoid known scene pitfalls. If `matched_tier` is `"abstained"` or `"subject_only"`, or if the topic spans multiple concepts, issue targeted follow-up `search_curriculum` sub-queries before planning.
-2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Every scene must include a clear `narration_script` (<= 350 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
+2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Every `SceneSpec` MUST include `beats`: 3 to 4 `SceneBeat` objects, each with 1 spoken sentence (`narration`, 12 to 22 words), a concise `caption` (<= 65 characters), and a specific `visual_action` describing what animates during that spoken sentence, alongside `narration_script` as the joined narration (<= 450 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
 3. Stitch and finish: Once scenes complete, call `stitch_lesson` with the ordered list of completed scene `video_path` values (`has_audio` matching `enable_tts`), then call `finish_lesson` with the stitched `video_path` and a concise summary of the finished lesson."""
 
 _ORCHESTRATOR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -392,23 +393,82 @@ class LessonOrchestrator:
                     f"scene_{spec.scene_number:02d}",
                     base_dir=sandbox.root / "workers",
                 )
-                scene_goal = AgentGoal(
-                    run_id=f"{ctx.run_id}_s{spec.scene_number:02d}",
-                    topic=active_topic,
-                    subject=ctx.subject,
-                    grade=ctx.grade,
-                    scene_number=spec.scene_number,
-                    scene_title=spec.scene_title,
-                    visual_archetype=spec.visual_archetype,
-                    visual_instructions=spec.visual_instructions,
-                    caption_summary=spec.caption_summary,
-                    narration_script=spec.narration_script or spec.caption_summary,
-                    style_guide=active_style_guide,
-                    shared_continuity=active_continuity,
-                    curriculum_facts=curriculum_handoff,
-                )
+                timed_beats: list[SceneBeat] = []
+                beat_wav_paths: list[Path] = []
+                pre_synth_wav_path: Path | None = None
+                pre_synth_audio_dur: float | None = None
+                target_duration_seconds: float | None = None
 
                 try:
+                    if ctx.tts_active:
+                        if spec.beats:
+                            beat_durs: list[float] = []
+                            for idx, beat in enumerate(spec.beats):
+                                b_wav = sandbox.resolve_artifact_path(
+                                    f"scene_{spec.scene_number:02d}_beat_{idx + 1:02d}.wav"
+                                )
+                                b_dur = round(
+                                    float(
+                                        tts.synthesize_scene_audio(
+                                            beat.narration,
+                                            b_wav,
+                                            voice=self.voice,
+                                        )
+                                    ),
+                                    3,
+                                )
+                                beat_durs.append(b_dur)
+                                beat_wav_paths.append(b_wav)
+                                timed_beats.append(
+                                    beat.model_copy(update={"audio_duration_seconds": b_dur})
+                                )
+                            target_duration_seconds = round(sum(beat_durs) + 0.35, 3)
+                        else:
+                            narration_text = (
+                                spec.narration_script
+                                or spec.caption_summary
+                                or spec.scene_title
+                            ).strip()
+                            pre_synth_wav_path = sandbox.resolve_artifact_path(
+                                f"scene_{spec.scene_number:02d}.wav"
+                            )
+                            pre_synth_audio_dur = round(
+                                float(
+                                    tts.synthesize_scene_audio(
+                                        narration_text,
+                                        pre_synth_wav_path,
+                                        voice=self.voice,
+                                    )
+                                ),
+                                3,
+                            )
+                            target_duration_seconds = round(pre_synth_audio_dur + 0.35, 3)
+                    elif spec.beats:
+                        timed_beats = list(spec.beats)
+
+                    joined_narration = (
+                        spec.narration_script
+                        or (" ".join(b.narration for b in timed_beats) if timed_beats else "")
+                        or spec.caption_summary
+                    )
+                    scene_goal = AgentGoal(
+                        run_id=f"{ctx.run_id}_s{spec.scene_number:02d}",
+                        topic=active_topic,
+                        subject=ctx.subject,
+                        grade=ctx.grade,
+                        scene_number=spec.scene_number,
+                        scene_title=spec.scene_title,
+                        visual_archetype=spec.visual_archetype,
+                        visual_instructions=spec.visual_instructions,
+                        caption_summary=spec.caption_summary,
+                        narration_script=joined_narration,
+                        style_guide=active_style_guide,
+                        shared_continuity=active_continuity,
+                        curriculum_facts=curriculum_handoff,
+                        beats=timed_beats,
+                        target_duration_seconds=target_duration_seconds,
+                    )
+
                     runner = self.worker_runner or self._run_default_worker
                     loop_result = runner(scene_goal, worker_sandbox)
                     summary = loop_result.scene_summary
@@ -459,6 +519,7 @@ class LessonOrchestrator:
                 final_duration = summary.duration_seconds
                 safe_error = _sanitize_for_orchestrator(summary.error)
                 scene_status = summary.status
+                merged_beat_metrics = dict(summary.beat_sync_metrics)
 
                 if summary.status == "completed" and summary.video_artifact is not None:
                     try:
@@ -475,33 +536,69 @@ class LessonOrchestrator:
                                     summary=f"Scene {spec.scene_number} rendered MP4",
                                 )
 
+                            raw_video_dur: float | None = summary.duration_seconds
+                            try:
+                                raw_streams = video_stitcher.probe_media_streams(dest_mp4)
+                                raw_v = raw_streams.get("video") if isinstance(raw_streams, dict) else None
+                                if isinstance(raw_v, dict) and raw_v.get("duration") is not None:
+                                    raw_video_dur = round(float(raw_v["duration"]), 3)
+                            except Exception:  # noqa: BLE001
+                                pass
+
                             if ctx.tts_active:
-                                narration_text = (
-                                    spec.narration_script
-                                    or spec.caption_summary
-                                    or spec.scene_title
-                                ).strip()
                                 wav_path = sandbox.resolve_artifact_path(
                                     f"scene_{spec.scene_number:02d}.wav"
                                 )
                                 muxed_mp4 = sandbox.resolve_artifact_path(
                                     f"scene_{spec.scene_number:02d}_muxed.mp4"
                                 )
-                                audio_dur = tts.synthesize_scene_audio(
-                                    narration_text,
-                                    wav_path,
-                                    voice=self.voice,
-                                )
-                                streams = video_stitcher.mux_scene_audio(
-                                    dest_mp4,
-                                    wav_path,
-                                    muxed_mp4,
-                                )
+                                audio_dur: float | None = None
+                                if timed_beats and beat_wav_paths:
+                                    beat_timings = list(
+                                        merged_beat_metrics.get("beat_timings", [])
+                                    )
+                                    assembled = video_stitcher.assemble_beat_audio(
+                                        beat_wav_paths,
+                                        beat_timings,
+                                        wav_path,
+                                    )
+                                    if assembled.get("audio_duration_seconds") is not None:
+                                        audio_dur = round(
+                                            float(assembled["audio_duration_seconds"]),
+                                            3,
+                                        )
+                                else:
+                                    wav_path = pre_synth_wav_path or wav_path
+                                    audio_dur = pre_synth_audio_dur
+
+                                if timed_beats and beat_wav_paths:
+                                    streams = video_stitcher.mux_scene_audio(
+                                        dest_mp4,
+                                        wav_path,
+                                        muxed_mp4,
+                                        tail_pad_seconds=0.0,
+                                    )
+                                else:
+                                    streams = video_stitcher.mux_scene_audio(
+                                        dest_mp4,
+                                        wav_path,
+                                        muxed_mp4,
+                                    )
                                 video_stream = streams.get("video") if isinstance(streams, dict) else None
                                 if isinstance(video_stream, dict) and video_stream.get("duration") is not None:
                                     final_duration = round(float(video_stream["duration"]), 3)
                                 elif audio_dur is not None:
                                     final_duration = round(float(audio_dur), 3)
+
+                                if audio_dur is not None:
+                                    merged_beat_metrics["audio_duration_s"] = audio_dur
+                                if raw_video_dur is not None:
+                                    merged_beat_metrics["raw_video_duration_s"] = raw_video_dur
+                                if final_duration is not None and raw_video_dur is not None:
+                                    merged_beat_metrics["tpad_freeze_s"] = round(
+                                        max(0.0, float(final_duration) - float(raw_video_dur)),
+                                        3,
+                                    )
 
                                 with sandbox_lock:
                                     final_audio_ref = sandbox.register_existing_artifact(
@@ -534,6 +631,7 @@ class LessonOrchestrator:
                         "audio_artifact": final_audio_ref or summary.audio_artifact,
                         "duration_seconds": final_duration,
                         "error": safe_error,
+                        "beat_sync_metrics": merged_beat_metrics,
                     }
                 )
                 compact_item = {
@@ -569,6 +667,7 @@ class LessonOrchestrator:
                         list(worker_models_used) if isinstance(worker_models_used, list) else []
                     ),
                     "escalated_steps": int(worker_trace.get("escalated_steps", 0)),
+                    "beat_sync_metrics": merged_beat_metrics,
                 }
                 return updated_summary, compact_item, trace_entry
 

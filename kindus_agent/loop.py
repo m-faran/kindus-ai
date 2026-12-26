@@ -6,7 +6,7 @@ import json
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -86,9 +86,9 @@ SCENE_WORKER_SYSTEM_PROMPT = """You are the Kindus Scene Worker agent. Your job 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) to anchor STEM equations and facts, and call `recall_episodes` (using the topic, subject, and archetype) to avoid known pitfalls.
 2. Build and validate the scene:
-   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then `validate_scene_code` with `artifact_path` (`code: null`), then `render_scene_guarded` with `artifact_path` (`code: null`).
-   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]`, Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible during the final `self.wait(2)`, then call `validate_scene_code` and `render_scene_guarded`.
-3. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
+   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then `validate_scene_code` with `artifact_path` (`code: null`), then `render_scene_guarded` with `artifact_path` (`code: null`). When `beats` are provided in `[SCENE_TASK]`, set `spec.captions` to `[b.caption for b in beats]` and pass `beat_durations=[b.audio_duration_seconds for b in beats]` to `compile_axes_plot`.
+   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `BeatClock`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]`, Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `validate_scene_code` and `render_scene_guarded`.
+3. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), `timing_sync` under-pacing error, or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
 4. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and optional TTS/VQA passes when requested in the task), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
 
 
@@ -127,6 +127,7 @@ class _RenderCandidate:
     prism_total: int
     duration_seconds: float | None
     hold_intervals: list[list[float]]
+    beat_timings: list[dict[str, Any]] = field(default_factory=list)
 
 
 def advance_phase(state: AgentRunState, event: LoopEvent) -> AgentRunState:
@@ -328,6 +329,10 @@ def _build_bootstrap_message(
     }
     if goal.narration_script:
         payload["narration_script"] = goal.narration_script
+    if goal.beats:
+        payload["beats"] = [b.model_dump(mode="json") for b in goal.beats]
+    if goal.target_duration_seconds is not None:
+        payload["target_duration_seconds"] = goal.target_duration_seconds
     if goal.style_guide is not None:
         payload["style_guide"] = goal.style_guide.model_dump(mode="json")
     if goal.shared_continuity is not None:
@@ -376,6 +381,8 @@ def _recover_overflow_payload(
 def _build_reflexion_note(
     obs: ToolObservation,
     step_index: int,
+    *,
+    expected_audio_s: float | None = None,
 ) -> ReflexionNote | None:
     if obs.tool_name == "validate_scene_code" and not obs.ok:
         errors = obs.payload.get("errors")
@@ -452,6 +459,30 @@ def _build_reflexion_note(
                     ),
                     step_index=step_index,
                 )
+        dur_raw = obs.payload.get("duration_seconds")
+        dur = float(dur_raw) if isinstance(dur_raw, (int, float)) else None
+        if (
+            expected_audio_s is not None
+            and expected_audio_s > 0.0
+            and dur is not None
+            and dur < expected_audio_s * 0.72
+        ):
+            return ReflexionNote(
+                failure_kind="timing_sync",
+                root_cause=_sanitize_episode_text(
+                    f"Rendered duration ({dur:.2f}s) is shorter than spoken beat audio "
+                    f"({expected_audio_s:.2f}s), which would freeze the final frame."
+                ),
+                do_not_repeat=_sanitize_episode_text(
+                    f"Do not render under {expected_audio_s * 0.72:.2f}s when spoken beats total {expected_audio_s:.2f}s."
+                ),
+                next_action=(
+                    "Use BeatClock(self, BEAT_DURATIONS) with one `with clock.beat(i, captions, caption_i):` "
+                    "block per beat (or pass `beat_durations` to `compile_axes_plot`) so each beat spans its "
+                    "full spoken duration, then re-render."
+                ),
+                step_index=step_index,
+            )
         return None
 
     if obs.tool_name == "inspect_keyframes_vqa" and obs.ok:
@@ -663,6 +694,19 @@ class AgentLoop:
         seen_reflexions: set[tuple[str, str]] = set()
         seen_artifact_ids: set[str] = set()
         seen_facts: set[str] = set(initial_facts)
+        expected_beat_durations = [
+            float(b.audio_duration_seconds)
+            for b in goal.beats
+            if b.audio_duration_seconds is not None and b.audio_duration_seconds > 0
+        ]
+        expected_audio_s: float | None = (
+            round(sum(expected_beat_durations), 3) if expected_beat_durations else None
+        )
+
+        def _is_timing_ok(render: _RenderCandidate | None) -> bool:
+            if expected_audio_s is None or render is None or render.duration_seconds is None:
+                return True
+            return render.duration_seconds >= expected_audio_s * 0.72
 
         def _transition(cur_state: AgentRunState, event: LoopEvent) -> AgentRunState:
             prev = cur_state.phase
@@ -787,7 +831,14 @@ class AgentLoop:
             if not turn.tool_calls:
                 tts_ready = (not self.enable_tts) or (latest_muxed_artifact is not None)
                 vqa_ready = (not self.enable_vqa) or (latest_vqa_passed is True)
-                if best_render is not None and best_render.prism_total == 0 and tts_ready and vqa_ready:
+                timing_ready = _is_timing_ok(best_render)
+                if (
+                    best_render is not None
+                    and best_render.prism_total == 0
+                    and tts_ready
+                    and vqa_ready
+                    and timing_ready
+                ):
                     state = state.model_copy(update={"open_work": []})
                     summary_text = (
                         turn.content.strip()[:500]
@@ -804,7 +855,13 @@ class AgentLoop:
                     break
 
                 if state.step_count < active_budget.max_steps:
-                    if best_render is not None and best_render.prism_total == 0:
+                    if best_render is not None and best_render.prism_total == 0 and not timing_ready:
+                        nudge = (
+                            f"Your render duration ({best_render.duration_seconds:.2f}s) is much shorter "
+                            f"than the spoken beat audio ({expected_audio_s:.2f}s). Use BeatClock(self, BEAT_DURATIONS) "
+                            "(or pass `beat_durations` to `compile_axes_plot`) and re-render before calling `finish_scene`."
+                        )
+                    elif best_render is not None and best_render.prism_total == 0:
                         nudge = (
                             f"You have a clean 0-PRISM render at '{best_render.video_path}'. "
                             "Call `finish_scene` with this `video_path` (after any required "
@@ -919,6 +976,12 @@ class AgentLoop:
                     dur = float(dur_raw) if isinstance(dur_raw, (int, float)) else None
                     holds_raw = obs.payload.get("hold_intervals")
                     holds = holds_raw if isinstance(holds_raw, list) else []
+                    timings_raw = obs.payload.get("beat_timings")
+                    beat_timings = (
+                        [dict(item) for item in timings_raw if isinstance(item, dict)]
+                        if isinstance(timings_raw, list)
+                        else []
+                    )
 
                     candidate = _RenderCandidate(
                         video_artifact=video_art,
@@ -927,10 +990,11 @@ class AgentLoop:
                         prism_total=total,
                         duration_seconds=dur,
                         hold_intervals=holds,
+                        beat_timings=beat_timings,
                     )
                     if best_render is None or candidate.prism_total <= best_render.prism_total:
                         best_render = candidate
-                    if total == 0:
+                    if total == 0 and _is_timing_ok(candidate):
                         _remove_open_work("Render scene via render_scene_guarded")
 
                 elif tc.name == "synthesize_audio" and obs.ok:
@@ -1005,6 +1069,17 @@ class AgentLoop:
 
                 ledger.append_tool_observation(obs)
 
+            premature_timing_finish = (
+                finish_succeeded
+                and best_render is not None
+                and not _is_timing_ok(best_render)
+                and state.step_count < active_budget.max_steps
+            )
+            if premature_timing_finish:
+                finish_succeeded = False
+                final_video_artifact = None
+                final_duration_seconds = None
+
             if finish_succeeded:
                 state = state.model_copy(update={"open_work": []})
                 state = _transition(
@@ -1026,9 +1101,38 @@ class AgentLoop:
                     if obs.truncated
                     else obs
                 )
-                note = _build_reflexion_note(recovered, state.step_count)
+                note = _build_reflexion_note(
+                    recovered,
+                    state.step_count,
+                    expected_audio_s=expected_audio_s,
+                )
                 if note is not None:
                     step_notes.append(note)
+
+            if (
+                premature_timing_finish
+                and not any(n.failure_kind == "timing_sync" for n in step_notes)
+                and best_render is not None
+                and best_render.duration_seconds is not None
+                and expected_audio_s is not None
+            ):
+                step_notes.append(
+                    ReflexionNote(
+                        failure_kind="timing_sync",
+                        root_cause=_sanitize_episode_text(
+                            f"Cannot finish scene with duration {best_render.duration_seconds:.2f}s "
+                            f"when spoken beat audio totals {expected_audio_s:.2f}s."
+                        ),
+                        do_not_repeat=_sanitize_episode_text(
+                            f"Do not finish a scene under {expected_audio_s * 0.72:.2f}s when spoken beats total {expected_audio_s:.2f}s."
+                        ),
+                        next_action=(
+                            "Use BeatClock(self, BEAT_DURATIONS) with one `with clock.beat(i, captions, caption_i):` "
+                            "block per beat (or pass `beat_durations` to `compile_axes_plot`), re-render, then call `finish_scene`."
+                        ),
+                        step_index=state.step_count,
+                    )
+                )
 
             if step_notes:
                 state = _transition(
@@ -1103,6 +1207,23 @@ class AgentLoop:
         else:
             status = "failed"
 
+        best_timings = list(best_render.beat_timings) if best_render is not None else []
+        max_overrun = (
+            round(max((float(t.get("overrun_s", 0.0)) for t in best_timings), default=0.0), 3)
+            if best_timings
+            else 0.0
+        )
+        beat_sync_metrics: dict[str, Any] = {}
+        if goal.beats or best_timings:
+            beat_sync_metrics = {
+                "beat_count": len(goal.beats) if goal.beats else len(best_timings),
+                "expected_audio_s": expected_audio_s,
+                "rendered_duration_s": resolved_duration,
+                "beat_timings_count": len(best_timings),
+                "max_beat_overrun_s": max_overrun,
+                "beat_timings": best_timings,
+            }
+
         scene_summary = SceneArtifactSummary(
             scene_number=scene_number,
             scene_title=goal.scene_title or goal.topic,
@@ -1119,6 +1240,7 @@ class AgentLoop:
             steps_used=state.step_count,
             compactions_used=state.compaction_count,
             error=state.error,
+            beat_sync_metrics=beat_sync_metrics,
         )
 
         episode_id: str | None = None
@@ -1168,6 +1290,7 @@ class AgentLoop:
             "tool_calls_total": state.tool_calls_total,
             "wall_seconds": round(elapsed_total, 3),
             "episode_id": episode_id,
+            "beat_sync_metrics": beat_sync_metrics,
         }
 
         trace_artifact = self.registry.sandbox.write_artifact(

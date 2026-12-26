@@ -195,6 +195,7 @@ def compile_axes_plot_scene(
     *,
     style_guide: StyleGuide | None = None,
     target_duration_seconds: float | None = None,
+    beat_durations: list[float] | None = None,
 ) -> str:
     """Compile a validated AxesPlotSpec JSON object into overlap-free Manim Python code."""
     sg = style_guide or StyleGuide()
@@ -230,25 +231,36 @@ def compile_axes_plot_scene(
             c_hi = min(x_hi, curve.x_max) if curve.x_max is not None else x_hi
             curve_branches.append(_compute_in_bounds_x_ranges(curve.expr, c_lo, c_hi, y_lo, y_hi))
 
+    clean_durs = (
+        [round(max(0.5, float(d)), 3) for d in beat_durations if d is not None]
+        if beat_durations
+        else []
+    )
+    use_beats = bool(clean_durs)
+
     axes_w = 5.4 if spec.equation_box.strip() else 6.6
     axes_h = 3.2
 
     lines: list[str] = ["import math"]
     if has_parametric:
         lines.append("import numpy as np")
+    layout_imports = [
+        "    BeatClock," if use_beats else "",
+        "    CaptionManager,",
+        "    fit_to_stage,",
+        "    make_equation_box,",
+        "    make_labeled_axes,",
+        "    make_title,",
+        "    place_curve_label,",
+        "    place_label_with_clearance,",
+        "    prune_overlapping_ticks,",
+        "    resolve_color,",
+    ]
     lines.extend(
         [
             "from manim import *",
             "from manim_layout import (",
-            "    CaptionManager,",
-            "    fit_to_stage,",
-            "    make_equation_box,",
-            "    make_labeled_axes,",
-            "    make_title,",
-            "    place_curve_label,",
-            "    place_label_with_clearance,",
-            "    prune_overlapping_ticks,",
-            "    resolve_color,",
+            *[imp for imp in layout_imports if imp],
             ")",
             "",
             "",
@@ -256,6 +268,11 @@ def compile_axes_plot_scene(
             "    def construct(self):",
             f"        title = make_title({spec.title!r}, color=resolve_color({title_color!r}), font_size={title_font_size}, font={font_family!r})",
             f"        captions = CaptionManager(self, font_size={caption_font_size}, font={font_family!r})",
+            *(
+                [f"        clock = BeatClock(self, {clean_durs!r})"]
+                if use_beats
+                else []
+            ),
             "        self.play(Write(title), run_time=0.6)",
             "",
             "        axes, axis_labels, tick_labels = make_labeled_axes(",
@@ -423,32 +440,115 @@ def compile_axes_plot_scene(
             lines.append(f"        obstacles.append(d_lbl_{idx})")
 
     lines.append("")
-    if has_eq_box:
-        lines.append("        self.play(Create(axes), Write(axis_labels), FadeIn(tick_labels), FadeIn(eq_box), run_time=1.1)")
+    if not use_beats:
+        if has_eq_box:
+            lines.append("        self.play(Create(axes), Write(axis_labels), FadeIn(tick_labels), FadeIn(eq_box), run_time=1.1)")
+        else:
+            lines.append("        self.play(Create(axes), Write(axis_labels), FadeIn(tick_labels), run_time=1.1)")
+
+        lines.append("        self.play(*[Create(c) for c in curves], run_time=1.0)")
+        lines.append("        if curve_labels:")
+        lines.append("            self.play(*[FadeIn(lbl) for lbl in curve_labels], run_time=0.5)")
+        if shaded_meta:
+            lines.append("        if shaded_regions:")
+            lines.append("            self.play(*[FadeIn(s) for s in shaded_regions], *[FadeIn(lbl) for lbl in shaded_labels], run_time=0.7)")
+
+        lines.append("        if dots:")
+        lines.append("            self.play(*[FadeIn(d) for d in dots], *[Write(lbl) for lbl in dot_labels], run_time=0.7)")
+        lines.append("        if leader_lines:")
+        lines.append("            self.play(*[Create(ln) for ln in leader_lines], run_time=0.35)")
+
+        base_anim_time = 0.6 + 1.1 + 1.0 + (0.7 if shaded_meta else 0.0) + (0.7 if resolved_points else 0.0)
+        caption_anim_time = len(spec.captions) * 0.70
+        remaining_wait = max(3.0, (target_duration_seconds or 7.5) - base_anim_time - caption_anim_time)
+        per_caption_wait = max(1.6, round(remaining_wait / max(len(spec.captions), 1), 2))
+
+        for cap_idx, cap in enumerate(spec.captions):
+            hold = max(2.0, per_caption_wait) if cap_idx == len(spec.captions) - 1 else per_caption_wait
+            lines.append(f"        captions.show({cap.strip()[:65]!r}, run_time=0.35)")
+            lines.append(f"        self.wait({hold!r})")
+
+        return "\n".join(lines) + "\n"
+
+    raw_caps = [c.strip()[:65] for c in spec.captions if c.strip()] or [spec.title.strip()[:65]]
+    n_beats = len(clean_durs)
+    beat_caps = [raw_caps[i] if i < len(raw_caps) else raw_caps[-1] for i in range(n_beats)]
+    axes_play_args = (
+        "Create(axes), Write(axis_labels), FadeIn(tick_labels), FadeIn(eq_box)"
+        if has_eq_box
+        else "Create(axes), Write(axis_labels), FadeIn(tick_labels)"
+    )
+
+    def _emit_details(indent: str, *, stagger_dots: bool) -> None:
+        if shaded_meta:
+            lines.append(f"{indent}if shaded_regions:")
+            lines.append(
+                f"{indent}    self.play(*[FadeIn(s) for s in shaded_regions], *[FadeIn(lbl) for lbl in shaded_labels], run_time=0.8)"
+            )
+        if resolved_points:
+            if stagger_dots and len(resolved_points) > 1:
+                per_dot_rt = round(min(0.65, max(0.35, 1.8 / len(resolved_points))), 2)
+                for idx, (_px, _py, plabel, _pcolor) in enumerate(resolved_points):
+                    if plabel.strip():
+                        lines.append(
+                            f"{indent}self.play(FadeIn(dot_{idx}), Write(d_lbl_{idx}), run_time={per_dot_rt!r})"
+                        )
+                    else:
+                        lines.append(
+                            f"{indent}self.play(FadeIn(dot_{idx}), run_time={per_dot_rt!r})"
+                        )
+            else:
+                lines.append(f"{indent}if dots:")
+                lines.append(
+                    f"{indent}    self.play(*[FadeIn(d) for d in dots], *[Write(lbl) for lbl in dot_labels], run_time=0.8)"
+                )
+        lines.append(f"{indent}if leader_lines:")
+        lines.append(f"{indent}    self.play(*[Create(ln) for ln in leader_lines], run_time=0.35)")
+
+    def _emit_highlight(indent: str, *, final: bool = False) -> None:
+        if has_eq_box:
+            anim = "Circumscribe(eq_box)" if final else "Indicate(eq_box)"
+            lines.append(f"{indent}self.play({anim}, run_time=1.1)")
+        elif resolved_points:
+            lines.append(f"{indent}self.play(Indicate(dots[-1]), run_time=1.0)")
+        else:
+            lines.append(f"{indent}self.play(Indicate(curves[0]), run_time=1.0)")
+
+    if n_beats == 1:
+        lines.append(f"        with clock.beat(0, captions, {beat_caps[0]!r}):")
+        lines.append(f"            self.play({axes_play_args}, run_time=1.2)")
+        lines.append("            self.play(*[Create(c) for c in curves], run_time=1.2)")
+        lines.append("            if curve_labels:")
+        lines.append("                self.play(*[FadeIn(lbl) for lbl in curve_labels], run_time=0.5)")
+        _emit_details("            ", stagger_dots=False)
+    elif n_beats == 2:
+        curve_rt = round(min(2.0, max(1.0, clean_durs[0] * 0.35)), 2)
+        lines.append(f"        with clock.beat(0, captions, {beat_caps[0]!r}):")
+        lines.append(f"            self.play({axes_play_args}, run_time=1.3)")
+        lines.append(f"            self.play(*[Create(c) for c in curves], run_time={curve_rt!r})")
+        lines.append("            if curve_labels:")
+        lines.append("                self.play(*[FadeIn(lbl) for lbl in curve_labels], run_time=0.5)")
+        lines.append(f"        with clock.beat(1, captions, {beat_caps[1]!r}):")
+        if shaded_meta or resolved_points:
+            _emit_details("            ", stagger_dots=True)
+        else:
+            _emit_highlight("            ", final=True)
     else:
-        lines.append("        self.play(Create(axes), Write(axis_labels), FadeIn(tick_labels), run_time=1.1)")
-
-    lines.append("        self.play(*[Create(c) for c in curves], run_time=1.0)")
-    lines.append("        if curve_labels:")
-    lines.append("            self.play(*[FadeIn(lbl) for lbl in curve_labels], run_time=0.5)")
-    if shaded_meta:
-        lines.append("        if shaded_regions:")
-        lines.append("            self.play(*[FadeIn(s) for s in shaded_regions], *[FadeIn(lbl) for lbl in shaded_labels], run_time=0.7)")
-
-    lines.append("        if dots:")
-    lines.append("            self.play(*[FadeIn(d) for d in dots], *[Write(lbl) for lbl in dot_labels], run_time=0.7)")
-    lines.append("        if leader_lines:")
-    lines.append("            self.play(*[Create(ln) for ln in leader_lines], run_time=0.35)")
-
-    # Compute wait cadence from captions + optional target_duration_seconds
-    base_anim_time = 0.6 + 1.1 + 1.0 + (0.7 if shaded_meta else 0.0) + (0.7 if resolved_points else 0.0)
-    caption_anim_time = len(spec.captions) * 0.70
-    remaining_wait = max(3.0, (target_duration_seconds or 7.5) - base_anim_time - caption_anim_time)
-    per_caption_wait = max(1.6, round(remaining_wait / max(len(spec.captions), 1), 2))
-
-    for cap_idx, cap in enumerate(spec.captions):
-        hold = max(2.0, per_caption_wait) if cap_idx == len(spec.captions) - 1 else per_caption_wait
-        lines.append(f"        captions.show({cap.strip()[:65]!r}, run_time=0.35)")
-        lines.append(f"        self.wait({hold!r})")
+        axes_rt = round(min(2.2, max(1.4, clean_durs[0] * 0.4)), 2)
+        curve_rt = round(min(2.4, max(1.2, clean_durs[1] * 0.45)), 2)
+        lines.append(f"        with clock.beat(0, captions, {beat_caps[0]!r}):")
+        lines.append(f"            self.play({axes_play_args}, run_time={axes_rt!r})")
+        lines.append(f"        with clock.beat(1, captions, {beat_caps[1]!r}):")
+        lines.append(f"            self.play(*[Create(c) for c in curves], run_time={curve_rt!r})")
+        lines.append("            if curve_labels:")
+        lines.append("                self.play(*[FadeIn(lbl) for lbl in curve_labels], run_time=0.55)")
+        lines.append(f"        with clock.beat(2, captions, {beat_caps[2]!r}):")
+        if shaded_meta or resolved_points:
+            _emit_details("            ", stagger_dots=True)
+        else:
+            _emit_highlight("            ", final=(n_beats == 3))
+        for b_idx in range(3, n_beats):
+            lines.append(f"        with clock.beat({b_idx}, captions, {beat_caps[b_idx]!r}):")
+            _emit_highlight("            ", final=(b_idx == n_beats - 1))
 
     return "\n".join(lines) + "\n"
