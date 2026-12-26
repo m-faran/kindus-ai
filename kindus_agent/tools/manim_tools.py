@@ -27,6 +27,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PROGRESS_LINE_RE = re.compile(
     r"^\s*(?:Animation\s+\d+:|\d+%\|.*\||[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|Rendering\s+)"
 )
+_BOX_BORDER_ONLY_RE = re.compile(r"^[\s│┃┆┇┊┋─━┄┅┈┉╭╮╯╰┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬+\-|_=]+$")
 
 
 class GetLayoutSkeletonArgs(BaseModel):
@@ -97,6 +98,16 @@ class RenderSceneGuardedArgs(BaseModel):
     timeout_seconds: int = Field(default=120, ge=5, le=600)
 
 
+def _clean_rich_line(line: str) -> str:
+    stripped = _ANSI_RE.sub("", line).strip()
+    if not stripped or _BOX_BORDER_ONLY_RE.match(stripped):
+        return ""
+    cleaned = stripped.strip(" \t│┃║")
+    if not cleaned or _BOX_BORDER_ONLY_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
 def _strip_progress_bars(text: str) -> str:
     cleaned_lines: list[str] = []
     for raw_line in text.replace("\r", "\n").splitlines():
@@ -104,6 +115,8 @@ def _strip_progress_bars(text: str) -> str:
         if not line:
             continue
         if _PROGRESS_LINE_RE.match(line):
+            continue
+        if not _clean_rich_line(line):
             continue
         cleaned_lines.append(line)
     return "\n".join(cleaned_lines)
@@ -173,7 +186,7 @@ def _focused_repair_lines(source: str, stderr: str, stdout: str, max_lines: int 
     in_code_section = False
     for raw_line in context.splitlines():
         line = raw_line.rstrip()
-        if not line:
+        if not line or not _clean_rich_line(line):
             continue
         if line.startswith("Broken Python Script"):
             in_code_section = True
@@ -199,7 +212,11 @@ def _focused_repair_lines(source: str, stderr: str, stdout: str, max_lines: int 
 def _extract_primary_exception_line(stderr: str, stdout: str) -> str:
     clean_err = _strip_progress_bars(stderr)
     clean_out = _strip_progress_bars(stdout)
-    lines = [ln.strip() for ln in (clean_err + "\n" + clean_out).splitlines() if ln.strip()]
+    lines = [
+        cleaned
+        for raw in (clean_err + "\n" + clean_out).splitlines()
+        if (cleaned := _clean_rich_line(raw))
+    ]
     for ln in reversed(lines):
         if re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):", ln):
             return ln[:200]

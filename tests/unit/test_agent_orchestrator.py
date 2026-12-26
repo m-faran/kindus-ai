@@ -26,6 +26,7 @@ from kindus_agent.loop import AgentLoopResult
 from kindus_agent.memory.episodic import RecallEpisodesResult
 from kindus_agent.memory.semantic import SemanticMemory
 from kindus_agent.orchestrator import (
+    DelegateSceneWorkerArgs,
     LessonOrchestrator,
     ORCHESTRATOR_SYSTEM_PROMPT,
 )
@@ -866,3 +867,261 @@ def test_agent_cli_no_db_json_output(capsys: pytest.CaptureFixture[str], tmp_pat
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["run"]["run_id"] == "cli01"
     assert parsed["trace"]["rag_queries_count"] == 1
+
+
+def test_retry_scenes_reuses_completed_scenes_and_runs_only_failed_scene(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    with pytest.raises(ValueError, match="Provide either lesson_plan or retry_scenes"):
+        DelegateSceneWorkerArgs()
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scene_2_retry = dict(plan["scenes"][1])
+    scene_2_retry["visual_instructions"] = "Use clean Axes.plot with safe bounds."
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law P1V1 = P2V2", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "delegate_scene_worker",
+                        {"retry_scenes": [scene_2_retry]},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "output_name": "lesson.mp4",
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c5",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Completed 3-scene lesson after single-scene retry.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+
+    call_lock = threading.Lock()
+    invoked_scenes: list[int] = []
+    retry_goals: list[AgentGoal] = []
+    scene_2_attempts = 0
+
+    def _flaky_scene_2_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        nonlocal scene_2_attempts
+        with call_lock:
+            invoked_scenes.append(goal.scene_number or 0)
+            if goal.scene_number == 2:
+                scene_2_attempts += 1
+                attempt = scene_2_attempts
+                if attempt == 2:
+                    retry_goals.append(goal)
+            else:
+                attempt = 1
+        if goal.scene_number == 2 and attempt == 1:
+            return _make_worker_result(goal, sb, status="failed", error="AttributeError: bad Axes method")
+        return _make_worker_result(goal, sb)
+
+    videos_dir = tmp_path / "videos"
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=videos_dir,
+        max_concurrency=2,
+        enable_tts=False,
+        worker_runner=_flaky_scene_2_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law P1V1 = P2V2",
+        subject="chemistry",
+        grade="10",
+        run_id="run_retry01",
+    )
+
+    assert result.response.status == "completed"
+    assert len(invoked_scenes) == 4
+    assert invoked_scenes.count(1) == 1
+    assert invoked_scenes.count(2) == 2
+    assert invoked_scenes.count(3) == 1
+    assert invoked_scenes[-1] == 2
+
+    assert len(retry_goals) == 1
+    assert retry_goals[0].topic == plan["topic"]
+    assert retry_goals[0].style_guide.background_color == "#0F172A"
+    assert retry_goals[0].shared_continuity.canonical_equations == ["P_1 V_1 = P_2 V_2"]
+    assert "Boyle's law" in retry_goals[0].curriculum_facts
+
+    first_delegate_obs = result.trace["steps"][1]["observations"][0]
+    assert first_delegate_obs["ok"] is False
+    assert "delegate_scene_worker(retry_scenes=[...])" in first_delegate_obs["summary"]
+
+    second_delegate_obs = result.trace["steps"][2]["observations"][0]
+    assert second_delegate_obs["ok"] is True
+    assert "Reused 2 completed scene(s): 1, 3" in second_delegate_obs["summary"]
+
+    tool_messages = [m for m in result.orchestrator_messages if m.get("role") == "tool"]
+    retry_tool_payload = json.loads(tool_messages[2]["content"])["payload"]
+    assert retry_tool_payload["completed_scene_paths"] == [
+        "artifacts/scene_01.mp4",
+        "artifacts/scene_02.mp4",
+        "artifacts/scene_03.mp4",
+    ]
+    assert retry_tool_payload["skipped_completed_scenes"] == [1, 3]
+
+    assert [s.scene_number for s in result.response.scenes] == [1, 2, 3]
+    assert all(s.status == "completed" for s in result.response.scenes)
+    assert (videos_dir / "run_retry01.mp4").read_bytes() == (
+        b"stitched:mp4-scene-1+mp4-scene-2+mp4-scene-3"
+    )
+
+
+def test_redelegating_lesson_plan_skips_already_completed_scenes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c3", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "output_name": "lesson.mp4",
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c5",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Completed lesson after skipping already-completed scenes.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+
+    call_lock = threading.Lock()
+    invoked_scenes: list[int] = []
+    scene_2_attempts = 0
+
+    def _flaky_scene_2_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        nonlocal scene_2_attempts
+        with call_lock:
+            invoked_scenes.append(goal.scene_number or 0)
+            if goal.scene_number == 2:
+                scene_2_attempts += 1
+                attempt = scene_2_attempts
+            else:
+                attempt = 1
+        if goal.scene_number == 2 and attempt == 1:
+            return _make_worker_result(goal, sb, status="failed", error="RuntimeError: transient")
+        return _make_worker_result(goal, sb)
+
+    videos_dir = tmp_path / "videos"
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=videos_dir,
+        max_concurrency=2,
+        enable_tts=False,
+        worker_runner=_flaky_scene_2_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        run_id="run_skip01",
+    )
+
+    assert result.response.status == "completed"
+    assert len(invoked_scenes) == 4
+    assert invoked_scenes.count(1) == 1
+    assert invoked_scenes.count(2) == 2
+    assert invoked_scenes.count(3) == 1
+    assert invoked_scenes[-1] == 2
+
+    tool_messages = [m for m in result.orchestrator_messages if m.get("role") == "tool"]
+    second_payload = json.loads(tool_messages[2]["content"])["payload"]
+    assert second_payload["skipped_completed_scenes"] == [1, 3]
+    assert second_payload["completed_scene_paths"] == [
+        "artifacts/scene_01.mp4",
+        "artifacts/scene_02.mp4",
+        "artifacts/scene_03.mp4",
+    ]
+    assert (videos_dir / "run_skip01.mp4").read_bytes() == (
+        b"stitched:mp4-scene-1+mp4-scene-2+mp4-scene-3"
+    )

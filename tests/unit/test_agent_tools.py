@@ -410,3 +410,86 @@ def test_inspect_keyframes_vqa_uses_injected_client_and_registers_sheet(
     assert len(obs.artifacts) == 1
     assert obs.artifacts[0].kind == "contact_sheet_png"
     assert len(obs.to_tool_message_content()) < 2_500
+
+
+def test_render_scene_guarded_strips_rich_box_drawing_borders_from_error_extracts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = RunSandbox("run_rich_fail", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    fake_stderr = (
+        "╭─────────────── Traceback (most recent call last) ───────────────╮\n"
+        "│ scene_01.py:5 in construct                                      │\n"
+        "│                                                                 │\n"
+        "│   4         axes = Axes()                                       │\n"
+        "│ ❱ 5         axes.bad_method()                                   │\n"
+        "╰─────────────────────────────────────────────────────────────────╯\n"
+        "AttributeError: 'Axes' object has no attribute 'bad_method'\n"
+        "╭─────╮\n"
+        "│ │\n"
+        "│   │\n"
+        "╰─────╯\n"
+    )
+
+    def _fake_run(*_args, **_kwargs):
+        return subprocess.CompletedProcess(
+            args=["manim"],
+            returncode=1,
+            stdout="",
+            stderr=fake_stderr,
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    source = (
+        "from manim import *\n\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        axes = Axes()\n"
+        "        axes.bad_method()\n"
+    )
+    obs = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": source, "scene_label": "scene_01"},
+        call_id="c_rich_fail",
+    )
+
+    expected_err = "AttributeError: 'Axes' object has no attribute 'bad_method'"
+    assert obs.ok is False
+    assert obs.error_code == "render_failed"
+    assert obs.payload["error_line"] == expected_err
+    assert expected_err in obs.summary
+    focused = obs.payload["focused_error_lines"]
+    assert any(expected_err in line for line in focused)
+    assert not any(line.strip() in {"╭─────╮", "│ │", "│   │", "╰─────╯"} for line in focused)
+    assert not any("│ │" in line for line in focused)
+
+    wrapped_stderr = (
+        "╭─────╮\n"
+        f"│ {expected_err} │\n"
+        "│ │\n"
+        "╰─────╯\n"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            args=["manim"],
+            returncode=1,
+            stdout="",
+            stderr=wrapped_stderr,
+        ),
+    )
+    wrapped_obs = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": source, "scene_label": "scene_02"},
+        call_id="c_rich_wrapped",
+    )
+    assert wrapped_obs.ok is False
+    assert wrapped_obs.payload["error_line"] == expected_err
+    assert expected_err in wrapped_obs.summary
+    assert not any("│ │" in line for line in wrapped_obs.payload["focused_error_lines"])

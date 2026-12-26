@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import tts
 import video_stitcher
@@ -54,7 +54,7 @@ ORCHESTRATOR_SYSTEM_PROMPT = """You are the Kindus Lead Orchestrator agent. Your
 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) and `recall_episodes` to anchor authoritative OpenStax facts and avoid known scene pitfalls. If `matched_tier` is `"abstained"` or `"subject_only"`, or if the topic spans multiple concepts, issue targeted follow-up `search_curriculum` sub-queries before planning.
-2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Every scene must include a clear `narration_script` (<= 350 characters) and a concise `caption_summary`. Call `delegate_scene_worker` to render all scenes in isolated Scene Workers (bounded concurrency 2).
+2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Every scene must include a clear `narration_script` (<= 350 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
 3. Stitch and finish: Once scenes complete, call `stitch_lesson` with the ordered list of completed scene `video_path` values (`has_audio` matching `enable_tts`), then call `finish_lesson` with the stitched `video_path` and a concise summary of the finished lesson."""
 
 _ORCHESTRATOR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -72,7 +72,15 @@ _MAX_CURRICULUM_HANDOFF_CHARS = 3_500
 class DelegateSceneWorkerArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    lesson_plan: LessonPlan
+    lesson_plan: LessonPlan | None = None
+    retry_scenes: list[SceneSpec] | None = Field(default=None, min_length=1)
+    force_rerun: bool = False
+
+    @model_validator(mode="after")
+    def _require_lesson_plan_or_retry_scenes(self) -> "DelegateSceneWorkerArgs":
+        if self.lesson_plan is None and self.retry_scenes is None:
+            raise ValueError("Provide either lesson_plan or retry_scenes.")
+        return self
 
 
 class FinishLessonArgs(BaseModel):
@@ -195,6 +203,11 @@ class _OrchestratorRunContext:
     )
     style_guide: StyleGuide | None = None
     shared_continuity: SharedContinuity | None = None
+    lesson_topic: str = ""
+    completed_scene_results: dict[
+        int, tuple[SceneArtifactSummary, dict[str, Any], dict[str, Any]]
+    ] = field(default_factory=dict)
+    planned_scene_numbers: list[int] = field(default_factory=list)
     latest_stitched_path: str | None = None
     final_sandbox_video_path: str | None = None
     final_summary: str = ""
@@ -335,11 +348,38 @@ class LessonOrchestrator:
                     summary="Call search_curriculum at least once before delegating scenes.",
                 )
 
-            lesson_plan = args.lesson_plan
-            ctx.style_guide = lesson_plan.style_guide
-            ctx.shared_continuity = lesson_plan.shared_continuity
+            if args.lesson_plan is not None:
+                ctx.style_guide = args.lesson_plan.style_guide
+                ctx.shared_continuity = args.lesson_plan.shared_continuity
+                ctx.lesson_topic = args.lesson_plan.topic or ctx.topic
+                planned_specs = sorted(args.lesson_plan.scenes, key=lambda s: s.scene_number)
+                ctx.planned_scene_numbers = [s.scene_number for s in planned_specs]
+            else:
+                planned_specs = []
+
+            active_style_guide = ctx.style_guide if ctx.style_guide is not None else StyleGuide()
+            active_continuity = (
+                ctx.shared_continuity if ctx.shared_continuity is not None else SharedContinuity()
+            )
+            active_topic = ctx.lesson_topic or ctx.topic
             curriculum_handoff = _compact_curriculum_handoff(ctx.curriculum_facts)
-            ordered_specs = sorted(lesson_plan.scenes, key=lambda s: s.scene_number)
+
+            skipped_completed_scenes: list[int] = []
+            if args.retry_scenes is not None:
+                specs_to_run = sorted(args.retry_scenes, key=lambda s: s.scene_number)
+                retry_nums = {s.scene_number for s in specs_to_run}
+                skipped_completed_scenes = sorted(
+                    num for num in ctx.completed_scene_results if num not in retry_nums
+                )
+            elif args.force_rerun:
+                specs_to_run = planned_specs
+            else:
+                specs_to_run = []
+                for spec in planned_specs:
+                    if spec.scene_number in ctx.completed_scene_results:
+                        skipped_completed_scenes.append(spec.scene_number)
+                    else:
+                        specs_to_run.append(spec)
 
             self._emit_status(
                 "delegating",
@@ -367,7 +407,7 @@ class LessonOrchestrator:
                 )
                 scene_goal = AgentGoal(
                     run_id=f"{ctx.run_id}_s{spec.scene_number:02d}",
-                    topic=lesson_plan.topic or ctx.topic,
+                    topic=active_topic,
                     subject=ctx.subject,
                     grade=ctx.grade,
                     scene_number=spec.scene_number,
@@ -376,8 +416,8 @@ class LessonOrchestrator:
                     visual_instructions=spec.visual_instructions,
                     caption_summary=spec.caption_summary,
                     narration_script=spec.narration_script or spec.caption_summary,
-                    style_guide=lesson_plan.style_guide,
-                    shared_continuity=lesson_plan.shared_continuity,
+                    style_guide=active_style_guide,
+                    shared_continuity=active_continuity,
                     curriculum_facts=curriculum_handoff,
                 )
 
@@ -539,24 +579,81 @@ class LessonOrchestrator:
                 return updated_summary, compact_item, trace_entry
 
             results_by_scene: dict[int, tuple[SceneArtifactSummary, dict[str, Any], dict[str, Any]]] = {}
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=ctx.effective_concurrency
-            ) as executor:
-                future_map = {
-                    executor.submit(_execute_scene, spec): spec.scene_number
-                    for spec in ordered_specs
-                }
-                for future in concurrent.futures.as_completed(future_map):
-                    scene_num = future_map[future]
-                    results_by_scene[scene_num] = future.result()
+            if specs_to_run:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=ctx.effective_concurrency
+                ) as executor:
+                    future_map = {
+                        executor.submit(_execute_scene, spec): spec.scene_number
+                        for spec in specs_to_run
+                    }
+                    for future in concurrent.futures.as_completed(future_map):
+                        scene_num = future_map[future]
+                        results_by_scene[scene_num] = future.result()
+
+            for scene_num, result_tuple in results_by_scene.items():
+                summary_item, compact_item, _ = result_tuple
+                if summary_item.status == "completed" and compact_item["video_path"]:
+                    ctx.completed_scene_results[scene_num] = result_tuple
+                elif scene_num in ctx.completed_scene_results:
+                    del ctx.completed_scene_results[scene_num]
+
+            prev_scenes_by_num = {s.scene_number: s for s in ctx.scenes}
+            prev_traces_by_num = {
+                int(t["scene_number"]): t for t in ctx.worker_traces if "scene_number" in t
+            }
+            all_scene_nums = sorted(
+                set(ctx.planned_scene_numbers)
+                | set(ctx.completed_scene_results.keys())
+                | set(results_by_scene.keys())
+            )
 
             ordered_summaries: list[SceneArtifactSummary] = []
             compact_scenes: list[dict[str, Any]] = []
             ordered_worker_traces: list[dict[str, Any]] = []
             completed_paths: list[str] = []
 
-            for spec in ordered_specs:
-                summary_item, compact_item, trace_item = results_by_scene[spec.scene_number]
+            for scene_num in all_scene_nums:
+                entry = results_by_scene.get(scene_num) or ctx.completed_scene_results.get(scene_num)
+                if entry is not None:
+                    summary_item, compact_item, trace_item = entry
+                else:
+                    prev_summary = prev_scenes_by_num.get(scene_num)
+                    if prev_summary is None:
+                        continue
+                    summary_item = prev_summary
+                    compact_item = {
+                        "scene_number": prev_summary.scene_number,
+                        "scene_title": prev_summary.scene_title,
+                        "visual_archetype": prev_summary.visual_archetype,
+                        "status": prev_summary.status,
+                        "video_path": (
+                            prev_summary.video_artifact.path
+                            if prev_summary.video_artifact is not None
+                            else None
+                        ),
+                        "duration_seconds": prev_summary.duration_seconds,
+                        "prism_counts": dict(prev_summary.prism_counts),
+                        "steps_used": prev_summary.steps_used,
+                        "compactions_used": prev_summary.compactions_used,
+                        "error": prev_summary.error,
+                    }
+                    trace_item = prev_traces_by_num.get(
+                        scene_num,
+                        {
+                            "scene_number": prev_summary.scene_number,
+                            "scene_title": prev_summary.scene_title,
+                            "visual_archetype": prev_summary.visual_archetype,
+                            "status": prev_summary.status,
+                            "steps": prev_summary.steps_used,
+                            "compactions": prev_summary.compactions_used,
+                            "rag_queries_count": 0,
+                            "prism_counts": dict(prev_summary.prism_counts),
+                            "kv_cache_hit_ratio": 0.0,
+                            "wall_seconds": 0.0,
+                            "episode_id": None,
+                        },
+                    )
                 ordered_summaries.append(summary_item)
                 compact_scenes.append(compact_item)
                 ordered_worker_traces.append(trace_item)
@@ -569,17 +666,26 @@ class LessonOrchestrator:
 
             ctx.scenes = ordered_summaries
             ctx.worker_traces = ordered_worker_traces
-            all_ok = len(completed_paths) == len(ordered_specs)
+            total_scenes = len(ordered_summaries)
+            all_ok = total_scenes > 0 and len(completed_paths) == total_scenes
             failed_nums = [
                 str(s.scene_number) for s in ordered_summaries if s.status != "completed"
             ]
+            reused_note = (
+                f" Reused {len(skipped_completed_scenes)} completed scene(s): "
+                f"{', '.join(str(n) for n in skipped_completed_scenes)}."
+                if skipped_completed_scenes
+                else ""
+            )
             obs_summary = (
-                f"Completed {len(completed_paths)}/{len(ordered_specs)} scene(s) "
+                f"Completed {len(completed_paths)}/{total_scenes} scene(s) "
                 f"(peak_concurrency={ctx.peak_concurrent_workers}, has_audio={ctx.tts_active})."
+                f"{reused_note}"
                 if all_ok
                 else (
-                    f"Completed {len(completed_paths)}/{len(ordered_specs)} scene(s); "
-                    f"failed scene(s): {', '.join(failed_nums)}."
+                    f"Completed {len(completed_paths)}/{total_scenes} scene(s); "
+                    f"failed scene(s): {', '.join(failed_nums)}.{reused_note} "
+                    "Retry only failed scene(s) using delegate_scene_worker(retry_scenes=[...])."
                 )
             )
             return ToolObservation(
@@ -591,6 +697,7 @@ class LessonOrchestrator:
                 payload={
                     "scenes": compact_scenes,
                     "completed_scene_paths": completed_paths,
+                    "skipped_completed_scenes": skipped_completed_scenes,
                     "has_audio": ctx.tts_active,
                     "peak_concurrent_workers": ctx.peak_concurrent_workers,
                 },
@@ -652,8 +759,9 @@ class LessonOrchestrator:
         registry.register(
             name="delegate_scene_worker",
             description=(
-                "Delegate all LessonPlan scenes to isolated Scene Workers with bounded "
-                "concurrency (<= 2) and return compact SceneArtifactSummary results."
+                "Delegate LessonPlan scenes (or retry_scenes for only failed scenes) to "
+                "isolated Scene Workers with bounded concurrency (<= 2), reusing "
+                "already-completed scenes and returning compact SceneArtifactSummary results."
             ),
             args_model=DelegateSceneWorkerArgs,
             handler=_handle_delegate_scene_worker,
