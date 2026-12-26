@@ -13,7 +13,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Start every recipe from the baseline launched state unless its preconditions specify `--seed clone` or `--seed empty`.
 - Run API, Postgres, RAG, ingest, probe, and TTS/stitch actions through `".agents/skills/verify/scripts/control-kindus"`.
-- Run standalone CLI tools (`renderer.py`, `fetch_openstax.py`, `eval.py`, `benchmark.py`) inside a temporary `--output-dir` or `--out-dir` with `DATABASE_URL` pointing to the active run's disposable database, never overwriting repo `output/` or dev DB rows.
+- Run standalone CLI tools (`renderer.py`, `agent_cli.py`, `fetch_openstax.py`, `eval.py`, `benchmark.py`) inside a temporary `--output-dir`, `--runs-dir`/`--videos-dir`, or `--out-dir` with `DATABASE_URL` pointing to the active run's disposable database, never overwriting repo `output/` or dev DB rows.
 - Treat every command and JSON payload as literal. Keep quoted flags unchanged.
 - Do not remove `/tmp/kindus-verify-evidence/<run_id>/` during cleanup.
 
@@ -39,6 +39,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 ## Features
 
 - [Lesson Generation & Video API](./lesson-api.md) covers `POST /lessons`, background storyboard/render/stitch polling, Postgres job persistence, MP4 delivery, and validation errors.
+- [Autonomous Agent Lesson API & CLI](./autonomous-agent.md) covers `POST /agent/lessons`, `control-kindus poll-agent`, run trace and MP4 endpoints, Postgres `agent_runs` and `agent_episodes` persistence, `agent_cli.py`, and beat-level sync metrics.
 - [Curriculum Ingestion & Hybrid RAG](./rag-pipeline.md) covers `ingest.py` incremental hashing, stale-row pruning, BGE token-bounded chunking, `build_curriculum_query`, subject alias normalization, base-section `(Part N)` deduplication, progressive `filter_tier` fallback, `<curriculum_facts>` compaction, and hybrid RRF retrieval.
 - [Single-Scene Self-Healing Render CLI](./single-scene-render.md) covers `renderer.py` single-scene generation, `manim_layout.py` and sanitized TinyTeX `make_math`, `scene_compiler.py` `AxesPlotSpec` compilation, 6 `VisualArchetype` skeletons, AST raw-LaTeX bans plus live Manim API introspection, layout/zone/blank-frame checks, and `ffprobe` validation.
 - [Voiceover TTS & Audio-Video Stitching](./tts-and-stitching.md) covers Kokoro ONNX speech normalization/synthesis and FFmpeg `tpad`/`apad` zero-drift muxing and concatenation.

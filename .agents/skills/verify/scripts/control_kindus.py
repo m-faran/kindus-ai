@@ -269,6 +269,108 @@ def _seed_disposable_db(
     return _query_db_counts(disposable_db_url)
 
 
+def _parse_json_field(raw: Any, default: Any) -> Any:
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str):
+        return json.loads(raw) if raw.strip() else default
+    return default
+
+
+def _format_timestamp(value: Any) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def _format_agent_run_row(
+    row: tuple[Any, ...],
+    *,
+    include_scenes: bool = False,
+) -> dict[str, Any]:
+    scenes = _parse_json_field(row[10], [])
+    if not isinstance(scenes, list):
+        scenes = []
+    telemetry = _parse_json_field(row[11], {})
+    if not isinstance(telemetry, dict):
+        telemetry = {}
+    item: dict[str, Any] = {
+        "run_id": row[0],
+        "topic": row[1],
+        "subject": row[2],
+        "grade": row[3],
+        "status": row[4],
+        "provider": row[5],
+        "model": row[6],
+        "video_url": row[7],
+        "video_path": row[8],
+        "error": row[9],
+        "telemetry": telemetry,
+        "scenes_count": len(scenes),
+        "created_at": _format_timestamp(row[12]),
+        "updated_at": _format_timestamp(row[13]),
+    }
+    if include_scenes:
+        item["scenes"] = scenes
+    return item
+
+
+def _format_agent_episode_row(row: tuple[Any, ...]) -> dict[str, Any]:
+    prism_counts = _parse_json_field(row[7], {})
+    vqa_issues = _parse_json_field(row[8], [])
+    reflexion_notes = _parse_json_field(row[9], [])
+    return {
+        "episode_id": row[0],
+        "run_id": row[1],
+        "topic": row[2],
+        "subject": row[3],
+        "grade": row[4],
+        "archetype": row[5],
+        "outcome": row[6],
+        "prism_counts": prism_counts if isinstance(prism_counts, dict) else {},
+        "vqa_issues": vqa_issues if isinstance(vqa_issues, list) else [],
+        "reflexion_notes": reflexion_notes if isinstance(reflexion_notes, list) else [],
+        "created_at": _format_timestamp(row[10]),
+    }
+
+
+_AGENT_RUN_SUMMARY_COLS = (
+    "run_id, topic, subject, grade, status, provider, model, "
+    "video_url, video_path, error, scenes, telemetry, created_at, updated_at"
+)
+_AGENT_EPISODE_COLS = (
+    "episode_id, run_id, topic, subject, grade, archetype, outcome, "
+    "prism_counts, vqa_issues, reflexion_notes, created_at"
+)
+
+
+def _query_agent_run_summary(
+    db_url: str,
+    agent_run_id: str,
+) -> tuple[dict[str, Any] | None, int]:
+    db_row: dict[str, Any] | None = None
+    episodes_count = 0
+    with psycopg.connect(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.agent_runs');")
+            if cur.fetchone()[0] is not None:
+                cur.execute(
+                    f"SELECT {_AGENT_RUN_SUMMARY_COLS} FROM agent_runs WHERE run_id = %s;",
+                    (agent_run_id,),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    db_row = _format_agent_run_row(row, include_scenes=False)
+            cur.execute("SELECT to_regclass('public.agent_episodes');")
+            if cur.fetchone()[0] is not None:
+                cur.execute(
+                    "SELECT count(*) FROM agent_episodes WHERE run_id = %s;",
+                    (agent_run_id,),
+                )
+                episodes_count = int(cur.fetchone()[0])
+    return db_row, episodes_count
+
+
 def _query_db_counts(db_url: str) -> dict[str, Any]:
     with psycopg.connect(db_url) as conn:
         with conn.cursor() as cur:
@@ -276,6 +378,16 @@ def _query_db_counts(db_url: str) -> dict[str, Any]:
             chunks = int(cur.fetchone()[0])
             cur.execute("SELECT count(*) FROM jobs;")
             jobs = int(cur.fetchone()[0])
+            agent_runs = 0
+            cur.execute("SELECT to_regclass('public.agent_runs');")
+            if cur.fetchone()[0] is not None:
+                cur.execute("SELECT count(*) FROM agent_runs;")
+                agent_runs = int(cur.fetchone()[0])
+            agent_episodes = 0
+            cur.execute("SELECT to_regclass('public.agent_episodes');")
+            if cur.fetchone()[0] is not None:
+                cur.execute("SELECT count(*) FROM agent_episodes;")
+                agent_episodes = int(cur.fetchone()[0])
             cur.execute("SELECT to_regclass('public.rag_metadata');")
             sig = None
             if cur.fetchone()[0] is not None:
@@ -285,6 +397,8 @@ def _query_db_counts(db_url: str) -> dict[str, Any]:
     return {
         "curriculum_chunks": chunks,
         "jobs": jobs,
+        "agent_runs": agent_runs,
+        "agent_episodes": agent_episodes,
         "embedding_signature": sig,
     }
 
@@ -515,8 +629,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         o_status, _, o_body = _http_request("GET", f"{base_url}/openapi.json", timeout=5.0)
         spec = json.loads(o_body.decode("utf-8"))
-        expected_paths = {"/health", "/lessons", "/lessons/{job_id}", "/videos/{job_id}.mp4"}
+        agent_expected_paths = {"/agent/lessons", "/agent/lessons/{run_id}"}
+        expected_paths = {
+            "/health",
+            "/lessons",
+            "/lessons/{job_id}",
+            "/videos/{job_id}.mp4",
+            *agent_expected_paths,
+        }
         actual_paths = set(spec.get("paths", {}).keys())
+        agent_routes_present = agent_expected_paths.issubset(actual_paths)
         openapi_ok = (
             o_status == 200
             and spec.get("info", {}).get("title") == "Kindus API"
@@ -527,6 +649,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "title": spec.get("info", {}).get("title"),
             "version": spec.get("info", {}).get("version"),
             "paths": sorted(actual_paths),
+            "agent_routes_present": agent_routes_present,
             "ok": openapi_ok,
         }
         if not openapi_ok:
@@ -690,6 +813,50 @@ def cmd_poll_lesson(args: argparse.Namespace) -> int:
     return 0 if last_status == "completed" else 1
 
 
+_AGENT_TERMINAL_STATUSES = ("completed", "failed", "budget_exceeded")
+
+
+def cmd_poll_agent(args: argparse.Namespace) -> int:
+    state = _load_state(args.run_id)
+    url = f"{state['base_url']}/agent/lessons/{args.agent_run_id}"
+    deadline = time.monotonic() + args.timeout
+    transitions: list[dict[str, Any]] = []
+    last_status: str | None = None
+    last_payload: dict[str, Any] | None = None
+
+    while True:
+        status, _, raw_body = _http_request("GET", url, timeout=15.0)
+        if status != 200:
+            raise SystemExit(f"GET {url} returned HTTP {status}: {raw_body.decode('utf-8', 'replace')}")
+        payload = json.loads(raw_body.decode("utf-8"))
+        last_payload = payload
+        run_status = payload.get("status")
+        if run_status != last_status:
+            transitions.append({"at": _now_iso(), "status": run_status})
+            last_status = run_status
+        if run_status in _AGENT_TERMINAL_STATUSES:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(args.interval)
+
+    db_row, episodes_count = _query_agent_run_summary(state["db_url"], args.agent_run_id)
+    result = {
+        "agent_run_id": args.agent_run_id,
+        "transitions": transitions,
+        "final_api_response": last_payload,
+        "db_row": db_row,
+        "episodes_count": episodes_count,
+        "timed_out": last_status not in _AGENT_TERMINAL_STATUSES,
+    }
+    if args.save_evidence:
+        ev_path = _save_evidence(state, args.save_evidence, result)
+        result["evidence_path"] = str(ev_path)
+
+    print(json.dumps(result, indent=2, default=str))
+    return 0 if last_status == "completed" else 1
+
+
 def cmd_db_query(args: argparse.Namespace) -> int:
     state = _load_state(args.run_id)
     payload: dict[str, Any] = {"db_name": state["db_name"], "table": args.table}
@@ -757,6 +924,48 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                     }
                     for r in cur.fetchall()
                 ]
+            elif args.table == "agent_runs":
+                cur.execute("SELECT to_regclass('public.agent_runs');")
+                if cur.fetchone()[0] is None:
+                    payload["rows"] = []
+                else:
+                    include_scenes = bool(args.agent_run_id)
+                    if args.agent_run_id:
+                        cur.execute(
+                            f"SELECT {_AGENT_RUN_SUMMARY_COLS} FROM agent_runs "
+                            "WHERE run_id = %s ORDER BY created_at DESC LIMIT %s;",
+                            (args.agent_run_id, args.limit),
+                        )
+                    else:
+                        cur.execute(
+                            f"SELECT {_AGENT_RUN_SUMMARY_COLS} FROM agent_runs "
+                            "ORDER BY created_at DESC LIMIT %s;",
+                            (args.limit,),
+                        )
+                    payload["rows"] = [
+                        _format_agent_run_row(r, include_scenes=include_scenes)
+                        for r in cur.fetchall()
+                    ]
+            elif args.table == "agent_episodes":
+                cur.execute("SELECT to_regclass('public.agent_episodes');")
+                if cur.fetchone()[0] is None:
+                    payload["rows"] = []
+                else:
+                    if args.agent_run_id:
+                        cur.execute(
+                            f"SELECT {_AGENT_EPISODE_COLS} FROM agent_episodes "
+                            "WHERE run_id = %s ORDER BY created_at DESC LIMIT %s;",
+                            (args.agent_run_id, args.limit),
+                        )
+                    else:
+                        cur.execute(
+                            f"SELECT {_AGENT_EPISODE_COLS} FROM agent_episodes "
+                            "ORDER BY created_at DESC LIMIT %s;",
+                            (args.limit,),
+                        )
+                    payload["rows"] = [
+                        _format_agent_episode_row(r) for r in cur.fetchall()
+                    ]
 
     if args.save_evidence:
         ev_path = _save_evidence(state, args.save_evidence, payload)
@@ -1052,13 +1261,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_poll.add_argument("--run-id", default=None)
     p_poll.set_defaults(func=cmd_poll_lesson)
 
+    p_poll_agent = sub.add_parser(
+        "poll-agent",
+        help="Poll GET /agent/lessons/{agent_run_id} until terminal state.",
+    )
+    p_poll_agent.add_argument("agent_run_id")
+    p_poll_agent.add_argument("--timeout", type=int, default=900)
+    p_poll_agent.add_argument("--interval", type=float, default=3.0)
+    p_poll_agent.add_argument("--save-evidence", default=None)
+    p_poll_agent.add_argument("--run-id", default=None)
+    p_poll_agent.set_defaults(func=cmd_poll_agent)
+
     p_db = sub.add_parser("db-query", help="Read-only inspection of the isolated Postgres DB.")
     p_db.add_argument(
         "--table",
-        choices=["summary", "jobs", "curriculum_chunks"],
+        choices=["summary", "jobs", "curriculum_chunks", "agent_runs", "agent_episodes"],
         default="summary",
     )
     p_db.add_argument("--job-id", default=None)
+    p_db.add_argument("--agent-run-id", default=None)
     p_db.add_argument("--limit", type=int, default=20)
     p_db.add_argument("--save-evidence", default=None)
     p_db.add_argument("--run-id", default=None)
