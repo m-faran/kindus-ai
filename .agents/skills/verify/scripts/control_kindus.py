@@ -344,12 +344,17 @@ _AGENT_EPISODE_COLS = (
 )
 
 
+def _escape_like_prefix(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _query_agent_run_summary(
     db_url: str,
     agent_run_id: str,
 ) -> tuple[dict[str, Any] | None, int]:
     db_row: dict[str, Any] | None = None
     episodes_count = 0
+    scene_prefix = f"{_escape_like_prefix(agent_run_id)}_s%"
     with psycopg.connect(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('public.agent_runs');")
@@ -364,8 +369,9 @@ def _query_agent_run_summary(
             cur.execute("SELECT to_regclass('public.agent_episodes');")
             if cur.fetchone()[0] is not None:
                 cur.execute(
-                    "SELECT count(*) FROM agent_episodes WHERE run_id = %s;",
-                    (agent_run_id,),
+                    "SELECT count(*) FROM agent_episodes "
+                    "WHERE run_id = %s OR run_id LIKE %s ESCAPE '\\';",
+                    (agent_run_id, scene_prefix),
                 )
                 episodes_count = int(cur.fetchone()[0])
     return db_row, episodes_count
@@ -952,10 +958,12 @@ def cmd_db_query(args: argparse.Namespace) -> int:
                     payload["rows"] = []
                 else:
                     if args.agent_run_id:
+                        scene_prefix = f"{_escape_like_prefix(args.agent_run_id)}_s%"
                         cur.execute(
                             f"SELECT {_AGENT_EPISODE_COLS} FROM agent_episodes "
-                            "WHERE run_id = %s ORDER BY created_at DESC LIMIT %s;",
-                            (args.agent_run_id, args.limit),
+                            "WHERE run_id = %s OR run_id LIKE %s ESCAPE '\\' "
+                            "ORDER BY created_at DESC LIMIT %s;",
+                            (args.agent_run_id, scene_prefix, args.limit),
                         )
                     else:
                         cur.execute(

@@ -766,6 +766,7 @@ def _render_agent_lesson_video(
     out_dir.mkdir(parents=True, exist_ok=True)
     runs_base_dir = out_dir / f"{uid}_runs"
     start = time.monotonic()
+    episodic_memory: Any | None = None
 
     try:
         if orchestrator_factory is not None:
@@ -785,12 +786,11 @@ def _render_agent_lesson_video(
             from kindus_agent.memory.semantic import SemanticMemory
             from kindus_agent.orchestrator import LessonOrchestrator
 
-            cfg = resolve_llm_config(
+            cfg = _resolve_agent_llm_config(
                 provider=provider,
-                model=coder_model or os.getenv("CODER_MODEL") or None,
+                planner_model=planner_model,
+                coder_model=coder_model,
             )
-            if planner_model:
-                cfg = cfg.model_copy(update={"planner_model": planner_model})
             llm_client = AgentLLMClient(cfg)
 
             if use_rag:
@@ -823,12 +823,16 @@ def _render_agent_lesson_video(
                 enable_vqa=False,
             )
 
-        orch_result = orchestrator.run(
-            topic_prompt,
-            subject=subject,
-            grade=grade,
-            run_id=f"bench_{uid}",
-        )
+        try:
+            orch_result = orchestrator.run(
+                topic_prompt,
+                subject=subject,
+                grade=grade,
+                run_id=f"bench_{uid}",
+            )
+        finally:
+            if episodic_memory is not None and hasattr(episodic_memory, "close"):
+                episodic_memory.close()
     except Exception as exc:  # noqa: BLE001
         return {
             "success": False,
@@ -929,6 +933,21 @@ def _resolve_benchmark_agents(
     return planner_cfg, base_cfg, ManimAgent(planner_cfg), ManimAgent(base_cfg)
 
 
+def _resolve_agent_llm_config(
+    *,
+    provider: str,
+    planner_model: str | None,
+    coder_model: str | None,
+) -> LLMConfig:
+    cfg = resolve_llm_config(provider=provider)
+    updates: dict[str, Any] = {}
+    if coder_model:
+        updates["model"] = coder_model
+    if planner_model:
+        updates["planner_model"] = planner_model
+    return cfg.model_copy(update=updates) if updates else cfg
+
+
 def _resolve_engine_runtime(
     *,
     engine: EngineMode,
@@ -960,11 +979,12 @@ def _resolve_engine_runtime(
             None,
             None,
         )
-    cfg = resolve_llm_config(
+    cfg = _resolve_agent_llm_config(
         provider=provider,
-        model=coder_model or os.getenv("CODER_MODEL") or None,
+        planner_model=planner_model,
+        coder_model=coder_model,
     )
-    resolved_planner = planner_model or os.getenv("PLANNER_MODEL") or cfg.planner_model or cfg.model
+    resolved_planner = cfg.planner_model or cfg.model
     return cfg.provider, resolved_planner, cfg.model, None, None
 
 

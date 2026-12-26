@@ -523,3 +523,97 @@ def test_cmd_doctor_checks_agent_openapi_routes_and_counts(
     assert out_missing["checks"]["openapi"]["agent_routes_present"] is False
     assert out_missing["checks"]["openapi"]["ok"] is False
 
+
+def test_agent_episodes_filter_matches_scene_suffixed_orchestrator_run_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        def __init__(self, responses: list[Any]) -> None:
+            self._responses = list(responses)
+
+        def __enter__(self) -> "_FakeCursor":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            executed.append((sql, params))
+
+        def fetchone(self) -> Any:
+            return self._responses.pop(0)
+
+        def fetchall(self) -> Any:
+            return self._responses.pop(0)
+
+    class _FakeConn:
+        def __init__(self, responses: list[Any]) -> None:
+            self._responses = responses
+
+        def __enter__(self) -> "_FakeConn":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor(self._responses)
+
+    ep_row = (
+        "ep_1",
+        "run_abc_s01",
+        "Boyle's Law",
+        "chemistry",
+        "10",
+        "axes_plot",
+        "passed",
+        {"overlap": 0},
+        [],
+        [],
+        "2026-12-26T12:00:00Z",
+    )
+
+    monkeypatch.setattr(
+        control_kindus.psycopg,
+        "connect",
+        lambda _url: _FakeConn([("agent_runs",), None, ("agent_episodes",), (3,)]),
+    )
+    _, count = control_kindus._query_agent_run_summary("postgresql://test", "run_abc")
+    assert count == 3
+    ep_sql, ep_params = executed[-1]
+    assert "LIKE %s ESCAPE" in ep_sql
+    assert ep_params == ("run_abc", "run\\_abc_s%")
+
+    executed.clear()
+    monkeypatch.setattr(
+        control_kindus,
+        "_load_state",
+        lambda _run_id=None: {
+            "db_name": "kindus_verify_test",
+            "db_url": "postgresql://test",
+            "evidence_dir": str(tmp_path),
+        },
+    )
+    monkeypatch.setattr(control_kindus, "_apply_env", lambda _url: None)
+    monkeypatch.setattr(
+        control_kindus.psycopg,
+        "connect",
+        lambda _url: _FakeConn([("agent_episodes",), [ep_row]]),
+    )
+    args = control_kindus.build_parser().parse_args(
+        ["db-query", "--table", "agent_episodes", "--agent-run-id", "run_abc"]
+    )
+    rc = control_kindus.cmd_db_query(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["rows"]) == 1
+    assert payload["rows"][0]["run_id"] == "run_abc_s01"
+    q_sql, q_params = executed[-1]
+    assert "LIKE %s ESCAPE" in q_sql
+    assert q_params == ("run_abc", "run\\_abc_s%", 20)
+
+

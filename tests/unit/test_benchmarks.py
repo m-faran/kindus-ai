@@ -904,3 +904,37 @@ def test_write_benchmark_markdown_handles_harness2_manibench_without_provider_ke
     assert "2/4" in text
     assert "0/0/0/0/7" in text
     assert "Shape-Overlap=`88`" in text
+
+
+def test_agent_llm_config_preserves_role_routing_with_coder_model_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent import resolve_llm_config
+    from benchmark import _resolve_agent_llm_config
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("CODER_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.delenv("PLANNER_MODEL", raising=False)
+
+    expected = resolve_llm_config(provider="gemini")
+    cfg = _resolve_agent_llm_config(
+        provider="gemini",
+        planner_model=None,
+        coder_model=None,
+    )
+    assert cfg.planner_model == expected.planner_model
+    assert cfg.planner_fallback_model == expected.planner_fallback_model
+    assert cfg.planner_fallback_model is not None
+    assert cfg.repair_escalation_model == expected.repair_escalation_model
+    assert cfg.repair_escalation_model is not None
+
+    cfg_cli = _resolve_agent_llm_config(
+        provider="gemini",
+        planner_model="gemini-4-hydrogen",
+        coder_model="gemini-3.5-flash-lite",
+    )
+    assert cfg_cli.planner_model == "gemini-4-hydrogen"
+    assert cfg_cli.model == "gemini-3.5-flash-lite"
+    assert cfg_cli.planner_fallback_model == expected.planner_fallback_model
+    assert cfg_cli.repair_escalation_model == expected.repair_escalation_model
+
