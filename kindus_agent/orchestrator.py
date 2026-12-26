@@ -295,7 +295,11 @@ class LessonOrchestrator:
         )
         return worker_loop.run(
             scene_goal,
-            budget=AgentBudget(working_context_tokens=16_000),
+            budget=AgentBudget(
+                working_context_tokens=16_000,
+                max_tokens=220_000,
+                max_wall_seconds=420.0,
+            ),
         )
 
     def _build_orchestrator_registry(

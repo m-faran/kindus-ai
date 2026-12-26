@@ -69,12 +69,31 @@ class CompileAxesPlotArgs(BaseModel):
         return cleaned
 
     @classmethod
+    def _clean_shaded_region_dict(cls, region: Any) -> Any:
+        if not isinstance(region, dict):
+            return region
+        cleaned = dict(region)
+        orientation = str(cleaned.get("orientation") or "vertical").strip().lower()
+        if orientation == "horizontal":
+            cleaned["x_min"] = None
+            cleaned["x_max"] = None
+            cleaned["curve_index"] = None
+        else:
+            cleaned["y_min"] = None
+            cleaned["y_max"] = None
+        return cleaned
+
+    @classmethod
     def model_validate(cls, obj: Any, *args: Any, **kwargs: Any) -> "CompileAxesPlotArgs":
         if isinstance(obj, dict) and isinstance(obj.get("spec"), dict):
             normalized = dict(obj)
             spec_copy = dict(obj["spec"])
             if isinstance(spec_copy.get("curves"), list):
                 spec_copy["curves"] = [cls._clean_curve_dict(c) for c in spec_copy["curves"]]
+            if isinstance(spec_copy.get("shaded_regions"), list):
+                spec_copy["shaded_regions"] = [
+                    cls._clean_shaded_region_dict(r) for r in spec_copy["shaded_regions"]
+                ]
             if isinstance(spec_copy.get("equation_box"), str):
                 spec_copy["equation_box"] = manim_layout._repair_double_escaped_latex(
                     spec_copy["equation_box"]
@@ -109,7 +128,7 @@ def _clean_rich_line(line: str) -> str:
     if not stripped or _BOX_BORDER_ONLY_RE.match(stripped):
         return ""
     cleaned = stripped.strip(" \t│┃║")
-    if not cleaned or _BOX_BORDER_ONLY_RE.match(cleaned):
+    if not cleaned or _BOX_BORDER_ONLY_RE.match(cleaned) or re.fullmatch(r"\d+", cleaned):
         return ""
     return cleaned
 
