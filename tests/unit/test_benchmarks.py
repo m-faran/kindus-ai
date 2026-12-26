@@ -12,16 +12,22 @@ import pytest
 
 import db
 from benchmark import (
+    PAIRED_EVAL_TOPICS,
     _evaluate_ablation_arm,
     _render_lesson_video,
     _resolve_benchmark_agents,
     _retrieve_curriculum_safe,
+    build_parser,
     fetch_teb_theorems,
+    main as benchmark_main,
+    run_paired_eval,
     run_rag_ablation,
     run_rag_retrieval_benchmark,
     run_teb,
     write_benchmark_markdown,
 )
+from kindus_agent.orchestrator import OrchestratorResult
+from kindus_agent.types import AgentRunResponse, ReflexionNote, SceneArtifactSummary
 from judge import (
     compute_manibench_coverage,
     detect_version_conflicts,
@@ -460,3 +466,441 @@ def test_run_rag_retrieval_benchmark_records_filter_tier_and_matched_tier() -> N
     assert report["results"][0]["retrieved_chunks"][0]["filter_tier"] == "subject_grade"
     assert report["abstention_results"][0]["matched_tier"] == "abstained"
     assert report["abstention_results"][0]["abstained"] is True
+
+
+def _make_fake_orchestrator_result(
+    mp4_path: Path,
+    *,
+    run_id: str = "bench_02_quadratic_vertex",
+    topic: str = "Quadratic Vertex",
+    subject: str = "math",
+    grade: str = "10",
+    status: str = "completed",
+    kv_ratio: float = 0.625,
+    orch_compactions: int = 1,
+    scene_compactions: tuple[int, ...] = (1, 0),
+    rag_queries: int = 2,
+    rag_tiers: list[str] | None = None,
+    episode_recalls: int = 1,
+    orch_tool_calls: int = 5,
+    worker_tool_calls: tuple[int, ...] = (4, 3),
+    tpad_freezes: tuple[float, ...] = (0.15, 0.28),
+) -> OrchestratorResult:
+    mp4_path.parent.mkdir(parents=True, exist_ok=True)
+    mp4_path.write_bytes(b"fake-agent-mp4")
+    tiers = rag_tiers if rag_tiers is not None else ["subject_grade", "subject_only"]
+
+    scenes = [
+        SceneArtifactSummary(
+            scene_number=1,
+            scene_title="Scene 1",
+            visual_archetype="axes_plot",
+            status="completed",
+            duration_seconds=12.5,
+            prism_counts={
+                "overlap": 1,
+                "out_of_bounds": 0,
+                "leakage": 0,
+                "occlusion": 0,
+                "shape_overlap": 2,
+            },
+            reflexions=[
+                ReflexionNote(
+                    failure_kind="prism_layout",
+                    root_cause="Label overlapped axis",
+                    do_not_repeat="Do not place label on axis",
+                    next_action="Shift label right",
+                    step_index=2,
+                )
+            ],
+            steps_used=3,
+            compactions_used=scene_compactions[0],
+            beat_sync_metrics={"tpad_freeze_s": tpad_freezes[0]},
+        ),
+        SceneArtifactSummary(
+            scene_number=2,
+            scene_title="Scene 2",
+            visual_archetype="geometric_diagram",
+            status="completed",
+            duration_seconds=14.0,
+            prism_counts={
+                "overlap": 0,
+                "out_of_bounds": 1,
+                "leakage": 1,
+                "occlusion": 2,
+                "shape_overlap": 0,
+            },
+            reflexions=[],
+            steps_used=2,
+            compactions_used=scene_compactions[1],
+            beat_sync_metrics={"tpad_freeze_s": tpad_freezes[1]},
+        ),
+    ]
+
+    response = AgentRunResponse(
+        run_id=run_id,
+        topic=topic,
+        subject=subject,
+        grade=grade,
+        status=status,
+        provider="gemini",
+        model="gemini-helium",
+        created_at="2026-12-26T00:00:00+00:00",
+        updated_at="2026-12-26T00:01:00+00:00",
+        video_url=f"/agent/videos/{run_id}.mp4",
+        scenes=scenes,
+        telemetry={
+            "kv_cache_hit_ratio": kv_ratio,
+            "orchestrator_compactions": orch_compactions,
+            "rag_queries_count": rag_queries,
+            "rag_filter_tiers": tiers,
+            "episode_recalls": episode_recalls,
+            "tool_calls_total": orch_tool_calls,
+            "models_used": ["gemini-helium"],
+            "prism_total": 7,
+        },
+    )
+    trace = {
+        "run_id": run_id,
+        "kv_cache_hit_ratio": kv_ratio,
+        "orchestrator_compactions": orch_compactions,
+        "rag_queries_count": rag_queries,
+        "rag_filter_tiers": tiers,
+        "episode_recalls": episode_recalls,
+        "tool_calls_total": orch_tool_calls,
+        "models_used": ["gemini-helium"],
+        "worker_traces": [
+            {
+                "scene_number": 1,
+                "tool_calls_total": worker_tool_calls[0],
+                "models_used": ["gemini-3.5-flash-lite", "gemini-4-hydrogen"],
+            },
+            {
+                "scene_number": 2,
+                "tool_calls_total": worker_tool_calls[1],
+                "models_used": ["gemini-3.5-flash-lite"],
+            },
+        ],
+    }
+    return OrchestratorResult(response=response, video_path=str(mp4_path), trace=trace)
+
+
+def test_cli_parser_defaults_preserve_workflow_engine_and_paired_eval_options() -> None:
+    parser = build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.engine == "workflow"
+    assert defaults.suite == "all"
+    assert defaults.topics is None
+    assert defaults.output_dir is None
+    assert defaults.write_markdown is None
+
+    paired = parser.parse_args(
+        [
+            "--suite",
+            "paired_eval",
+            "--engine",
+            "agent",
+            "--topics",
+            "02_quadratic_vertex,07_boyles_law",
+            "--output-dir",
+            "/tmp/paired_out",
+            "--write-markdown",
+        ]
+    )
+    assert paired.suite == "paired_eval"
+    assert paired.engine == "agent"
+    assert paired.topics == "02_quadratic_vertex,07_boyles_law"
+    assert paired.output_dir == "/tmp/paired_out"
+    assert paired.write_markdown is True
+    assert [t["slug"] for t in PAIRED_EVAL_TOPICS] == [
+        "02_quadratic_vertex",
+        "06_hookes_law",
+        "07_boyles_law",
+        "10_enzyme_activation",
+    ]
+
+
+def test_run_teb_agent_engine_serializes_required_telemetry_and_prism_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("benchmark.OUTPUT_DIR", tmp_path)
+
+    class _FakeOrchestrator:
+        def __init__(self, videos_dir: Path) -> None:
+            self.videos_dir = videos_dir
+            self.calls: list[dict[str, object]] = []
+
+        def run(self, topic: str, *, subject: str, grade: str | None = None, run_id: str | None = None) -> OrchestratorResult:
+            self.calls.append({"topic": topic, "subject": subject, "grade": grade, "run_id": run_id})
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench_teb",
+                topic=topic,
+                subject=subject,
+                grade=grade or "11",
+            )
+
+    created: list[_FakeOrchestrator] = []
+
+    def _factory(**kwargs: object) -> _FakeOrchestrator:
+        orch = _FakeOrchestrator(Path(str(kwargs["videos_dir"])))
+        created.append(orch)
+        return orch
+
+    fake_teb_score = SimpleNamespace(
+        model_dump=lambda: {
+            "accuracy": 4.5,
+            "depth": 4.0,
+            "logical_flow": 4.5,
+            "visual_relevance": 4.0,
+            "element_layout": 4.5,
+            "eduvis_clarity": 4.5,
+            "eduvis_scaffolding": 4.0,
+            "teb_overall": 4.3,
+            "eduvis_overall": 4.25,
+            "strengths": ["Clear"],
+            "weaknesses": [],
+        }
+    )
+
+    with patch("benchmark.evaluate_teb_video", return_value=fake_teb_score):
+        summary = run_teb(
+            theorems=[
+                {
+                    "uid": "pythagorean_thm",
+                    "subject": "math",
+                    "theorem": "Pythagorean Theorem",
+                    "description": "a^2 + b^2 = c^2",
+                    "difficulty": "basic",
+                }
+            ],
+            engine="agent",
+            enable_tts=False,
+            orchestrator_factory=_factory,
+        )
+
+    assert len(created) == 1
+    assert summary["engine"] == "agent"
+    assert summary["lesson_success_rate"] == 1.0
+    assert summary["prism_totals"] == {
+        "overlap": 1,
+        "out_of_bounds": 1,
+        "leakage": 1,
+        "occlusion": 2,
+        "shape_overlap": 2,
+    }
+
+    item = summary["results"][0]
+    assert item["engine"] == "agent"
+    assert item["prism_counts"] == summary["prism_totals"]
+    telemetry = item["agent_telemetry"]
+    assert telemetry["kv_cache_hit_ratio"] == 0.625
+    assert telemetry["compaction_count"] == 2
+    assert telemetry["rag_queries_count"] == 2
+    assert telemetry["rag_filter_tiers"] == ["subject_grade", "subject_only"]
+    assert telemetry["episode_recalls"] == 1
+    assert telemetry["reflexion_count"] == 1
+    assert telemetry["tool_calls_total"] == 12
+    assert telemetry["models_used"] == [
+        "gemini-helium",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+    ]
+    assert telemetry["beat_sync_max_freeze_s"] == 0.28
+
+    agg = summary["agent_telemetry"]
+    assert agg["mean_kv_cache_hit_ratio"] == 0.625
+    assert agg["total_compactions"] == 2
+    assert agg["total_rag_queries"] == 2
+    assert agg["total_episode_recalls"] == 1
+    assert agg["total_reflexions"] == 1
+    assert agg["total_tool_calls"] == 12
+    assert agg["max_beat_sync_freeze_s"] == 0.28
+
+
+def test_run_paired_eval_filters_topics_rejects_unknown_and_writes_report(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError):
+        run_paired_eval(
+            engine="agent",
+            topics=["02_quadratic_vertex", "99_nonexistent_topic"],
+            output_dir=tmp_path,
+        )
+
+    with pytest.raises(ValueError):
+        run_paired_eval(engine="agent", topics=[], output_dir=tmp_path)
+
+    seen_runs: list[tuple[str, str, str | None]] = []
+
+    class _FakeOrchestrator:
+        def __init__(self, videos_dir: Path) -> None:
+            self.videos_dir = videos_dir
+
+        def run(self, topic: str, *, subject: str, grade: str | None = None, run_id: str | None = None) -> OrchestratorResult:
+            seen_runs.append((run_id or "", subject, grade))
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+                kv_ratio=0.5 if subject == "math" else 0.7,
+                tpad_freezes=(0.12, 0.20) if subject == "math" else (0.10, 0.35),
+            )
+
+    fake_probe = {
+        "video": {
+            "codec_name": "h264",
+            "width": 854,
+            "height": 480,
+            "pix_fmt": "yuv420p",
+            "duration": "26.5",
+        },
+        "audio": {
+            "codec_name": "aac",
+            "sample_rate": "24000",
+            "channels": 1,
+            "duration": "26.5",
+        },
+    }
+
+    with patch("video_stitcher.probe_media_streams", return_value=fake_probe):
+        report = run_paired_eval(
+            engine="agent",
+            topics=["02_quadratic_vertex", "10_enzyme_activation"],
+            output_dir=tmp_path,
+            enable_tts=True,
+            orchestrator_factory=lambda **kw: _FakeOrchestrator(Path(str(kw["videos_dir"]))),
+        )
+
+    assert seen_runs == [
+        ("bench_02_quadratic_vertex", "math", "10"),
+        ("bench_10_enzyme_activation", "biology", "11"),
+    ]
+    assert report["engine"] == "agent"
+    assert report["topics_requested"] == ["02_quadratic_vertex", "10_enzyme_activation"]
+    assert report["topics_total"] == 2
+    assert report["topics_completed"] == 2
+    assert report["prism_total"] == 14
+    assert report["prism_counts"] == {
+        "overlap": 2,
+        "out_of_bounds": 2,
+        "leakage": 2,
+        "occlusion": 4,
+        "shape_overlap": 4,
+    }
+    assert (tmp_path / "02_quadratic_vertex.mp4").exists()
+    assert (tmp_path / "10_enzyme_activation.mp4").exists()
+    assert not (tmp_path / "06_hookes_law.mp4").exists()
+    assert report["results"][0]["media_probe"]["has_video"] is True
+    assert report["results"][0]["media_probe"]["has_audio"] is True
+
+    agg = report["agent_telemetry_summary"]
+    assert agg["mean_kv_cache_hit_ratio"] == 0.6
+    assert agg["total_compactions"] == 4
+    assert agg["total_rag_queries"] == 4
+    assert agg["rag_filter_tiers"] == ["subject_grade", "subject_only"]
+    assert agg["total_episode_recalls"] == 2
+    assert agg["total_reflexions"] == 2
+    assert agg["total_tool_calls"] == 24
+    assert agg["max_beat_sync_freeze_s"] == 0.35
+
+    report_json = tmp_path / "paired_eval_agent_report.json"
+    assert report_json.exists()
+    persisted = json.loads(report_json.read_text(encoding="utf-8"))
+    assert persisted["topics_requested"] == ["02_quadratic_vertex", "10_enzyme_activation"]
+    for item in persisted["results"]:
+        for key in (
+            "kv_cache_hit_ratio",
+            "compaction_count",
+            "rag_queries_count",
+            "rag_filter_tiers",
+            "episode_recalls",
+            "reflexion_count",
+            "tool_calls_total",
+        ):
+            assert key in item["agent_telemetry"]
+
+
+def test_main_agent_mode_preserves_workflow_reports_and_curated_markdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("benchmark.OUTPUT_DIR", tmp_path)
+    md_path = tmp_path / "BENCHMARK_REPORT.md"
+    md_path.write_text("# Curated Report\n", encoding="utf-8")
+    monkeypatch.setattr("benchmark.REPORT_MD_PATH", md_path)
+
+    existing_workflow_teb = tmp_path / "teb_report.json"
+    existing_workflow_teb.write_text('{"engine": "workflow"}', encoding="utf-8")
+
+    with (
+        patch("benchmark.fetch_teb_theorems", return_value=[{"uid": "t1", "theorem": "T1", "subject": "math"}]),
+        patch("benchmark.run_teb", return_value={"engine": "agent", "count": 1}) as mock_teb,
+    ):
+        benchmark_main(["--suite", "teb", "--engine", "agent", "--no-write-markdown"])
+
+    assert mock_teb.call_args.kwargs["engine"] == "agent"
+    assert json.loads(existing_workflow_teb.read_text(encoding="utf-8")) == {"engine": "workflow"}
+    assert json.loads((tmp_path / "teb_agent_report.json").read_text(encoding="utf-8"))["engine"] == "agent"
+    assert md_path.read_text(encoding="utf-8") == "# Curated Report\n"
+
+    with patch(
+        "benchmark.run_paired_eval",
+        return_value={"engine": "agent", "topics_completed": 1, "topics_total": 1, "prism_total": 0},
+    ) as mock_paired:
+        benchmark_main(["--suite", "paired_eval", "--engine", "agent", "--topics", "02_quadratic_vertex"])
+
+    assert mock_paired.call_args.kwargs["topics"] == ["02_quadratic_vertex"]
+    assert md_path.read_text(encoding="utf-8") == "# Curated Report\n"
+
+
+def test_write_benchmark_markdown_handles_harness2_manibench_without_provider_key(
+    tmp_path: Path,
+) -> None:
+    out_md = tmp_path / "HARNESS2_REPORT.md"
+    harness2_mani = {
+        "evaluated_source": "output/videos (10 Harness 2.0 videos: 2 anchors + 8 edge cases)",
+        "count": 1,
+        "scenes_total": 4,
+        "scenes_passed": 4,
+        "scene_pass_at_1_rate": 0.5,
+        "video_exec_success_rate": 1.0,
+        "avg_alignment_score": 2.88,
+        "prism_totals": {
+            "overlap": 3,
+            "out_of_bounds": 4,
+            "leakage": 11,
+            "occlusion": 0,
+            "shape_overlap": 88,
+        },
+        "results": [
+            {
+                "id": "04dbae839953",
+                "kind": "anchor",
+                "title": "Solve a system of two linear equations",
+                "success": True,
+                "scenes_total": 4,
+                "scenes_pass_at_1": 2,
+                "prism_counts": {
+                    "overlap": 0,
+                    "out_of_bounds": 0,
+                    "leakage": 0,
+                    "occlusion": 0,
+                    "shape_overlap": 7,
+                },
+                "layout_issues_count": 7,
+                "alignment": {"alignment_score": 2.4},
+            }
+        ],
+    }
+
+    text = write_benchmark_markdown(harness2_mani, None, report_path=out_md).read_text(encoding="utf-8")
+    assert "Evaluated Source:" in text
+    assert "Harness 2.0 videos" in text
+    assert "04dbae839953" in text
+    assert "2/4" in text
+    assert "0/0/0/0/7" in text
+    assert "Shape-Overlap=`88`" in text

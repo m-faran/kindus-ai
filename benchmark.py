@@ -7,15 +7,19 @@ import json
 import logging
 import os
 import re
+import shutil
+import statistics
 import time
 import urllib.request
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from dotenv import load_dotenv
 
 import db
+import video_stitcher
 from agent import (
     ManimAgent,
     format_curriculum_context,
@@ -36,6 +40,19 @@ from judge import (
 from lesson_runner import execute_lesson_scenes
 from renderer import render_with_self_healing
 from templates.layout_skeletons import format_skeleton_context
+
+if TYPE_CHECKING:
+    from kindus_agent.orchestrator import OrchestratorResult
+
+EngineMode = Literal["workflow", "agent"]
+
+_PRISM_KEYS: tuple[str, ...] = (
+    "overlap",
+    "out_of_bounds",
+    "leakage",
+    "occlusion",
+    "shape_overlap",
+)
 
 MANIBENCH_PILOT_URL = (
     "https://raw.githubusercontent.com/nabin2004/ManiBench/main/ManiBench_Pilot_Dataset.json"
@@ -345,6 +362,33 @@ RAG_ABLATION_TOPICS: list[dict[str, Any]] = [
     },
 ]
 
+PAIRED_EVAL_TOPICS: list[dict[str, str]] = [
+    {
+        "slug": "02_quadratic_vertex",
+        "topic": "How do you find the vertex and axis of symmetry of a quadratic function f(x) = ax^2 + bx + c?",
+        "subject": "math",
+        "grade": "10",
+    },
+    {
+        "slug": "06_hookes_law",
+        "topic": "How does Hooke's law F = -kx describe the restoring force and elastic potential energy of a spring?",
+        "subject": "physics",
+        "grade": "12",
+    },
+    {
+        "slug": "07_boyles_law",
+        "topic": "Explain Boyle's Law P1V1 = P2V2: inverse relationship between gas pressure and volume at constant temperature",
+        "subject": "chemistry",
+        "grade": "10",
+    },
+    {
+        "slug": "10_enzyme_activation",
+        "topic": "How do enzymes lower the activation energy of a chemical reaction without changing the overall free energy change?",
+        "subject": "biology",
+        "grade": "11",
+    },
+]
+
 
 def run_manibench(
     problems: list[dict[str, Any]],
@@ -458,23 +502,195 @@ def run_manibench(
     return summary
 
 
-def _render_lesson_video(
+def _empty_prism_counts() -> dict[str, int]:
+    return {key: 0 for key in _PRISM_KEYS}
+
+
+def _empty_agent_telemetry() -> dict[str, Any]:
+    return {
+        "kv_cache_hit_ratio": 0.0,
+        "compaction_count": 0,
+        "rag_queries_count": 0,
+        "rag_filter_tiers": [],
+        "episode_recalls": 0,
+        "reflexion_count": 0,
+        "tool_calls_total": 0,
+        "models_used": [],
+        "beat_sync_max_freeze_s": None,
+    }
+
+
+def _extract_agent_telemetry(orch_result: OrchestratorResult) -> dict[str, Any]:
+    """Extract normalized agent telemetry from an OrchestratorResult."""
+    response = orch_result.response
+    telemetry = response.telemetry or {}
+    trace = orch_result.trace or {}
+    scenes = response.scenes or []
+
+    kv_cache_hit_ratio = float(
+        telemetry.get("kv_cache_hit_ratio", trace.get("kv_cache_hit_ratio", 0.0)) or 0.0
+    )
+    orch_compactions = int(
+        telemetry.get("orchestrator_compactions", trace.get("orchestrator_compactions", 0)) or 0
+    )
+    scene_compactions = sum(int(getattr(scene, "compactions_used", 0) or 0) for scene in scenes)
+    rag_queries_count = int(
+        telemetry.get("rag_queries_count", trace.get("rag_queries_count", 0)) or 0
+    )
+    raw_tiers = telemetry.get("rag_filter_tiers", trace.get("rag_filter_tiers", [])) or []
+    rag_filter_tiers = [str(tier) for tier in raw_tiers]
+    episode_recalls = int(
+        telemetry.get("episode_recalls", trace.get("episode_recalls", 0)) or 0
+    )
+    reflexion_count = sum(len(getattr(scene, "reflexions", []) or []) for scene in scenes)
+
+    orch_tool_calls = int(
+        telemetry.get("tool_calls_total", trace.get("tool_calls_total", 0)) or 0
+    )
+    worker_traces = trace.get("worker_traces") or []
+    worker_tool_calls = sum(
+        int(wt.get("tool_calls_total", 0) or 0)
+        for wt in worker_traces
+        if isinstance(wt, dict)
+    )
+
+    models_used: list[str] = []
+    for raw_model in telemetry.get("models_used", trace.get("models_used", [])) or []:
+        if raw_model and str(raw_model) not in models_used:
+            models_used.append(str(raw_model))
+    for wt in worker_traces:
+        if isinstance(wt, dict):
+            for raw_model in wt.get("models_used") or []:
+                if raw_model and str(raw_model) not in models_used:
+                    models_used.append(str(raw_model))
+
+    freeze_values: list[float] = []
+    for scene in scenes:
+        metrics = getattr(scene, "beat_sync_metrics", None)
+        if isinstance(metrics, dict) and metrics.get("tpad_freeze_s") is not None:
+            freeze_values.append(float(metrics["tpad_freeze_s"]))
+    beat_sync_max_freeze_s = round(max(freeze_values), 3) if freeze_values else None
+
+    return {
+        "kv_cache_hit_ratio": round(kv_cache_hit_ratio, 4),
+        "compaction_count": orch_compactions + scene_compactions,
+        "rag_queries_count": rag_queries_count,
+        "rag_filter_tiers": rag_filter_tiers,
+        "episode_recalls": episode_recalls,
+        "reflexion_count": reflexion_count,
+        "tool_calls_total": orch_tool_calls + worker_tool_calls,
+        "models_used": models_used,
+        "beat_sync_max_freeze_s": beat_sync_max_freeze_s,
+    }
+
+
+def _summarize_agent_result(
+    orch_result: OrchestratorResult,
+    mp4_path: Path | None,
+    wall_seconds: float,
+) -> dict[str, Any]:
+    """Convert an OrchestratorResult into the canonical benchmark video result dict."""
+    response = orch_result.response
+    scenes = response.scenes or []
+    scenes_total = len(scenes)
+    scenes_passed = sum(1 for scene in scenes if scene.status == "completed")
+    scene_durations = [
+        round(float(scene.duration_seconds), 3)
+        for scene in scenes
+        if scene.duration_seconds is not None
+    ]
+    video_duration_seconds = round(sum(scene_durations), 3)
+    prism_counts = {
+        key: sum(int((scene.prism_counts or {}).get(key, 0) or 0) for scene in scenes)
+        for key in _PRISM_KEYS
+    }
+    all_scenes_ok = (scenes_passed == scenes_total) if scenes_total > 0 else True
+    success = response.status == "completed" and mp4_path is not None and all_scenes_ok
+    partial_success = not success and scenes_passed > 0
+
+    result: dict[str, Any] = {
+        "success": success,
+        "partial_success": partial_success,
+        "mp4_path": str(mp4_path) if mp4_path is not None else None,
+        "video_duration_seconds": video_duration_seconds,
+        "scene_durations": scene_durations,
+        "scenes_total": scenes_total,
+        "scenes_passed": scenes_passed,
+        "used_fallback_scenes": 0,
+        "duration_seconds": round(float(wall_seconds), 2),
+        "prism_counts": prism_counts,
+        "engine": "agent",
+        "agent_telemetry": _extract_agent_telemetry(orch_result),
+    }
+    if response.error:
+        result["error"] = response.error
+    return result
+
+
+def _aggregate_agent_telemetry(items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-run agent telemetry dicts into a single summary dict."""
+    valid = [item for item in items if isinstance(item, dict)]
+    if not valid:
+        return {
+            "mean_kv_cache_hit_ratio": 0.0,
+            "total_compactions": 0,
+            "total_rag_queries": 0,
+            "rag_filter_tiers": [],
+            "total_episode_recalls": 0,
+            "total_reflexions": 0,
+            "total_tool_calls": 0,
+            "max_beat_sync_freeze_s": None,
+        }
+
+    tiers: list[str] = []
+    freeze_vals: list[float] = []
+    for item in valid:
+        for tier in item.get("rag_filter_tiers") or []:
+            tier_str = str(tier)
+            if tier_str not in tiers:
+                tiers.append(tier_str)
+        freeze = item.get("beat_sync_max_freeze_s")
+        if freeze is not None:
+            freeze_vals.append(float(freeze))
+
+    return {
+        "mean_kv_cache_hit_ratio": round(
+            sum(float(item.get("kv_cache_hit_ratio", 0.0) or 0.0) for item in valid) / len(valid),
+            4,
+        ),
+        "total_compactions": sum(int(item.get("compaction_count", 0) or 0) for item in valid),
+        "total_rag_queries": sum(int(item.get("rag_queries_count", 0) or 0) for item in valid),
+        "rag_filter_tiers": tiers,
+        "total_episode_recalls": sum(int(item.get("episode_recalls", 0) or 0) for item in valid),
+        "total_reflexions": sum(int(item.get("reflexion_count", 0) or 0) for item in valid),
+        "total_tool_calls": sum(int(item.get("tool_calls_total", 0) or 0) for item in valid),
+        "max_beat_sync_freeze_s": round(max(freeze_vals), 3) if freeze_vals else None,
+    }
+
+
+def _render_workflow_lesson_video(
     *,
     uid: str,
     topic_prompt: str,
     subject: str,
     grade: str | None,
-    planner: ManimAgent,
-    coder: ManimAgent,
+    planner: ManimAgent | None,
+    coder: ManimAgent | None,
     out_dir: Path,
     curriculum_ctx: str | None,
     template_ctx: str | None = None,
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    provider: str = "gemini",
+    planner_model: str | None = None,
+    coder_model: str | None = None,
+    orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run Stage A + shared lesson_runner + PRISM/Visual QA + FFmpeg stitch for one multi-scene lesson."""
-    del template_ctx, use_rag
+    del template_ctx, use_rag, provider, planner_model, coder_model, orchestrator_factory
+    if planner is None or coder is None:
+        raise ValueError("workflow engine requires planner and coder agents.")
     lesson_dir = out_dir / uid
     lesson_dir.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
@@ -496,13 +712,7 @@ def _render_lesson_video(
             "scenes_passed": 0,
             "used_fallback_scenes": 0,
             "duration_seconds": round(time.monotonic() - start, 2),
-            "prism_counts": {
-                "overlap": 0,
-                "out_of_bounds": 0,
-                "leakage": 0,
-                "occlusion": 0,
-                "shape_overlap": 0,
-            },
+            "prism_counts": _empty_prism_counts(),
             "error": f"Stage A planning failed: {exc}",
         }
 
@@ -532,6 +742,172 @@ def _render_lesson_video(
     }
 
 
+def _render_agent_lesson_video(
+    *,
+    uid: str,
+    topic_prompt: str,
+    subject: str,
+    grade: str | None,
+    planner: ManimAgent | None = None,
+    coder: ManimAgent | None = None,
+    out_dir: Path,
+    curriculum_ctx: str | None = None,
+    template_ctx: str | None = None,
+    use_rag: bool = True,
+    max_attempts: int = 3,
+    enable_tts: bool = True,
+    provider: str = "gemini",
+    planner_model: str | None = None,
+    coder_model: str | None = None,
+    orchestrator_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run the autonomous LessonOrchestrator for one multi-scene lesson."""
+    del planner, coder, curriculum_ctx, template_ctx, max_attempts
+    out_dir.mkdir(parents=True, exist_ok=True)
+    runs_base_dir = out_dir / f"{uid}_runs"
+    start = time.monotonic()
+
+    try:
+        if orchestrator_factory is not None:
+            orchestrator = orchestrator_factory(
+                runs_base_dir=runs_base_dir,
+                videos_dir=out_dir,
+                enable_tts=enable_tts,
+                enable_vqa=False,
+                use_rag=use_rag,
+                provider=provider,
+                planner_model=planner_model,
+                coder_model=coder_model,
+            )
+        else:
+            from kindus_agent.llm_client import AgentLLMClient
+            from kindus_agent.memory.episodic import EpisodicMemory
+            from kindus_agent.memory.semantic import SemanticMemory
+            from kindus_agent.orchestrator import LessonOrchestrator
+
+            cfg = resolve_llm_config(
+                provider=provider,
+                model=coder_model or os.getenv("CODER_MODEL") or None,
+            )
+            if planner_model:
+                cfg = cfg.model_copy(update={"planner_model": planner_model})
+            llm_client = AgentLLMClient(cfg)
+
+            if use_rag:
+                semantic_memory = SemanticMemory()
+                episodic_memory: Any | None = None
+                try:
+                    ep = EpisodicMemory()
+                    ep.init_schema()
+                    episodic_memory = ep
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "EpisodicMemory unavailable for agent benchmark run %s; continuing without it: %s",
+                        uid,
+                        exc,
+                    )
+            else:
+                semantic_memory = SemanticMemory(
+                    embed_fn=lambda *_args, **_kwargs: [],
+                    search_fn=lambda *_args, **_kwargs: [],
+                )
+                episodic_memory = None
+
+            orchestrator = LessonOrchestrator(
+                llm_client=llm_client,
+                semantic_memory=semantic_memory,
+                episodic_memory=episodic_memory,
+                runs_base_dir=runs_base_dir,
+                videos_dir=out_dir,
+                enable_tts=enable_tts,
+                enable_vqa=False,
+            )
+
+        orch_result = orchestrator.run(
+            topic_prompt,
+            subject=subject,
+            grade=grade,
+            run_id=f"bench_{uid}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "success": False,
+            "partial_success": False,
+            "mp4_path": None,
+            "video_duration_seconds": 0.0,
+            "scene_durations": [],
+            "scenes_total": 0,
+            "scenes_passed": 0,
+            "used_fallback_scenes": 0,
+            "duration_seconds": round(time.monotonic() - start, 2),
+            "prism_counts": _empty_prism_counts(),
+            "engine": "agent",
+            "agent_telemetry": _empty_agent_telemetry(),
+            "error": f"Agent orchestrator failed: {exc}",
+        }
+
+    final_mp4: Path | None = None
+    if orch_result.video_path:
+        src_mp4 = Path(orch_result.video_path)
+        if src_mp4.exists() and src_mp4.is_file():
+            dest_mp4 = out_dir / f"{uid}_final.mp4"
+            if src_mp4.resolve() != dest_mp4.resolve():
+                shutil.copy2(src_mp4, dest_mp4)
+            final_mp4 = dest_mp4
+
+    return _summarize_agent_result(orch_result, final_mp4, time.monotonic() - start)
+
+
+_ENGINE_RUNNERS: dict[EngineMode, Callable[..., dict[str, Any]]] = {
+    "workflow": _render_workflow_lesson_video,
+    "agent": _render_agent_lesson_video,
+}
+
+
+def _render_lesson_video(
+    *,
+    uid: str,
+    topic_prompt: str,
+    subject: str,
+    grade: str | None,
+    planner: ManimAgent | None = None,
+    coder: ManimAgent | None = None,
+    out_dir: Path,
+    curriculum_ctx: str | None = None,
+    template_ctx: str | None = None,
+    use_rag: bool = True,
+    max_attempts: int = 3,
+    enable_tts: bool = True,
+    engine: EngineMode = "workflow",
+    provider: str = "gemini",
+    planner_model: str | None = None,
+    coder_model: str | None = None,
+    orchestrator_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run one multi-scene lesson via the selected engine ('workflow' or 'agent')."""
+    runner = _ENGINE_RUNNERS.get(engine)
+    if runner is None:
+        raise ValueError(f"Unsupported engine {engine!r}; expected one of {tuple(_ENGINE_RUNNERS)}.")
+    return runner(
+        uid=uid,
+        topic_prompt=topic_prompt,
+        subject=subject,
+        grade=grade,
+        planner=planner,
+        coder=coder,
+        out_dir=out_dir,
+        curriculum_ctx=curriculum_ctx,
+        template_ctx=template_ctx,
+        use_rag=use_rag,
+        max_attempts=max_attempts,
+        enable_tts=enable_tts,
+        provider=provider,
+        planner_model=planner_model,
+        coder_model=coder_model,
+        orchestrator_factory=orchestrator_factory,
+    )
+
+
 def _resolve_benchmark_agents(
     provider: str,
     planner_model: str | None,
@@ -553,6 +929,74 @@ def _resolve_benchmark_agents(
     return planner_cfg, base_cfg, ManimAgent(planner_cfg), ManimAgent(base_cfg)
 
 
+def _resolve_engine_runtime(
+    *,
+    engine: EngineMode,
+    provider: str,
+    planner_model: str | None,
+    coder_model: str | None,
+    orchestrator_factory: Callable[..., Any] | None = None,
+) -> tuple[str, str, str, ManimAgent | None, ManimAgent | None]:
+    if engine not in _ENGINE_RUNNERS:
+        raise ValueError(f"Unsupported engine {engine!r}; expected one of {tuple(_ENGINE_RUNNERS)}.")
+    if engine == "workflow":
+        planner_cfg, coder_cfg, planner, coder = _resolve_benchmark_agents(
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+        )
+        return (
+            planner_cfg.provider,
+            planner_cfg.planner_model or planner_cfg.model,
+            coder_cfg.model,
+            planner,
+            coder,
+        )
+    if orchestrator_factory is not None:
+        return (
+            provider,
+            planner_model or os.getenv("PLANNER_MODEL") or "agent",
+            coder_model or os.getenv("CODER_MODEL") or "agent",
+            None,
+            None,
+        )
+    cfg = resolve_llm_config(
+        provider=provider,
+        model=coder_model or os.getenv("CODER_MODEL") or None,
+    )
+    resolved_planner = planner_model or os.getenv("PLANNER_MODEL") or cfg.planner_model or cfg.model
+    return cfg.provider, resolved_planner, cfg.model, None, None
+
+
+def _probe_media_safe(mp4_path: Path) -> dict[str, Any] | None:
+    try:
+        streams = video_stitcher.probe_media_streams(mp4_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to probe media streams for %s: %s", mp4_path, exc)
+        return None
+    video = streams.get("video") or {}
+    audio = streams.get("audio") or {}
+    return {
+        "has_video": bool(video),
+        "has_audio": bool(audio),
+        "video_codec": video.get("codec_name"),
+        "width": video.get("width"),
+        "height": video.get("height"),
+        "pix_fmt": video.get("pix_fmt"),
+        "video_duration_seconds": (
+            round(float(video["duration"]), 3) if video.get("duration") is not None else None
+        ),
+        "audio_codec": audio.get("codec_name"),
+        "audio_sample_rate": (
+            int(audio["sample_rate"]) if audio.get("sample_rate") is not None else None
+        ),
+        "audio_channels": audio.get("channels"),
+        "audio_duration_seconds": (
+            round(float(audio["duration"]), 3) if audio.get("duration") is not None else None
+        ),
+    }
+
+
 def run_teb(
     theorems: list[dict[str, Any]],
     provider: str = "gemini",
@@ -561,16 +1005,22 @@ def run_teb(
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    engine: EngineMode = "workflow",
+    orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run full Stage A + Stage B + FFmpeg stitch TEB & EduVisBench pipeline."""
-    planner_cfg, coder_cfg, planner, coder = _resolve_benchmark_agents(
-        provider=provider,
-        planner_model=planner_model,
-        coder_model=coder_model,
+    resolved_provider, resolved_planner_model, resolved_coder_model, planner, coder = (
+        _resolve_engine_runtime(
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
+        )
     )
     jcfg = resolve_judge_config()
 
-    out_dir = OUTPUT_DIR / "teb"
+    out_dir = OUTPUT_DIR / ("teb_agent" if engine == "agent" else "teb")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
@@ -581,9 +1031,12 @@ def run_teb(
         description = str(item.get("description", ""))
         difficulty = str(item.get("difficulty", "unknown"))
 
-        curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
-            theorem, subject=subject, use_rag=use_rag
-        )
+        if engine == "workflow":
+            curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
+                theorem, subject=subject, use_rag=use_rag
+            )
+        else:
+            curriculum_ctx, retrieved_chunks = None, []
 
         render_info = _render_lesson_video(
             uid=uid,
@@ -598,6 +1051,11 @@ def run_teb(
             use_rag=use_rag,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
         )
 
         judge_failed = False
@@ -634,14 +1092,15 @@ def run_teb(
         r["scores"] for r in results if r["success"] and not r.get("judge_failed")
     ]
     sn = max(len(passed_scores), 1)
-    summary = {
+    summary: dict[str, Any] = {
+        "engine": engine,
         "count": len(results),
         "judged_count": len(passed_scores),
         "render_errors": sum(1 for r in results if not r["success"]),
         "judge_errors": sum(1 for r in results if r["success"] and r.get("judge_failed")),
-        "provider": planner_cfg.provider,
-        "planner_model": planner_cfg.planner_model or planner_cfg.model,
-        "coder_model": coder_cfg.model,
+        "provider": resolved_provider,
+        "planner_model": resolved_planner_model,
+        "coder_model": resolved_coder_model,
         "judge_model": jcfg["model"],
         "cross_family_judge": jcfg["cross_family"],
         "enable_tts": enable_tts,
@@ -661,14 +1120,15 @@ def run_teb(
             )
         },
         "prism_totals": {
-            "overlap": sum(r["prism_counts"]["overlap"] for r in results),
-            "out_of_bounds": sum(r["prism_counts"]["out_of_bounds"] for r in results),
-            "leakage": sum(r["prism_counts"]["leakage"] for r in results),
-            "occlusion": sum(r["prism_counts"].get("occlusion", 0) for r in results),
-            "shape_overlap": sum(r["prism_counts"].get("shape_overlap", 0) for r in results),
+            key: sum(int((r.get("prism_counts") or {}).get(key, 0) or 0) for r in results)
+            for key in _PRISM_KEYS
         },
         "results": results,
     }
+    if engine == "agent":
+        summary["agent_telemetry"] = _aggregate_agent_telemetry(
+            [r["agent_telemetry"] for r in results if isinstance(r.get("agent_telemetry"), dict)]
+        )
     return summary
 
 
@@ -798,11 +1258,16 @@ def _evaluate_ablation_arm(
     topic_cfg: dict[str, Any],
     use_rag: bool,
     reference_excerpt: str,
-    planner: ManimAgent,
-    coder: ManimAgent,
+    planner: ManimAgent | None,
+    coder: ManimAgent | None,
     out_dir: Path,
     max_attempts: int,
     enable_tts: bool,
+    engine: EngineMode = "workflow",
+    provider: str = "gemini",
+    planner_model: str | None = None,
+    coder_model: str | None = None,
+    orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     topic = str(topic_cfg["topic"])
     subject = str(topic_cfg["subject"])
@@ -810,12 +1275,16 @@ def _evaluate_ablation_arm(
     description = str(topic_cfg["description"])
     expected_concepts = [str(x) for x in topic_cfg["expected_concepts"]]
 
-    curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
-        topic,
-        subject=subject,
-        grade=grade,
-        use_rag=use_rag,
-    )
+    if engine == "workflow":
+        curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
+            topic,
+            subject=subject,
+            grade=grade,
+            use_rag=use_rag,
+        )
+    else:
+        curriculum_ctx, retrieved_chunks = None, []
+
     arm_uid = f"{uid}_{'rag_on' if use_rag else 'rag_off'}"
     render_info = _render_lesson_video(
         uid=arm_uid,
@@ -830,6 +1299,11 @@ def _evaluate_ablation_arm(
         use_rag=use_rag,
         max_attempts=max_attempts,
         enable_tts=enable_tts,
+        engine=engine,
+        provider=provider,
+        planner_model=planner_model,
+        coder_model=coder_model,
+        orchestrator_factory=orchestrator_factory,
     )
 
     curr_judge_failed = False
@@ -904,17 +1378,23 @@ def run_rag_ablation(
     limit: int = 3,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    engine: EngineMode = "workflow",
+    orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Compare Grade 9-12 curriculum lessons rendered with RAG-ON vs RAG-OFF."""
     selected = (topics or RAG_ABLATION_TOPICS)[:limit]
-    planner_cfg, coder_cfg, planner, coder = _resolve_benchmark_agents(
-        provider=provider,
-        planner_model=planner_model,
-        coder_model=coder_model,
+    resolved_provider, resolved_planner_model, resolved_coder_model, planner, coder = (
+        _resolve_engine_runtime(
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
+        )
     )
     jcfg = resolve_judge_config()
 
-    out_dir = OUTPUT_DIR / "ablation"
+    out_dir = OUTPUT_DIR / ("ablation_agent" if engine == "agent" else "ablation")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pairs: list[dict[str, Any]] = []
@@ -938,6 +1418,11 @@ def run_rag_ablation(
             out_dir=out_dir,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
         )
         rag_off = _evaluate_ablation_arm(
             uid=uid,
@@ -949,6 +1434,11 @@ def run_rag_ablation(
             out_dir=out_dir,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
         )
 
         delta = {
@@ -1041,7 +1531,8 @@ def run_rag_ablation(
             / vpn_t,
             2,
         )
-    return {
+    summary: dict[str, Any] = {
+        "engine": engine,
         "count": len(pairs),
         "valid_pairs": len(valid_curr_pairs),
         "render_errors_on": sum(1 for p in pairs if not p["rag_on"].get("success")),
@@ -1058,9 +1549,9 @@ def run_rag_ablation(
             if p["rag_off"].get("success")
             and (p["rag_off"].get("curr_judge_failed") or p["rag_off"].get("teb_judge_failed"))
         ),
-        "provider": planner_cfg.provider,
-        "planner_model": planner_cfg.planner_model or planner_cfg.model,
-        "coder_model": coder_cfg.model,
+        "provider": resolved_provider,
+        "planner_model": resolved_planner_model,
+        "coder_model": resolved_coder_model,
         "judge_model": jcfg["model"],
         "cross_family_judge": jcfg["cross_family"],
         "enable_tts": enable_tts,
@@ -1069,6 +1560,173 @@ def run_rag_ablation(
         "avg_delta": paired_delta,
         "results": pairs,
     }
+    if engine == "agent":
+        summary["agent_telemetry"] = {
+            "rag_on": _aggregate_agent_telemetry(
+                [
+                    p["rag_on"]["agent_telemetry"]
+                    for p in pairs
+                    if isinstance(p["rag_on"].get("agent_telemetry"), dict)
+                ]
+            ),
+            "rag_off": _aggregate_agent_telemetry(
+                [
+                    p["rag_off"]["agent_telemetry"]
+                    for p in pairs
+                    if isinstance(p["rag_off"].get("agent_telemetry"), dict)
+                ]
+            ),
+        }
+    return summary
+
+
+def run_paired_eval(
+    *,
+    engine: EngineMode = "agent",
+    topics: list[str] | None = None,
+    output_dir: Path | None = None,
+    provider: str = "gemini",
+    planner_model: str | None = None,
+    coder_model: str | None = None,
+    use_rag: bool = True,
+    enable_tts: bool = True,
+    max_attempts: int = 3,
+    orchestrator_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run paired workflow-vs-agent evaluation across the curated 4-topic OpenStax set."""
+    by_slug = {item["slug"]: item for item in PAIRED_EVAL_TOPICS}
+    if topics is not None:
+        cleaned = [slug.strip() for slug in topics if slug.strip()]
+        if not cleaned:
+            raise ValueError("topics must contain at least one topic slug.")
+        unknown = [slug for slug in cleaned if slug not in by_slug]
+        if unknown:
+            raise ValueError(
+                f"Unknown paired_eval topic slug(s): {unknown}. Valid slugs: {list(by_slug)}"
+            )
+        requested_slugs = list(dict.fromkeys(cleaned))
+        selected_topics = [by_slug[slug] for slug in requested_slugs]
+    else:
+        selected_topics = list(PAIRED_EVAL_TOPICS)
+        requested_slugs = [item["slug"] for item in selected_topics]
+
+    resolved_provider, resolved_planner_model, resolved_coder_model, planner, coder = (
+        _resolve_engine_runtime(
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
+        )
+    )
+
+    out_dir = Path(output_dir) if output_dir is not None else (OUTPUT_DIR / f"paired_eval_{engine}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[dict[str, Any]] = []
+    for item in selected_topics:
+        slug = item["slug"]
+        topic = item["topic"]
+        subject = item["subject"]
+        grade = item["grade"]
+
+        if engine == "workflow":
+            curriculum_ctx, retrieved_chunks = _retrieve_curriculum_safe(
+                topic,
+                subject=subject,
+                grade=grade,
+                use_rag=use_rag,
+            )
+        else:
+            curriculum_ctx, retrieved_chunks = None, []
+
+        render_info = _render_lesson_video(
+            uid=slug,
+            topic_prompt=topic,
+            subject=subject,
+            grade=grade,
+            planner=planner,
+            coder=coder,
+            out_dir=out_dir,
+            curriculum_ctx=curriculum_ctx,
+            template_ctx=None,
+            use_rag=use_rag,
+            max_attempts=max_attempts,
+            enable_tts=enable_tts,
+            engine=engine,
+            provider=provider,
+            planner_model=planner_model,
+            coder_model=coder_model,
+            orchestrator_factory=orchestrator_factory,
+        )
+
+        slug_mp4: Path | None = None
+        raw_mp4 = render_info.get("mp4_path")
+        if raw_mp4:
+            src_mp4 = Path(str(raw_mp4))
+            if src_mp4.exists() and src_mp4.is_file():
+                dest_mp4 = out_dir / f"{slug}.mp4"
+                if src_mp4.resolve() != dest_mp4.resolve():
+                    shutil.copy2(src_mp4, dest_mp4)
+                slug_mp4 = dest_mp4
+
+        media_probe = _probe_media_safe(slug_mp4) if slug_mp4 is not None else None
+        entry: dict[str, Any] = {
+            "slug": slug,
+            "topic": topic,
+            "subject": subject,
+            "grade": grade,
+            "engine": engine,
+            "retrieved_chunks": retrieved_chunks,
+            **render_info,
+            "slug_mp4_path": str(slug_mp4) if slug_mp4 is not None else None,
+            "media_probe": media_probe,
+        }
+        if slug_mp4 is not None:
+            entry["mp4_path"] = str(slug_mp4)
+        if (
+            media_probe is not None
+            and media_probe.get("video_duration_seconds") is not None
+            and not entry.get("video_duration_seconds")
+        ):
+            entry["video_duration_seconds"] = media_probe["video_duration_seconds"]
+        results.append(entry)
+
+    prism_counts = {
+        key: sum(int((r.get("prism_counts") or {}).get(key, 0) or 0) for r in results)
+        for key in _PRISM_KEYS
+    }
+    wall_times = [float(r.get("duration_seconds", 0.0) or 0.0) for r in results]
+    agent_telemetry_summary = (
+        _aggregate_agent_telemetry(
+            [r["agent_telemetry"] for r in results if isinstance(r.get("agent_telemetry"), dict)]
+        )
+        if engine == "agent"
+        else None
+    )
+
+    summary: dict[str, Any] = {
+        "engine": engine,
+        "provider": resolved_provider,
+        "planner_model": resolved_planner_model,
+        "coder_model": resolved_coder_model,
+        "use_rag": use_rag,
+        "enable_tts": enable_tts,
+        "topics_requested": requested_slugs,
+        "topics_total": len(results),
+        "topics_completed": sum(1 for r in results if r.get("success")),
+        "prism_total": sum(prism_counts.values()),
+        "prism_counts": prism_counts,
+        "median_wall_seconds": round(float(statistics.median(wall_times)), 2) if wall_times else 0.0,
+        "wall_seconds_range": (
+            [round(min(wall_times), 2), round(max(wall_times), 2)] if wall_times else [0.0, 0.0]
+        ),
+        "agent_telemetry_summary": agent_telemetry_summary,
+        "results": results,
+    }
+    report_path = out_dir / f"paired_eval_{engine}_report.json"
+    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
 def write_benchmark_markdown(
@@ -1091,19 +1749,49 @@ def write_benchmark_markdown(
     ]
 
     if manibench_summary is not None:
-        pt = manibench_summary["prism_totals"]
+        pt = manibench_summary.get("prism_totals", {})
+        has_standard_source = "provider" in manibench_summary and "coder_model" in manibench_summary
+        if has_standard_source:
+            source_line = (
+                f"- **Samples:** {manibench_summary['count']} | **Provider/Model:** "
+                f"`{manibench_summary['provider']}/{manibench_summary['coder_model']}`"
+            )
+        else:
+            eval_source = manibench_summary.get("evaluated_source") or "external harness"
+            source_line = (
+                f"- **Samples:** {manibench_summary.get('count', 0)} | **Evaluated Source:** "
+                f"`{eval_source}`"
+            )
+
+        pass_at_1_rate = manibench_summary.get(
+            "pass_at_1_rate", manibench_summary.get("scene_pass_at_1_rate")
+        )
+        exec_success_rate = manibench_summary.get(
+            "exec_success_rate", manibench_summary.get("video_exec_success_rate")
+        )
         lines.extend(
             [
                 "## 1. ManiBench & PRISM Code/Layout Evaluation",
                 "",
-                f"- **Samples:** {manibench_summary['count']} | **Provider/Model:** "
-                f"`{manibench_summary['provider']}/{manibench_summary['coder_model']}`",
-                f"- **Pass@1 Executability:** {manibench_summary['pass_at_1_rate'] * 100:.1f}%",
-                f"- **Self-Healed Exec Success Rate:** {manibench_summary['exec_success_rate'] * 100:.1f}%",
+                source_line,
+            ]
+        )
+        if pass_at_1_rate is not None:
+            lines.append(f"- **Pass@1 Executability:** {pass_at_1_rate * 100:.1f}%")
+        if exec_success_rate is not None:
+            lines.append(f"- **Self-Healed Exec Success Rate:** {exec_success_rate * 100:.1f}%")
+        if "version_conflict_rate" in manibench_summary:
+            lines.append(
                 f"- **Version-Conflict Error Rate (ManimGL hallucinations):** "
-                f"{manibench_summary['version_conflict_rate'] * 100:.1f}%",
-                f"- **Average Coverage Score (0-1):** {manibench_summary['avg_coverage_score']:.2f}",
-                f"- **Average Visual Alignment Score (0-5):** {manibench_summary['avg_alignment_score']:.2f}",
+                f"{manibench_summary['version_conflict_rate'] * 100:.1f}%"
+            )
+        if "avg_coverage_score" in manibench_summary:
+            lines.append(
+                f"- **Average Coverage Score (0-1):** {manibench_summary['avg_coverage_score']:.2f}"
+            )
+        lines.extend(
+            [
+                f"- **Average Visual Alignment Score (0-5):** {manibench_summary.get('avg_alignment_score', 0.0):.2f}",
                 f"- **PRISM Violations Triggered During Render:** Overlap=`{pt.get('overlap', 0)}`, "
                 f"Out-of-Bounds=`{pt.get('out_of_bounds', 0)}`, Layout Leakage=`{pt.get('leakage', 0)}`, "
                 f"Occlusion=`{pt.get('occlusion', 0)}`, Shape-Overlap=`{pt.get('shape_overlap', 0)}`",
@@ -1112,17 +1800,44 @@ def write_benchmark_markdown(
                 "|---|---|---|---|---|---|---|---|---|---|",
             ]
         )
-        for r in manibench_summary["results"]:
-            pc = r["prism_counts"]
+        for r in manibench_summary.get("results", []):
+            pc = r.get("prism_counts", {})
             fb = " [fallback]" if r.get("used_fallback") else ""
+            difficulty = r.get("difficulty") or r.get("kind", "unknown")
+            if "pass_at_1" in r:
+                pass_at_1_cell = "Yes" if r["pass_at_1"] else "No"
+            elif "scenes_pass_at_1" in r and "scenes_total" in r:
+                pass_at_1_cell = f"{r['scenes_pass_at_1']}/{r['scenes_total']}"
+            else:
+                pass_at_1_cell = "N/A"
+            if "attempts" in r:
+                final_pass_cell = f"{'Yes' if r.get('success') else 'No'} ({r['attempts']} att){fb}"
+            else:
+                final_pass_cell = f"{'Yes' if r.get('success') else 'No'}{fb}"
+            conflicts_cell = (
+                str(len(r["version_conflicts"])) if "version_conflicts" in r else "N/A"
+            )
+            cov = r.get("coverage")
+            coverage_cell = (
+                f"{cov['coverage_score']:.2f}"
+                if isinstance(cov, dict) and "coverage_score" in cov
+                else "N/A"
+            )
+            align = r.get("alignment")
+            alignment_cell = (
+                f"{align['alignment_score']:.2f}"
+                if isinstance(align, dict) and "alignment_score" in align
+                else "N/A"
+            )
+            layout_issues = r.get("layout_issues_remaining", r.get("layout_issues_count", 0))
             lines.append(
-                f"| `{r['id']}` | {r['title']} | {r['difficulty']} | "
-                f"{'Yes' if r['pass_at_1'] else 'No'} | "
-                f"{'Yes' if r['success'] else 'No'} ({r['attempts']} att){fb} | "
-                f"{len(r['version_conflicts'])} | {r['coverage']['coverage_score']:.2f} | "
-                f"{r['alignment']['alignment_score']:.2f} | "
+                f"| `{r['id']}` | {r['title']} | {difficulty} | "
+                f"{pass_at_1_cell} | "
+                f"{final_pass_cell} | "
+                f"{conflicts_cell} | {coverage_cell} | "
+                f"{alignment_cell} | "
                 f"{pc.get('overlap', 0)}/{pc.get('out_of_bounds', 0)}/{pc.get('leakage', 0)}/{pc.get('occlusion', 0)}/{pc.get('shape_overlap', 0)} | "
-                f"{r['layout_issues_remaining']} |"
+                f"{layout_issues} |"
             )
         lines.append("")
 
@@ -1261,14 +1976,35 @@ def _load_cached_report(filename: str) -> dict[str, Any] | None:
     return None
 
 
-def main() -> None:
-    load_dotenv()
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Kindus STEM animation benchmarks.")
     parser.add_argument(
         "--suite",
-        choices=("manibench", "teb", "rag_retrieval", "rag_ablation", "all"),
+        choices=("manibench", "teb", "rag_retrieval", "rag_ablation", "paired_eval", "all"),
         default="all",
         help="Which benchmark suite to execute.",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=("workflow", "agent"),
+        default="workflow",
+        help="Execution engine for lesson generation ('workflow' or 'agent').",
+    )
+    parser.add_argument(
+        "--topics",
+        default=None,
+        help="Comma-separated paired_eval topic slugs (optional).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional output directory override for paired_eval.",
+    )
+    parser.add_argument(
+        "--write-markdown",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Write BENCHMARK_REPORT.md (defaults to False for paired_eval, True otherwise).",
     )
     parser.add_argument("--provider", default="gemini", help="LLM provider ('gemini' or 'groq').")
     parser.add_argument("--planner-model", default=None, help="Override Stage A planner model.")
@@ -1279,13 +2015,42 @@ def main() -> None:
     parser.add_argument("--use-rag", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--tts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-attempts", type=int, default=3)
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    load_dotenv()
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     manibench_summary: dict[str, Any] | None = None
     teb_summary: dict[str, Any] | None = None
     rag_retrieval_summary: dict[str, Any] | None = None
     rag_ablation_summary: dict[str, Any] | None = None
+
+    if args.suite == "paired_eval":
+        parsed_topics = (
+            [slug.strip() for slug in args.topics.split(",") if slug.strip()]
+            if args.topics
+            else None
+        )
+        paired_summary = run_paired_eval(
+            engine=args.engine,
+            topics=parsed_topics,
+            output_dir=Path(args.output_dir) if args.output_dir else None,
+            provider=args.provider,
+            planner_model=args.planner_model,
+            coder_model=args.coder_model,
+            use_rag=args.use_rag,
+            enable_tts=args.tts,
+            max_attempts=args.max_attempts,
+        )
+        print(
+            f"Paired eval ({paired_summary['engine']}) finished: "
+            f"{paired_summary['topics_completed']}/{paired_summary['topics_total']} completed, "
+            f"PRISM={paired_summary['prism_total']}"
+        )
 
     if args.suite in ("manibench", "all"):
         problems = fetch_manibench_problems(limit=args.manibench_limit)
@@ -1310,8 +2075,10 @@ def main() -> None:
             use_rag=args.use_rag,
             max_attempts=args.max_attempts,
             enable_tts=args.tts,
+            engine=args.engine,
         )
-        (OUTPUT_DIR / "teb_report.json").write_text(
+        teb_filename = "teb_agent_report.json" if args.engine == "agent" else "teb_report.json"
+        (OUTPUT_DIR / teb_filename).write_text(
             json.dumps(teb_summary, indent=2), encoding="utf-8"
         )
 
@@ -1329,23 +2096,33 @@ def main() -> None:
             limit=args.ablation_limit,
             max_attempts=args.max_attempts,
             enable_tts=args.tts,
+            engine=args.engine,
         )
-        (OUTPUT_DIR / "rag_ablation_report.json").write_text(
+        ablation_filename = (
+            "rag_ablation_agent_report.json"
+            if args.engine == "agent"
+            else "rag_ablation_report.json"
+        )
+        (OUTPUT_DIR / ablation_filename).write_text(
             json.dumps(rag_ablation_summary, indent=2), encoding="utf-8"
         )
 
-    manibench_summary = manibench_summary or _load_cached_report("manibench_report.json")
-    teb_summary = teb_summary or _load_cached_report("teb_report.json")
-    rag_retrieval_summary = rag_retrieval_summary or _load_cached_report("rag_retrieval_report.json")
-    rag_ablation_summary = rag_ablation_summary or _load_cached_report("rag_ablation_report.json")
-
-    md_path = write_benchmark_markdown(
-        manibench_summary,
-        teb_summary,
-        rag_retrieval_summary=rag_retrieval_summary,
-        rag_ablation_summary=rag_ablation_summary,
+    should_write_markdown = (
+        args.write_markdown if args.write_markdown is not None else args.suite != "paired_eval"
     )
-    print(f"Benchmark report written to {md_path.resolve()}")
+    if should_write_markdown:
+        manibench_summary = manibench_summary or _load_cached_report("manibench_report.json")
+        teb_summary = teb_summary or _load_cached_report("teb_report.json")
+        rag_retrieval_summary = rag_retrieval_summary or _load_cached_report("rag_retrieval_report.json")
+        rag_ablation_summary = rag_ablation_summary or _load_cached_report("rag_ablation_report.json")
+
+        md_path = write_benchmark_markdown(
+            manibench_summary,
+            teb_summary,
+            rag_retrieval_summary=rag_retrieval_summary,
+            rag_ablation_summary=rag_ablation_summary,
+        )
+        print(f"Benchmark report written to {md_path.resolve()}")
 
 
 if __name__ == "__main__":
