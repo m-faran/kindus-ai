@@ -106,8 +106,8 @@ class CompileAxesPlotArgs(BaseModel):
                     cls._clean_shaded_region_dict(r) for r in spec_copy["shaded_regions"]
                 ]
             if isinstance(spec_copy.get("equation_box"), str):
-                spec_copy["equation_box"] = manim_layout._repair_double_escaped_latex(
-                    spec_copy["equation_box"]
+                spec_copy["equation_box"] = manim_layout._unescape_card_newlines(
+                    manim_layout._repair_double_escaped_latex(spec_copy["equation_box"])
                 )
             normalized["spec"] = spec_copy
             obj = normalized
@@ -450,7 +450,7 @@ def _handle_render_scene_guarded(
         report_path,
         background_color=args.background_color,
         font_family=args.font_family,
-        scene_badge=args.scene_badge,
+        scene_badge=layout_guard.format_scene_badge(args.scene_badge),
     )
     runner_path.write_text(runner_code, encoding="utf-8")
 

@@ -284,6 +284,40 @@ def test_horizontal_constant_curve_remains_horizontal_plot() -> None:
 
 
 @pytest.mark.unit
+def test_compile_axes_plot_normalizes_bare_math_scripts_in_labels() -> None:
+    spec = AxesPlotSpec(
+        title="Spring Energy PE_s = 0.5kx^2",
+        x_range=[0, 4, 1],
+        y_range=[0, 10, 2],
+        x_label="x (m)",
+        y_label="PE_s (J)",
+        curves=[
+            PlotCurveSpec(expr="0.5*x**2", label="PE_s = 0.5kx^2 (scene_01)", color="YELLOW"),
+        ],
+        points=[
+            PlotPointSpec(x=2.0, y=2.0, label="E_A = E_a at P_1", color="ORANGE"),
+        ],
+        shaded_regions=[
+            ShadedRegionSpec(
+                curve_index=0,
+                x_min=0.0,
+                x_max=2.0,
+                color="TEAL",
+                opacity=0.25,
+                label="Work W_1 (axes_plot)",
+            )
+        ],
+        captions=["P_1 V_1 = P_2 V_2 and F_s = -kx."],
+    )
+
+    code = compile_axes_plot_scene(spec)
+    assert validate_manim_code(code).valid
+    assert "Text('PEₛ = 0.5kx² (scene_01)'" in code
+    assert "Text('Eₐ = Eₐ at P₁'" in code
+    assert "Text('Work W₁ (axes_plot)'" in code
+
+
+@pytest.mark.unit
 def test_renderer_recompiles_axes_plot_before_raw_repair(tmp_path: Path) -> None:
     repair_calls: list[int] = []
     recompile_feedbacks: list[str] = []

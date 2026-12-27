@@ -242,10 +242,7 @@ def make_card(
 
     unescaped_body = _unescape_card_newlines(body).strip()
     if unescaped_body:
-        normalized_body = "\n".join(
-            _normalize_inline_latex_to_unicode(line) if line.strip() else ""
-            for line in unescaped_body.split("\n")
-        )
+        normalized_body = _normalize_inline_latex_to_unicode(unescaped_body)
         body_mob = Text(normalized_body, font_size=18, color=WHITE, font=font)
         if body_mob.width > inner_max_w:
             body_mob.scale_to_fit_width(inner_max_w)
@@ -345,6 +342,23 @@ _SUBSCRIPT_MAP: dict[str, str] = {
     "₇": "7",
     "₈": "8",
     "₉": "9",
+    "ₐ": "a",
+    "ₑ": "e",
+    "ₕ": "h",
+    "ᵢ": "i",
+    "ⱼ": "j",
+    "ₖ": "k",
+    "ₗ": "l",
+    "ₘ": "m",
+    "ₙ": "n",
+    "ₒ": "o",
+    "ₚ": "p",
+    "ᵣ": "r",
+    "ₛ": "s",
+    "ₜ": "t",
+    "ᵤ": "u",
+    "ᵥ": "v",
+    "ₓ": "x",
 }
 
 _UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
@@ -378,13 +392,18 @@ _UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
 
 _TEX_COMMAND_RE = re.compile(r"\\([A-Za-z@]+)")
 _SUPERSCRIPT_RUN_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
-_SUBSCRIPT_RUN_RE = re.compile(r"[₀₁₂₃₄₅₆₇₈₉]+")
+_SUBSCRIPT_RUN_RE = re.compile(r"[" + "".join(_SUBSCRIPT_MAP) + r"]+")
 _SQRT_PAREN_RE = re.compile(r"√\(([^()]+)\)")
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
 _MATH_NOTATION_RE = re.compile(r"[=^_⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂₃₄₅₆₇₈₉πθωΔαβγλμστφ√]")
 _LONG_WORD_RE = re.compile(r"\b[A-Za-z]{4,}\b")
 _SUPERSCRIPT_INV: dict[str, str] = {v: k for k, v in _SUPERSCRIPT_MAP.items()}
-_SUBSCRIPT_INV: dict[str, str] = {v: k for k, v in _SUBSCRIPT_MAP.items()}
+_SUBSCRIPT_INV: dict[str, str] = {
+    **{v: k for k, v in _SUBSCRIPT_MAP.items()},
+    **{v.upper(): k for k, v in _SUBSCRIPT_MAP.items() if v.isalpha()},
+}
+_BARE_SUP_RE = re.compile(r"([A-Za-z0-9)\]])\^(-?[0-9]+|[+-])(?![A-Za-z0-9_])")
+_BARE_SUB_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{1,2})_([0-9]+|[A-Za-z])(?![A-Za-z0-9_])")
 _TEX_TO_UNICODE_MAP: dict[str, str] = {
     **{
         tex.strip()[1:]: uni
@@ -545,9 +564,32 @@ def _convert_latex_fragment(fragment: str, *, convert_scripts: bool) -> str:
     return re.sub(r"[ \t]{2,}", " ", converted)
 
 
+def _normalize_bare_math_scripts(text: str) -> str:
+    if "^" in text:
+        text = _BARE_SUP_RE.sub(
+            lambda m: m.group(1) + "".join(_SUPERSCRIPT_INV[c] for c in m.group(2))
+            if all(c in _SUPERSCRIPT_INV for c in m.group(2))
+            else m.group(0),
+            text,
+        )
+    if "_" in text:
+        text = _BARE_SUB_RE.sub(
+            lambda m: m.group(1) + "".join(_SUBSCRIPT_INV[c] for c in m.group(2))
+            if all(c in _SUBSCRIPT_INV for c in m.group(2))
+            else m.group(0),
+            text,
+        )
+    return text
+
+
 def _normalize_inline_latex_to_unicode(text: str) -> str:
+    if "\n" in text and "$$" not in text:
+        return "\n".join(
+            _normalize_inline_latex_to_unicode(line) if line.strip() else ""
+            for line in text.split("\n")
+        )
     if "$" not in text and "\\" not in text:
-        return text
+        return _normalize_bare_math_scripts(text)
 
     saw_span = False
 
@@ -560,10 +602,11 @@ def _normalize_inline_latex_to_unicode(text: str) -> str:
     normalized = _INLINE_MATH_SPAN_RE.sub(_replace_span, text)
     if not saw_span:
         if "\\" not in normalized:
-            return text
+            return _normalize_bare_math_scripts(text)
         normalized = _convert_latex_fragment(normalized, convert_scripts=True)
     elif "\\" in normalized:
         normalized = _convert_latex_fragment(normalized, convert_scripts=False)
+    normalized = _normalize_bare_math_scripts(normalized)
     return re.sub(r"[ \t]{2,}", " ", normalized).strip()
 _MATH_FUNCTION_WORDS: frozenset[str] = frozenset(
     {
@@ -654,8 +697,8 @@ def _is_latex_available() -> bool:
 
 
 def _should_render_equation_as_latex(equation: str) -> bool:
-    stripped = equation.strip()
-    if not stripped:
+    stripped = _unescape_card_newlines(equation).strip()
+    if not stripped or "\n" in stripped:
         return False
     if _LATEX_CMD_RE.search(stripped):
         return True
@@ -690,8 +733,11 @@ def make_math(
         mob = None
 
     if mob is None:
+        fallback_text = _normalize_inline_latex_to_unicode(
+            _unescape_card_newlines(_repair_double_escaped_latex(expression))
+        )
         mob = Text(
-            expression,
+            fallback_text,
             font_size=max(16, int(round(font_size * 0.68))),
             color=col,
             font=font,
@@ -713,6 +759,7 @@ def make_equation_box(
     font: str = DEFAULT_FONT,
 ) -> VGroup:
     """Create a fitted math or Unicode equation centered inside a rounded highlight box."""
+    equation = _unescape_card_newlines(_repair_double_escaped_latex(equation))
     col = resolve_color(color)
     inner_max_w = max_width - 0.85
     if _should_render_equation_as_latex(equation):
@@ -724,7 +771,12 @@ def make_equation_box(
             font=font,
         )
     else:
-        eq = Text(equation, font_size=font_size, color=col, font=font)
+        eq = Text(
+            _normalize_inline_latex_to_unicode(equation),
+            font_size=font_size,
+            color=col,
+            font=font,
+        )
         if eq.width > inner_max_w:
             eq.scale_to_fit_width(inner_max_w)
         eq.set_z_index(10)
@@ -1069,9 +1121,19 @@ def make_labeled_axes(
         tips=True,
     )
 
-    x_lbl = Text(x_label, font_size=label_font_size, color=resolve_color(label_color), font=font).set_z_index(10)
+    x_lbl = Text(
+        _normalize_inline_latex_to_unicode(x_label),
+        font_size=label_font_size,
+        color=resolve_color(label_color),
+        font=font,
+    ).set_z_index(10)
     x_lbl.next_to(axes.x_axis.get_right(), RIGHT, buff=0.20)
-    y_lbl = Text(y_label, font_size=label_font_size, color=resolve_color(label_color), font=font).set_z_index(10)
+    y_lbl = Text(
+        _normalize_inline_latex_to_unicode(y_label),
+        font_size=label_font_size,
+        color=resolve_color(label_color),
+        font=font,
+    ).set_z_index(10)
     y_lbl.next_to(axes.y_axis.get_top(), UP, buff=0.20)
 
     tick_mobs: list[Text] = []
@@ -1245,7 +1307,12 @@ def _layout_flow(
         arrow = Arrow(start, end, buff=0.08, color=col, stroke_width=3.2, max_tip_length_to_length_ratio=0.22)
         arrows.append(arrow)
         if labels and idx < len(labels) and labels[idx].strip():
-            lbl = Text(labels[idx].strip(), font_size=18, color=col, font=DEFAULT_FONT)
+            lbl = Text(
+                _normalize_inline_latex_to_unicode(labels[idx].strip()),
+                font_size=18,
+                color=col,
+                font=DEFAULT_FONT,
+            )
             if horizontal:
                 max_lbl_w = max(0.85, buff - 0.14)
                 if lbl.width > max_lbl_w:
@@ -1306,7 +1373,12 @@ def layout_energy_stack(
             color=col,
             stroke_width=4.0,
         )
-        lbl = Text(label_text, font_size=20, color=col, font=DEFAULT_FONT).set_z_index(10)
+        lbl = Text(
+            _normalize_inline_latex_to_unicode(label_text),
+            font_size=20,
+            color=col,
+            font=DEFAULT_FONT,
+        ).set_z_index(10)
         lbl.next_to(line, LEFT, buff=0.35)
         lines.append(line)
         labels.append(lbl)
@@ -1327,7 +1399,12 @@ def layout_energy_stack(
         )
         parts.append(arrow)
         if trans_text.strip():
-            t_lbl = Text(trans_text.strip(), font_size=20, color=col, font=DEFAULT_FONT).set_z_index(10)
+            t_lbl = Text(
+                _normalize_inline_latex_to_unicode(trans_text.strip()),
+                font_size=20,
+                color=col,
+                font=DEFAULT_FONT,
+            ).set_z_index(10)
             t_lbl.next_to(arrow, RIGHT, buff=0.28)
             parts.append(t_lbl)
 

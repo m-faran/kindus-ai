@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from layout_guard import build_instrumented_runner, format_scene_badge
 from tests.conftest import run_guarded_scene
 
 pytestmark = pytest.mark.unit
@@ -56,3 +57,27 @@ class GeneratedScene(Scene):
     oob_report = run_guarded_scene(oob_scene, tmp_path / "oob_math")
     assert oob_report["prism_counts"]["out_of_bounds"] >= 1
     assert any("E = mc^2" in v for v in oob_report["violations"])
+
+
+def test_format_scene_badge_normalizes_raw_scene_ids_and_preserves_clean_badges(
+    tmp_path: Path,
+) -> None:
+    assert format_scene_badge("scene_01") == "Scene 1"
+    assert format_scene_badge("scene_02") == "Scene 2"
+    assert format_scene_badge("scene-3") == "Scene 3"
+    assert format_scene_badge("SCENE_010") == "Scene 10"
+    assert format_scene_badge("scene_01", total_scenes=3) == "Scene 1 / 3"
+    assert format_scene_badge("scene_01", total_scenes=0) == "Scene 1"
+    assert format_scene_badge("1 / 3") == "1 / 3"
+    assert format_scene_badge("Scene 1 / 3") == "Scene 1 / 3"
+    assert format_scene_badge("Scene 2") == "Scene 2"
+    assert format_scene_badge("   ") is None
+    assert format_scene_badge(None) is None
+
+    runner_src = build_instrumented_runner(
+        tmp_path / "scene.py",
+        tmp_path / "report.json",
+        scene_badge="scene_01",
+    )
+    assert "_SCENE_BADGE = 'Scene 1'" in runner_src
+    assert "_SCENE_BADGE = 'scene_01'" not in runner_src

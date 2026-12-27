@@ -13,6 +13,8 @@ from manim_layout import (
     CaptionManager,
     STAGE_TOP,
     _sample_curve_points,
+    layout_energy_stack,
+    layout_flow_row,
     make_card,
     make_equation_box,
     make_labeled_axes,
@@ -247,3 +249,75 @@ def test_make_title_and_caption_preserve_plain_strings_unchanged() -> None:
 
     assert title.original_text == plain_title
     assert cap.original_text == plain_caption
+
+
+def test_make_equation_box_unescapes_newlines_and_preserves_latex_n_commands() -> None:
+    multiline_box = make_equation_box(
+        r"P_1 V_1 = P_2 V_2\nT \neq 0\n\nabla \cdot E = 0",
+        max_width=8.0,
+    )
+    assert isinstance(multiline_box[1], Text)
+    assert multiline_box[1].original_text == "P₁ V₁ = P₂ V₂\nT ≠ 0\n∇ · E = 0"
+    assert r"\n" not in multiline_box[1].original_text
+
+    neq_box = make_equation_box(r"T \neq 0", max_width=6.0)
+    nabla_box = make_equation_box(r"\nabla \cdot E = 0", max_width=6.0)
+    assert isinstance(neq_box[1], MathTex)
+    assert isinstance(nabla_box[1], MathTex)
+
+
+def test_make_math_text_fallback_normalizes_inline_latex_and_newlines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[str] = []
+    real_text = Text
+
+    def _recording_text(text: str, *args, **kwargs):
+        captured.append(text)
+        return real_text(text, *args, **kwargs)
+
+    monkeypatch.setattr("manim_layout.shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("manim_layout.Text", _recording_text)
+    mob = make_math(r"\frac{1}{2} kx^2\nE_A > 0", color=BLUE, max_width=4.0)
+
+    assert isinstance(mob, Text)
+    assert captured == ["1/2 kx²\nEₐ > 0"]
+    assert mob.text == "1/2kx²Eₐ>0"
+    assert r"\n" not in captured[0]
+    assert r"\frac" not in captured[0]
+
+
+def test_bare_math_scripts_normalize_in_titles_and_labels_without_mangling_identifiers() -> None:
+    title = make_title("Boyle: P_1 V_1 = P_2 V_2, E_A vs E_a, PE_s = 0.5kx^2")
+    assert title.original_text == "Boyle: P₁ V₁ = P₂ V₂, Eₐ vs Eₐ, PEₛ = 0.5kx²"
+
+    ion_title = make_title("F_s at 10^-3 M with H^+ and x^2")
+    assert ion_title.original_text == "Fₛ at 10⁻³ M with H⁺ and x²"
+
+    safe_title = make_title("scene_01 axes_plot my_variable final_value f(x)")
+    assert safe_title.original_text == "scene_01 axes_plot my_variable final_value f(x)"
+
+    _axes, axis_labels, _ticks = make_labeled_axes(
+        x_range=[0, 4, 1],
+        y_range=[0, 4, 1],
+        x_label="V_1 (L)",
+        y_label="P_1 (atm)",
+    )
+    assert axis_labels[0].original_text == "V₁ (L)"
+    assert axis_labels[1].original_text == "P₁ (atm)"
+
+    flow = layout_flow_row(
+        [make_card("Start"), make_card("End")],
+        labels=["E_a -> x^2"],
+    )
+    flow_texts = [mob.original_text for mob in flow.submobjects if isinstance(mob, Text)]
+    assert "Eₐ -> x²" in flow_texts
+
+    stack = layout_energy_stack(
+        [("E_1 ground", BLUE), ("E_2 excited", YELLOW)],
+        transition=(0, 1, "E_A = h*f", YELLOW),
+    )
+    stack_texts = [mob.original_text for mob in stack.submobjects if isinstance(mob, Text)]
+    assert "E₁ ground" in stack_texts
+    assert "E₂ excited" in stack_texts
+    assert "Eₐ = h*f" in stack_texts

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,24 @@ SAFE_X = 6.6
 SAFE_Y = 3.7
 TITLE_ZONE_Y = 2.8
 CAPTION_ZONE_Y = -2.7
+
+_RAW_SCENE_BADGE_RE = re.compile(r"^scene[_ -]?0*(\d+)$", re.IGNORECASE)
+
+
+def format_scene_badge(badge: str | None, *, total_scenes: int | None = None) -> str | None:
+    """Normalize raw internal scene identifiers like 'scene_01' into clean display badges."""
+    if badge is None:
+        return None
+    stripped = badge.strip()
+    if not stripped:
+        return None
+    match = _RAW_SCENE_BADGE_RE.match(stripped)
+    if match:
+        scene_num = int(match.group(1))
+        if total_scenes is not None and total_scenes > 0:
+            return f"Scene {scene_num} / {total_scenes}"
+        return f"Scene {scene_num}"
+    return stripped
 
 
 def build_instrumented_runner(
@@ -25,7 +44,7 @@ def build_instrumented_runner(
     repo_root_literal = repr(str(Path(__file__).resolve().parent))
     bg_literal = repr(background_color)
     font_literal = repr(font_family)
-    badge_literal = repr(scene_badge)
+    badge_literal = repr(format_scene_badge(scene_badge))
 
     return f'''import importlib.util
 import json

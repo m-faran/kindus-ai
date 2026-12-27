@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 
+from manim_layout import _normalize_inline_latex_to_unicode
 from schemas import AxesPlotSpec, PlotCurveSpec, StyleGuide, eval_safe_math_expr, validate_safe_math_expr
 
 _MATH_MODULE_FUNCS = ("sin", "cos", "tan", "exp", "log10", "log", "sqrt")
@@ -411,9 +412,10 @@ def compile_axes_plot_scene(
     for idx, curve in enumerate(curves):
         if curve.label.strip():
             longest_var, _, _ = max(curve_branch_vars[idx], key=lambda item: item[2] - item[1])
+            curve_label = _normalize_inline_latex_to_unicode(curve.label.strip())
             lines.append(
                 f"        c_lbl_{idx} = place_curve_label("
-                f"Text({curve.label.strip()!r}, font_size=18, color=resolve_color({curve.color!r}), font={font_family!r}), "
+                f"Text({curve_label!r}, font_size=18, color=resolve_color({curve.color!r}), font={font_family!r}), "
                 f"{longest_var}, obstacles=obstacles, buff=0.26)"
             )
             lines.append(f"        curve_labels.append(c_lbl_{idx})")
@@ -421,9 +423,10 @@ def compile_axes_plot_scene(
 
     for idx, (s_var, s_label, s_color, s_dir) in enumerate(shaded_meta):
         if s_label:
+            shaded_label = _normalize_inline_latex_to_unicode(s_label)
             lines.append(
                 f"        shaded_lbl_{idx} = place_label_with_clearance("
-                f"Text({s_label!r}, font_size=18, color=resolve_color({s_color!r}), font={font_family!r}), "
+                f"Text({shaded_label!r}, font_size=18, color=resolve_color({s_color!r}), font={font_family!r}), "
                 f"{s_var}, direction={s_dir}, obstacles=obstacles, buff=0.26, leaders_out=leader_lines)"
             )
             lines.append(f"        shaded_labels.append(shaded_lbl_{idx})")
@@ -431,9 +434,10 @@ def compile_axes_plot_scene(
 
     for idx, (_px, _py, plabel, pcolor) in enumerate(resolved_points):
         if plabel.strip():
+            point_label = _normalize_inline_latex_to_unicode(plabel.strip())
             lines.append(
                 f"        d_lbl_{idx} = place_label_with_clearance("
-                f"Text({plabel.strip()!r}, font_size=18, color=resolve_color({pcolor!r}), font={font_family!r}), "
+                f"Text({point_label!r}, font_size=18, color=resolve_color({pcolor!r}), font={font_family!r}), "
                 f"dot_{idx}, direction=UR, obstacles=obstacles, buff=0.24, leaders_out=leader_lines)"
             )
             lines.append(f"        dot_labels.append(d_lbl_{idx})")

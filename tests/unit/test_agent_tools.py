@@ -504,7 +504,7 @@ def test_make_card_normalizes_literal_newlines_and_inline_latex() -> None:
     )
     title_mob, body_mob = card[1][0], card[1][1]
     assert title_mob.original_text == "Boyle's Law (ΔT = 0)"
-    assert body_mob.original_text == "P ∝ 1/V\nP_1 V_1 = P_2 V_2\nT ≠ 0"
+    assert body_mob.original_text == "P ∝ 1/V\nP₁ V₁ = P₂ V₂\nT ≠ 0"
     assert r"\n" not in body_mob.original_text
     assert r"\propto" not in body_mob.original_text
     assert r"\frac" not in body_mob.original_text
@@ -512,6 +512,48 @@ def test_make_card_normalizes_literal_newlines_and_inline_latex() -> None:
     assert manim_layout._unescape_card_newlines(r"c = \lambda \nu\n\nabla \cdot E = 0") == (
         "c = \\lambda \\nu\n\\nabla \\cdot E = 0"
     )
+
+
+def test_compile_axes_plot_unescapes_equation_box_newlines_and_render_formats_badge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kindus_agent.tools.manim_tools import CompileAxesPlotArgs
+
+    args = _quadratic_axes_args(output_name="newline_eq.py")
+    args["spec"]["equation_box"] = r"P_1 V_1 = P_2 V_2\nc = \lambda \nu\n\nabla \cdot E \neq 0"
+    parsed = CompileAxesPlotArgs.model_validate(args)
+    assert parsed.spec.equation_box == "P_1 V_1 = P_2 V_2\nc = \\lambda \\nu\n\\nabla \\cdot E \\neq 0"
+
+    sandbox = RunSandbox("run_badge_fmt", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            args=["manim"],
+            returncode=1,
+            stdout="",
+            stderr="RuntimeError: stop early after writing runner\n",
+        ),
+    )
+
+    source = (
+        "from manim import *\n\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        self.wait(0.2)\n"
+    )
+    _call(
+        registry,
+        "render_scene_guarded",
+        {"code": source, "scene_label": "scene_01", "scene_badge": "scene_01"},
+        call_id="c_badge_fmt",
+    )
+    runner_text = (sandbox.artifacts_dir / "_scene_01_runner.py").read_text(encoding="utf-8")
+    assert "_SCENE_BADGE = 'Scene 1'" in runner_text
+    assert "_SCENE_BADGE = 'scene_01'" not in runner_text
 
 
 def test_double_escaped_latex_repair_and_compile_axes_plot_boundary(tmp_path: Path) -> None:
