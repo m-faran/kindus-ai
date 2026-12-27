@@ -451,7 +451,10 @@ class AgentLLMClient:
                                 )
                                 self._sleep(wait_s)
                                 with self._lock:
-                                    self._last_request_at[candidate] = self._clock()
+                                    self._last_request_at[candidate] = max(
+                                        self._last_request_at.get(candidate, 0.0),
+                                        self._clock(),
+                                    )
                                 skip_next_pacing = True
                                 continue
                             break

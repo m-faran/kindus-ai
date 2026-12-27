@@ -663,7 +663,7 @@ class AgentLoop:
             archetype != "axes_plot"
             and loop_state.frontier_calls_used == 0
             and not loop_state.has_attempted_code
-            and (loop_state.skeleton_fetched or step_index >= 1)
+            and (loop_state.skeleton_fetched or step_index >= 2)
         ):
             return True
         return False
