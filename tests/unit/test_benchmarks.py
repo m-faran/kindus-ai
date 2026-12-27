@@ -14,6 +14,7 @@ import db
 from benchmark import (
     PAIRED_EVAL_TOPICS,
     _evaluate_ablation_arm,
+    _render_agent_lesson_video,
     _render_lesson_video,
     _resolve_benchmark_agents,
     _retrieve_curriculum_safe,
@@ -937,4 +938,341 @@ def test_agent_llm_config_preserves_role_routing_with_coder_model_env(
     assert cfg_cli.model == "gemini-3.5-flash-lite"
     assert cfg_cli.planner_fallback_model == expected.planner_fallback_model
     assert cfg_cli.repair_escalation_model == expected.repair_escalation_model
+
+
+def test_max_concurrency_defaults_to_1_and_forwards_to_orchestrator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.max_concurrency == 1
+    assert defaults.save_videos_dir is None
+    assert defaults.video_suffix == ""
+
+    parsed = parser.parse_args(
+        [
+            "--suite",
+            "paired_eval",
+            "--engine",
+            "agent",
+            "--max-concurrency",
+            "2",
+            "--save-videos-dir",
+            str(tmp_path / "saved"),
+            "--video-suffix",
+            "_pr06",
+        ]
+    )
+    assert parsed.max_concurrency == 2
+    assert parsed.save_videos_dir == str(tmp_path / "saved")
+    assert parsed.video_suffix == "_pr06"
+
+    seen_factory_kwargs: list[dict[str, object]] = []
+
+    class _FakeOrchestrator:
+        def __init__(self, videos_dir: Path) -> None:
+            self.videos_dir = videos_dir
+
+        def run(
+            self,
+            topic: str,
+            *,
+            subject: str,
+            grade: str | None = None,
+            run_id: str | None = None,
+        ) -> OrchestratorResult:
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+            )
+
+    def _factory(**kwargs: object) -> _FakeOrchestrator:
+        seen_factory_kwargs.append(dict(kwargs))
+        return _FakeOrchestrator(Path(str(kwargs["videos_dir"])))
+
+    res = _render_agent_lesson_video(
+        uid="seq_default",
+        topic_prompt="Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        out_dir=tmp_path / "factory_run",
+        enable_tts=False,
+        orchestrator_factory=_factory,
+    )
+    assert res["success"] is True
+    assert seen_factory_kwargs[0]["max_concurrency"] == 1
+
+    _render_agent_lesson_video(
+        uid="seq_override",
+        topic_prompt="Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        out_dir=tmp_path / "factory_run_2",
+        enable_tts=False,
+        max_concurrency=2,
+        orchestrator_factory=_factory,
+    )
+    assert seen_factory_kwargs[1]["max_concurrency"] == 2
+
+    captured_orch_kwargs: list[dict[str, object]] = []
+
+    class _StubLessonOrchestrator:
+        def __init__(self, **kwargs: object) -> None:
+            captured_orch_kwargs.append(dict(kwargs))
+            self.videos_dir = Path(str(kwargs["videos_dir"]))
+
+        def run(
+            self,
+            topic: str,
+            *,
+            subject: str,
+            grade: str | None = None,
+            run_id: str | None = None,
+        ) -> OrchestratorResult:
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    with (
+        patch("kindus_agent.llm_client.AgentLLMClient", return_value=MagicMock()),
+        patch("kindus_agent.orchestrator.LessonOrchestrator", _StubLessonOrchestrator),
+    ):
+        direct_res = _render_agent_lesson_video(
+            uid="direct_seq",
+            topic_prompt="Hooke's Law",
+            subject="physics",
+            grade="12",
+            out_dir=tmp_path / "direct_run",
+            use_rag=False,
+            enable_tts=False,
+        )
+    assert direct_res["success"] is True
+    assert captured_orch_kwargs[0]["max_concurrency"] == 1
+
+    with patch(
+        "benchmark.run_paired_eval",
+        return_value={"engine": "agent", "topics_completed": 1, "topics_total": 1, "prism_total": 0},
+    ) as mock_paired:
+        benchmark_main(
+            [
+                "--suite",
+                "paired_eval",
+                "--engine",
+                "agent",
+                "--topics",
+                "07_boyles_law",
+                "--save-videos-dir",
+                str(tmp_path / "cli_saved"),
+                "--video-suffix",
+                "_pr06",
+            ]
+        )
+    assert mock_paired.call_args.kwargs["max_concurrency"] == 1
+    assert mock_paired.call_args.kwargs["save_videos_dir"] == tmp_path / "cli_saved"
+    assert mock_paired.call_args.kwargs["video_filename_suffix"] == "_pr06"
+
+
+def test_run_paired_eval_persists_mp4_and_atomic_report_incrementally(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "paired_out"
+    saved_dir = tmp_path / "saved_videos"
+    report_path = out_dir / "paired_eval_agent_report.json"
+
+    fake_probe = {
+        "video": {
+            "codec_name": "h264",
+            "width": 854,
+            "height": 480,
+            "pix_fmt": "yuv420p",
+            "duration": "26.5",
+        },
+        "audio": {
+            "codec_name": "aac",
+            "sample_rate": "24000",
+            "channels": 1,
+            "duration": "26.5",
+        },
+    }
+
+    call_count = 0
+    mid_run_snapshot: dict[str, object] = {}
+
+    def _render_then_crash(**kwargs: object) -> dict[str, object]:
+        nonlocal call_count
+        call_count += 1
+        uid = str(kwargs["uid"])
+        target_dir = Path(str(kwargs["out_dir"]))
+        if call_count == 1:
+            mp4 = target_dir / f"{uid}_final.mp4"
+            mp4.write_bytes(b"topic-1-mp4")
+            return {
+                "success": True,
+                "partial_success": False,
+                "mp4_path": str(mp4),
+                "video_duration_seconds": 26.5,
+                "scene_durations": [9.0, 9.0, 8.5],
+                "scenes_total": 3,
+                "scenes_passed": 3,
+                "used_fallback_scenes": 0,
+                "duration_seconds": 12.0,
+                "prism_counts": {
+                    "overlap": 0,
+                    "out_of_bounds": 0,
+                    "leakage": 0,
+                    "occlusion": 0,
+                    "shape_overlap": 0,
+                },
+                "engine": "agent",
+                "agent_telemetry": {
+                    "kv_cache_hit_ratio": 0.5,
+                    "compaction_count": 0,
+                    "rag_queries_count": 1,
+                    "rag_filter_tiers": ["subject_grade"],
+                    "episode_recalls": 1,
+                    "reflexion_count": 0,
+                    "tool_calls_total": 6,
+                    "models_used": ["gemini-helium"],
+                    "beat_sync_max_freeze_s": 0.1,
+                },
+            }
+
+        mid_run_snapshot["saved_mp4_exists"] = (saved_dir / "02_quadratic_vertex_pr06.mp4").exists()
+        mid_run_snapshot["report_exists"] = report_path.exists()
+        mid_run_snapshot["report_payload"] = json.loads(report_path.read_text(encoding="utf-8"))
+        raise RuntimeError("Simulated quota crash on topic 2")
+
+    with (
+        patch("benchmark._render_lesson_video", side_effect=_render_then_crash),
+        patch("video_stitcher.probe_media_streams", return_value=fake_probe),
+        pytest.raises(RuntimeError, match="Simulated quota crash"),
+    ):
+        run_paired_eval(
+            engine="agent",
+            topics=["02_quadratic_vertex", "07_boyles_law"],
+            output_dir=out_dir,
+            save_videos_dir=saved_dir,
+            video_filename_suffix="_pr06",
+            orchestrator_factory=lambda **_kw: MagicMock(),
+        )
+
+    assert mid_run_snapshot["saved_mp4_exists"] is True
+    assert mid_run_snapshot["report_exists"] is True
+    persisted_partial = mid_run_snapshot["report_payload"]
+    assert isinstance(persisted_partial, dict)
+    assert persisted_partial["in_progress"] is True
+    assert persisted_partial["topics_total"] == 1
+    assert persisted_partial["topics_completed"] == 1
+    assert persisted_partial["results"][0]["slug"] == "02_quadratic_vertex"
+    assert persisted_partial["results"][0]["saved_mp4_path"] == str(
+        saved_dir / "02_quadratic_vertex_pr06.mp4"
+    )
+    assert (saved_dir / "02_quadratic_vertex_pr06.mp4").read_bytes() == b"topic-1-mp4"
+    assert not list(out_dir.glob("*.tmp"))
+
+    out_dir_ok = tmp_path / "paired_ok"
+    saved_dir_ok = tmp_path / "saved_ok"
+
+    class _FakeOrchestrator:
+        def __init__(self, videos_dir: Path) -> None:
+            self.videos_dir = videos_dir
+
+        def run(
+            self,
+            topic: str,
+            *,
+            subject: str,
+            grade: str | None = None,
+            run_id: str | None = None,
+        ) -> OrchestratorResult:
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+            )
+
+    with patch("video_stitcher.probe_media_streams", return_value=fake_probe):
+        done = run_paired_eval(
+            engine="agent",
+            topics=["02_quadratic_vertex", "07_boyles_law"],
+            output_dir=out_dir_ok,
+            save_videos_dir=saved_dir_ok,
+            video_filename_suffix="_pr06",
+            orchestrator_factory=lambda **kw: _FakeOrchestrator(Path(str(kw["videos_dir"]))),
+        )
+
+    assert done["in_progress"] is False
+    assert (saved_dir_ok / "02_quadratic_vertex_pr06.mp4").exists()
+    assert (saved_dir_ok / "07_boyles_law_pr06.mp4").exists()
+    assert done["results"][0]["saved_mp4_path"] == str(saved_dir_ok / "02_quadratic_vertex_pr06.mp4")
+    assert done["results"][1]["saved_mp4_path"] == str(saved_dir_ok / "07_boyles_law_pr06.mp4")
+    final_on_disk = json.loads((out_dir_ok / "paired_eval_agent_report.json").read_text(encoding="utf-8"))
+    assert final_on_disk["in_progress"] is False
+    assert final_on_disk["topics_completed"] == 2
+
+
+def test_visual_qa_late_hold_windows_and_expected_scenes(tmp_path: Path) -> None:
+    from visual_qa import _build_time_windows, extract_contact_sheet
+
+    windows_3_explicit = _build_time_windows(30.0, scene_durations=[10.0, 10.0, 10.0])
+    expected_3 = [(7.8, 9.5), (17.8, 19.5), (25.5, 27.2), (28.2, 29.6)]
+    for got, exp in zip(windows_3_explicit, expected_3):
+        assert got == pytest.approx(exp, abs=1e-6)
+
+    windows_3_inferred = _build_time_windows(30.0, expected_scenes=3)
+    for got, exp in zip(windows_3_inferred, expected_3):
+        assert got == pytest.approx(exp, abs=1e-6)
+
+    windows_2 = _build_time_windows(20.0, expected_scenes=2)
+    assert windows_2[1] == pytest.approx((7.8, 9.5), abs=1e-6)
+    assert windows_2[3] == pytest.approx((17.8, 19.5), abs=1e-6)
+
+    windows_4 = _build_time_windows(40.0, expected_scenes=4)
+    for idx, (lo, hi) in enumerate(windows_4):
+        assert (lo, hi) == pytest.approx((idx * 10.0 + 7.8, idx * 10.0 + 9.5), abs=1e-6)
+
+    windows_default = _build_time_windows(30.0)
+    expected_default = [(4.5, 9.0), (12.0, 16.5), (19.5, 24.0), (25.5, 28.8)]
+    for got, exp in zip(windows_default, expected_default):
+        assert got == pytest.approx(exp, abs=1e-6)
+
+    mp4 = tmp_path / "boyles_law.mp4"
+    mp4.write_bytes(b"fake-mp4")
+    out_png = tmp_path / "sheet.png"
+    sampled_timestamps: list[float] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        if "-ss" in cmd:
+            ss_idx = cmd.index("-ss")
+            sampled_timestamps.append(float(cmd[ss_idx + 1]))
+            Path(cmd[-1]).write_bytes(b"frame")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "-filter_complex" in cmd:
+            Path(cmd[-1]).write_bytes(b"sheet")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="skip scan")
+
+    with (
+        patch("visual_qa._get_video_duration", return_value=30.0),
+        patch("visual_qa.subprocess.run", side_effect=_fake_run),
+    ):
+        result_png = extract_contact_sheet(mp4, out_png, expected_scenes=3)
+
+    assert result_png == out_png
+    assert out_png.exists()
+    assert len(sampled_timestamps) == 4
+    for ts, (lo, hi) in zip(sampled_timestamps, expected_3):
+        assert lo <= ts <= hi
+
 

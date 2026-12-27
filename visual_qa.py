@@ -79,9 +79,18 @@ def _build_time_windows(
     duration: float,
     scene_durations: list[float] | None = None,
     single_scene: bool = False,
+    expected_scenes: int | None = None,
 ) -> list[tuple[float, float]]:
     """Build 4 non-overlapping time windows covering scenes, post-animation holds, or quartiles."""
     valid_durs = [float(d) for d in (scene_durations or []) if float(d) > 0.0]
+    if (
+        not valid_durs
+        and scene_durations is None
+        and expected_scenes is not None
+        and expected_scenes >= 2
+        and duration > 0.0
+    ):
+        valid_durs = [duration / expected_scenes] * expected_scenes
     if len(valid_durs) >= 2:
         total = sum(valid_durs)
         scale = duration / total if total > 0.0 else 1.0
@@ -96,22 +105,22 @@ def _build_time_windows(
         if n_scenes == 2:
             (s0, d0), (s1, d1) = segments
             return [
-                (s0 + 0.45 * d0, s0 + 0.65 * d0),
-                (s0 + 0.75 * d0, s0 + 0.95 * d0),
-                (s1 + 0.45 * d1, s1 + 0.65 * d1),
-                (s1 + 0.75 * d1, s1 + 0.95 * d1),
+                (s0 + 0.55 * d0, s0 + 0.72 * d0),
+                (s0 + 0.78 * d0, s0 + 0.95 * d0),
+                (s1 + 0.55 * d1, s1 + 0.72 * d1),
+                (s1 + 0.78 * d1, s1 + 0.95 * d1),
             ]
         if n_scenes == 3:
             (s0, d0), (s1, d1), (s2, d2) = segments
             return [
-                (s0 + 0.70 * d0, s0 + 0.95 * d0),
-                (s1 + 0.70 * d1, s1 + 0.95 * d1),
-                (s2 + 0.45 * d2, s2 + 0.65 * d2),
-                (s2 + 0.80 * d2, s2 + 0.96 * d2),
+                (s0 + 0.78 * d0, s0 + 0.95 * d0),
+                (s1 + 0.78 * d1, s1 + 0.95 * d1),
+                (s2 + 0.55 * d2, s2 + 0.72 * d2),
+                (s2 + 0.82 * d2, s2 + 0.96 * d2),
             ]
         chosen_idxs = [0, 1, 2, 3] if n_scenes == 4 else [0, 1, n_scenes - 2, n_scenes - 1]
         return [
-            (segments[i][0] + 0.70 * segments[i][1], segments[i][0] + 0.95 * segments[i][1])
+            (segments[i][0] + 0.78 * segments[i][1], segments[i][0] + 0.95 * segments[i][1])
             for i in chosen_idxs
         ]
 
@@ -176,13 +185,19 @@ def _pick_steady_timestamps(
     scene_durations: list[float] | None = None,
     single_scene: bool = False,
     hold_intervals: list[tuple[float, float]] | None = None,
+    expected_scenes: int | None = None,
 ) -> list[float]:
     """Choose 4 keyframes favoring exact wait() holds or steady post-animation windows."""
     exact_holds = _sample_hold_timestamps(hold_intervals, duration)
     if exact_holds is not None:
         return exact_holds
 
-    windows = _build_time_windows(duration, scene_durations, single_scene=single_scene)
+    windows = _build_time_windows(
+        duration,
+        scene_durations,
+        single_scene=single_scene,
+        expected_scenes=expected_scenes,
+    )
     fallback = [
         round(max(0.05, min(duration - 0.05, 0.5 * (lo_t + hi_t))), 2)
         for lo_t, hi_t in windows
@@ -250,6 +265,7 @@ def extract_contact_sheet(
     single_scene: bool = False,
     hold_intervals: list[tuple[float, float]] | None = None,
     timestamps: list[float] | None = None,
+    expected_scenes: int | None = None,
 ) -> Path:
     """Extract 4 steady keyframes (hold-, scene-, or quartile-based) into a 1280x720 PNG."""
     if not mp4_path.exists():
@@ -263,6 +279,7 @@ def extract_contact_sheet(
             scene_durations=scene_durations,
             single_scene=single_scene,
             hold_intervals=hold_intervals,
+            expected_scenes=expected_scenes,
         )
     output_png.parent.mkdir(parents=True, exist_ok=True)
 
@@ -337,6 +354,7 @@ def inspect_video_keyframes(
     scene_durations: list[float] | None = None,
     single_scene: bool = False,
     hold_intervals: list[tuple[float, float]] | None = None,
+    expected_scenes: int | None = None,
 ) -> VisualQAResult:
     """Run Vision QA on a 2x2 contact sheet to catch overlapping text, clipping, or blank frames."""
     api_key = (
@@ -356,6 +374,7 @@ def inspect_video_keyframes(
                 scene_durations=scene_durations,
                 single_scene=single_scene,
                 hold_intervals=hold_intervals,
+                expected_scenes=expected_scenes,
             )
             extract_contact_sheet(
                 mp4_path,
@@ -364,6 +383,7 @@ def inspect_video_keyframes(
                 single_scene=single_scene,
                 hold_intervals=hold_intervals,
                 timestamps=timestamps,
+                expected_scenes=expected_scenes,
             )
             b64_png = base64.b64encode(sheet.read_bytes()).decode("ascii")
 

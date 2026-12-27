@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import statistics
+import tempfile
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -685,10 +686,11 @@ def _render_workflow_lesson_video(
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run Stage A + shared lesson_runner + PRISM/Visual QA + FFmpeg stitch for one multi-scene lesson."""
-    del template_ctx, use_rag, provider, planner_model, coder_model, orchestrator_factory
+    del template_ctx, use_rag, provider, planner_model, coder_model, max_concurrency, orchestrator_factory
     if planner is None or coder is None:
         raise ValueError("workflow engine requires planner and coder agents.")
     lesson_dir = out_dir / uid
@@ -759,6 +761,7 @@ def _render_agent_lesson_video(
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the autonomous LessonOrchestrator for one multi-scene lesson."""
@@ -779,6 +782,7 @@ def _render_agent_lesson_video(
                 provider=provider,
                 planner_model=planner_model,
                 coder_model=coder_model,
+                max_concurrency=max_concurrency,
             )
         else:
             from kindus_agent.llm_client import AgentLLMClient
@@ -819,6 +823,7 @@ def _render_agent_lesson_video(
                 episodic_memory=episodic_memory,
                 runs_base_dir=runs_base_dir,
                 videos_dir=out_dir,
+                max_concurrency=max_concurrency,
                 enable_tts=enable_tts,
                 enable_vqa=False,
             )
@@ -886,6 +891,7 @@ def _render_lesson_video(
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run one multi-scene lesson via the selected engine ('workflow' or 'agent')."""
@@ -908,6 +914,7 @@ def _render_lesson_video(
         provider=provider,
         planner_model=planner_model,
         coder_model=coder_model,
+        max_concurrency=max_concurrency,
         orchestrator_factory=orchestrator_factory,
     )
 
@@ -1026,6 +1033,7 @@ def run_teb(
     max_attempts: int = 3,
     enable_tts: bool = True,
     engine: EngineMode = "workflow",
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run full Stage A + Stage B + FFmpeg stitch TEB & EduVisBench pipeline."""
@@ -1075,6 +1083,7 @@ def run_teb(
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
+            max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
         )
 
@@ -1287,6 +1296,7 @@ def _evaluate_ablation_arm(
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     topic = str(topic_cfg["topic"])
@@ -1323,6 +1333,7 @@ def _evaluate_ablation_arm(
         provider=provider,
         planner_model=planner_model,
         coder_model=coder_model,
+        max_concurrency=max_concurrency,
         orchestrator_factory=orchestrator_factory,
     )
 
@@ -1399,6 +1410,7 @@ def run_rag_ablation(
     max_attempts: int = 3,
     enable_tts: bool = True,
     engine: EngineMode = "workflow",
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Compare Grade 9-12 curriculum lessons rendered with RAG-ON vs RAG-OFF."""
@@ -1442,6 +1454,7 @@ def run_rag_ablation(
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
+            max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
         )
         rag_off = _evaluate_ablation_arm(
@@ -1458,6 +1471,7 @@ def run_rag_ablation(
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
+            max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
         )
 
@@ -1600,17 +1614,46 @@ def run_rag_ablation(
     return summary
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            tmp_file.write(json.dumps(payload, indent=2))
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def run_paired_eval(
     *,
     engine: EngineMode = "agent",
     topics: list[str] | None = None,
     output_dir: Path | None = None,
+    save_videos_dir: Path | None = None,
+    video_filename_suffix: str = "",
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
     use_rag: bool = True,
     enable_tts: bool = True,
     max_attempts: int = 3,
+    max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run paired workflow-vs-agent evaluation across the curated 4-topic OpenStax set."""
@@ -1642,9 +1685,50 @@ def run_paired_eval(
 
     out_dir = Path(output_dir) if output_dir is not None else (OUTPUT_DIR / f"paired_eval_{engine}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    save_dir = Path(save_videos_dir) if save_videos_dir is not None else None
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / f"paired_eval_{engine}_report.json"
 
     results: list[dict[str, Any]] = []
-    for item in selected_topics:
+
+    def _build_summary(*, in_progress: bool) -> dict[str, Any]:
+        prism_counts = {
+            key: sum(int((r.get("prism_counts") or {}).get(key, 0) or 0) for r in results)
+            for key in _PRISM_KEYS
+        }
+        wall_times = [float(r.get("duration_seconds", 0.0) or 0.0) for r in results]
+        agent_telemetry_summary = (
+            _aggregate_agent_telemetry(
+                [r["agent_telemetry"] for r in results if isinstance(r.get("agent_telemetry"), dict)]
+            )
+            if engine == "agent"
+            else None
+        )
+        return {
+            "engine": engine,
+            "provider": resolved_provider,
+            "planner_model": resolved_planner_model,
+            "coder_model": resolved_coder_model,
+            "use_rag": use_rag,
+            "enable_tts": enable_tts,
+            "max_concurrency": max_concurrency,
+            "in_progress": in_progress,
+            "topics_requested": requested_slugs,
+            "topics_total": len(results),
+            "topics_completed": sum(1 for r in results if r.get("success")),
+            "prism_total": sum(prism_counts.values()),
+            "prism_counts": prism_counts,
+            "median_wall_seconds": round(float(statistics.median(wall_times)), 2) if wall_times else 0.0,
+            "wall_seconds_range": (
+                [round(min(wall_times), 2), round(max(wall_times), 2)] if wall_times else [0.0, 0.0]
+            ),
+            "agent_telemetry_summary": agent_telemetry_summary,
+            "results": results,
+        }
+
+    summary = _build_summary(in_progress=False)
+    for idx, item in enumerate(selected_topics):
         slug = item["slug"]
         topic = item["topic"]
         subject = item["subject"]
@@ -1677,10 +1761,12 @@ def run_paired_eval(
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
+            max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
         )
 
         slug_mp4: Path | None = None
+        saved_mp4: Path | None = None
         raw_mp4 = render_info.get("mp4_path")
         if raw_mp4:
             src_mp4 = Path(str(raw_mp4))
@@ -1689,6 +1775,11 @@ def run_paired_eval(
                 if src_mp4.resolve() != dest_mp4.resolve():
                     shutil.copy2(src_mp4, dest_mp4)
                 slug_mp4 = dest_mp4
+                if save_dir is not None:
+                    saved_dest = save_dir / f"{slug}{video_filename_suffix}.mp4"
+                    if slug_mp4.resolve() != saved_dest.resolve():
+                        shutil.copy2(slug_mp4, saved_dest)
+                    saved_mp4 = saved_dest
 
         media_probe = _probe_media_safe(slug_mp4) if slug_mp4 is not None else None
         entry: dict[str, Any] = {
@@ -1700,6 +1791,7 @@ def run_paired_eval(
             "retrieved_chunks": retrieved_chunks,
             **render_info,
             "slug_mp4_path": str(slug_mp4) if slug_mp4 is not None else None,
+            "saved_mp4_path": str(saved_mp4) if saved_mp4 is not None else None,
             "media_probe": media_probe,
         }
         if slug_mp4 is not None:
@@ -1712,40 +1804,9 @@ def run_paired_eval(
             entry["video_duration_seconds"] = media_probe["video_duration_seconds"]
         results.append(entry)
 
-    prism_counts = {
-        key: sum(int((r.get("prism_counts") or {}).get(key, 0) or 0) for r in results)
-        for key in _PRISM_KEYS
-    }
-    wall_times = [float(r.get("duration_seconds", 0.0) or 0.0) for r in results]
-    agent_telemetry_summary = (
-        _aggregate_agent_telemetry(
-            [r["agent_telemetry"] for r in results if isinstance(r.get("agent_telemetry"), dict)]
-        )
-        if engine == "agent"
-        else None
-    )
+        summary = _build_summary(in_progress=idx < len(selected_topics) - 1)
+        _atomic_write_json(report_path, summary)
 
-    summary: dict[str, Any] = {
-        "engine": engine,
-        "provider": resolved_provider,
-        "planner_model": resolved_planner_model,
-        "coder_model": resolved_coder_model,
-        "use_rag": use_rag,
-        "enable_tts": enable_tts,
-        "topics_requested": requested_slugs,
-        "topics_total": len(results),
-        "topics_completed": sum(1 for r in results if r.get("success")),
-        "prism_total": sum(prism_counts.values()),
-        "prism_counts": prism_counts,
-        "median_wall_seconds": round(float(statistics.median(wall_times)), 2) if wall_times else 0.0,
-        "wall_seconds_range": (
-            [round(min(wall_times), 2), round(max(wall_times), 2)] if wall_times else [0.0, 0.0]
-        ),
-        "agent_telemetry_summary": agent_telemetry_summary,
-        "results": results,
-    }
-    report_path = out_dir / f"paired_eval_{engine}_report.json"
-    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
@@ -2021,6 +2082,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional output directory override for paired_eval.",
     )
     parser.add_argument(
+        "--save-videos-dir",
+        default=None,
+        help="Optional directory to copy each paired_eval MP4 immediately after completion.",
+    )
+    parser.add_argument(
+        "--video-suffix",
+        default="",
+        help="Optional filename suffix for --save-videos-dir copies (e.g. _pr06).",
+    )
+    parser.add_argument(
         "--write-markdown",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -2035,6 +2106,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-rag", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--tts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-attempts", type=int, default=3)
+    parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=1,
+        help="Max concurrent scene workers for agent benchmark runs (default: 1).",
+    )
     return parser
 
 
@@ -2059,12 +2136,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             engine=args.engine,
             topics=parsed_topics,
             output_dir=Path(args.output_dir) if args.output_dir else None,
+            save_videos_dir=Path(args.save_videos_dir) if args.save_videos_dir else None,
+            video_filename_suffix=args.video_suffix,
             provider=args.provider,
             planner_model=args.planner_model,
             coder_model=args.coder_model,
             use_rag=args.use_rag,
             enable_tts=args.tts,
             max_attempts=args.max_attempts,
+            max_concurrency=args.max_concurrency,
         )
         print(
             f"Paired eval ({paired_summary['engine']}) finished: "
@@ -2096,6 +2176,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_attempts=args.max_attempts,
             enable_tts=args.tts,
             engine=args.engine,
+            max_concurrency=args.max_concurrency,
         )
         teb_filename = "teb_agent_report.json" if args.engine == "agent" else "teb_report.json"
         (OUTPUT_DIR / teb_filename).write_text(
@@ -2117,6 +2198,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_attempts=args.max_attempts,
             enable_tts=args.tts,
             engine=args.engine,
+            max_concurrency=args.max_concurrency,
         )
         ablation_filename = (
             "rag_ablation_agent_report.json"
