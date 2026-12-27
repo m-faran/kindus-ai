@@ -20,7 +20,7 @@ def format_scene_badge(badge: str | None, *, total_scenes: int | None = None) ->
     if badge is None:
         return None
     stripped = badge.strip()
-    if not stripped:
+    if not stripped or (stripped.startswith("[") and stripped.endswith("]")):
         return None
     match = _RAW_SCENE_BADGE_RE.match(stripped)
     if match:

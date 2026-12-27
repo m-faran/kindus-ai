@@ -1317,3 +1317,75 @@ def test_orchestrator_forwards_scene_badge_and_frontier_cap_to_default_worker(
         "Scene 3 / 3",
     ]
     assert [wt["frontier_calls_used"] for wt in result.trace["worker_traces"]] == [1, 1, 1]
+
+
+def test_orchestrator_auto_stitches_when_wall_budget_expires_after_all_scenes_complete(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import kindus_agent.orchestrator as orchestrator_mod
+
+    plan = _sample_lesson_plan(3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c2",
+                        "delegate_scene_worker",
+                        {"lesson_plan": plan},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    wall_clock = [0.0]
+
+    def _worker_runner(goal, sandbox):
+        res = _make_worker_result(goal, sandbox)
+        if goal.scene_number == 3:
+            wall_clock[0] = 950.0
+        return res
+
+    def _fake_stitch(args, sandbox):
+        out = sandbox.resolve_path("artifacts/lesson.mp4")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"stitched-all-3")
+        return ToolObservation(
+            call_id="auto_stitch",
+            tool_name="stitch_lesson",
+            ok=True,
+            summary="Stitched 3 scenes",
+            payload={"video_path": "artifacts/lesson.mp4", "has_audio": args.has_audio},
+        )
+
+    monkeypatch.setattr(orchestrator_mod, "_handle_stitch_lesson", _fake_stitch)
+    monkeypatch.setattr(orchestrator_mod.time, "monotonic", lambda: wall_clock[0])
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        max_concurrency=1,
+        max_wall_seconds=900.0,
+        enable_tts=False,
+        worker_runner=_worker_runner,
+    )
+    result = orchestrator.run("Boyle's Law", subject="chemistry", grade="10", run_id="run_wall_auto")
+    assert result.response.status == "completed"
+    assert result.response.error is None
+    assert result.video_path is not None
+    assert Path(result.video_path).read_bytes() == b"stitched-all-3"
+

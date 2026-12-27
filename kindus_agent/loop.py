@@ -981,7 +981,25 @@ class AgentLoop:
             finish_summary = ""
 
             for tc in turn.tool_calls:
-                obs = self.registry.dispatch(tc)
+                effective_tc = tc
+                if tc.name == "render_scene_guarded" and self.scene_badge:
+                    try:
+                        parsed_args = json.loads(tc.arguments_json)
+                    except json.JSONDecodeError:
+                        parsed_args = None
+                    if isinstance(parsed_args, dict):
+                        raw_badge = parsed_args.get("scene_badge")
+                        raw_str = str(raw_badge).strip() if raw_badge is not None else ""
+                        if (
+                            not raw_str
+                            or (raw_str.startswith("[") and raw_str.endswith("]"))
+                            or raw_str.lower().startswith("scene_")
+                        ):
+                            parsed_args["scene_badge"] = self.scene_badge
+                            effective_tc = tc.model_copy(
+                                update={"arguments_json": json.dumps(parsed_args)}
+                            )
+                obs = self.registry.dispatch(effective_tc)
                 step_observations.append(obs)
                 state = state.model_copy(
                     update={"tool_calls_total": state.tool_calls_total + 1}

@@ -824,6 +824,7 @@ def _render_agent_lesson_video(
                 runs_base_dir=runs_base_dir,
                 videos_dir=out_dir,
                 max_concurrency=max_concurrency,
+                max_wall_seconds=1800.0 if max_concurrency == 1 else 900.0,
                 enable_tts=enable_tts,
                 enable_vqa=False,
             )

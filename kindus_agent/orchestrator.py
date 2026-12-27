@@ -1196,6 +1196,30 @@ class LessonOrchestrator:
         final_video_path: str | None = None
         video_url: str | None = None
         candidate_rel = ctx.final_sandbox_video_path or ctx.latest_stitched_path
+        if status == "budget_exceeded" and ctx.scenes and all(
+            s.status == "completed" and s.video_artifact for s in ctx.scenes
+        ):
+            if not candidate_rel:
+                ordered_paths = [
+                    str(s.video_artifact)
+                    for s in sorted(ctx.scenes, key=lambda item: item.scene_number)
+                ]
+                all_muxed = bool(ctx.muxed_scene_paths) and all(
+                    path in ctx.muxed_scene_paths for path in ordered_paths
+                )
+                effective_has_audio = True if all_muxed else ctx.tts_active
+                stitch_obs = _handle_stitch_lesson(
+                    StitchLessonArgs(scene_paths=ordered_paths, has_audio=effective_has_audio),
+                    run_sandbox,
+                )
+                if stitch_obs.ok:
+                    stitched_path = str(stitch_obs.payload.get("video_path") or "")
+                    if stitched_path:
+                        ctx.latest_stitched_path = stitched_path
+                        candidate_rel = stitched_path
+            if candidate_rel:
+                status = "completed"
+                error_msg = None
         if status == "completed" and candidate_rel:
             try:
                 src_video = run_sandbox.resolve_path(candidate_rel)
