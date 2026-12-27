@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,6 +17,10 @@ from pydantic import BaseModel
 import agent as legacy_agent
 from agent import LLMConfig
 from kindus_agent import AgentLLMClient, ToolCallRequest
+from kindus_agent.llm_client import (
+    DEFAULT_MODEL_MIN_INTERVAL_S,
+    classify_rate_limit,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -377,3 +382,252 @@ def test_resolve_timeout_extends_frontier_models_and_keeps_flash_fast() -> None:
 
     short_llm = AgentLLMClient(cfg, client=fake_sdk, timeout_seconds=10.0, frontier_timeout_seconds=90.0)
     assert short_llm._resolve_timeout("gemini-helium") == 10.0
+
+
+def test_classify_rate_limit_parses_rpd_rpm_unknown_and_retry_delay() -> None:
+    rpd_exc = _http_error(
+        RateLimitError,
+        429,
+        "Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel. Please retry in 3600s.",
+    )
+    kind, detail, delay = classify_rate_limit(rpd_exc)
+    assert kind == "rpd"
+    assert delay == 3600.0
+    assert "\n" not in detail
+    assert len(detail) <= 240
+
+    rpm_exc = _http_error(
+        RateLimitError,
+        429,
+        'Rate limit hit: GenerateRequestsPerMinute exceeded. {"retryDelay": "19.5s"}',
+    )
+    kind, detail, delay = classify_rate_limit(rpm_exc)
+    assert kind == "rpm"
+    assert delay == 19.5
+    assert "GenerateRequestsPerMinute" in detail
+
+    tpm_exc = _http_error(RateLimitError, 429, "TokensPerMinute limit reached; retry in 8s")
+    kind, _, delay = classify_rate_limit(tpm_exc)
+    assert kind == "rpm"
+    assert delay == 8.0
+
+    long_unknown = _http_error(RateLimitError, 429, "generic limit\n" + ("x" * 400))
+    kind, detail, delay = classify_rate_limit(long_unknown)
+    assert kind == "unknown"
+    assert delay is None
+    assert "\n" not in detail
+    assert len(detail) <= 240
+    assert detail.endswith("...")
+
+
+def test_per_model_rpm_pacing_enforces_intervals_with_fake_clock() -> None:
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(round(dt, 4))
+        now[0] += dt
+
+    fake_sdk, _ = _fake_client(create_handler=lambda _: _fake_completion(content="ok"))
+    llm = AgentLLMClient(
+        _make_config(),
+        client=fake_sdk,
+        model_min_interval_s=DEFAULT_MODEL_MIN_INTERVAL_S,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+    )
+
+    for model, expected_gap in (
+        ("gemini-helium", 13.0),
+        ("gemini-4-hydrogen", 13.0),
+        ("gemini-3.8-flash", 13.0),
+        ("gemini-3.5-flash-lite", 4.5),
+    ):
+        sleeps.clear()
+        llm.chat_with_tools(
+            messages=[{"role": "user", "content": "1"}],
+            model_candidates=[model],
+        )
+        assert sleeps == []
+        now[0] += 1.0
+        llm.chat_with_tools(
+            messages=[{"role": "user", "content": "2"}],
+            model_candidates=[model],
+        )
+        assert sleeps == [pytest.approx(expected_gap - 1.0, abs=1e-3)]
+
+
+def test_rpm_429_sleeps_and_retries_same_model_before_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = [50.0]
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(round(dt, 3))
+        now[0] += dt
+
+    attempts_for_primary = [0]
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "gemini-4-hydrogen":
+            attempts_for_primary[0] += 1
+            if attempts_for_primary[0] <= 2:
+                raise _http_error(
+                    RateLimitError,
+                    429,
+                    "Quota exceeded: GenerateRequestsPerMinute. Please retry in 18s.",
+                )
+        return _fake_completion(content=f"ok from {model}")
+
+    fake_sdk, _ = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(
+        _make_config(),
+        client=fake_sdk,
+        model_min_interval_s=DEFAULT_MODEL_MIN_INTERVAL_S,
+        rpm_retries_per_model=2,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="kindus_agent.llm_client"):
+        res = llm.chat_with_tools(
+            messages=[{"role": "user", "content": "hello"}],
+            role_label="SceneWorker",
+            model_candidates=["gemini-4-hydrogen", "gemini-3.8-flash"],
+        )
+
+    assert res.model_used == "gemini-4-hydrogen"
+    assert calls == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen"]
+    assert sleeps == [18.0, 18.0]
+    assert "gemini-4-hydrogen" not in llm.exhausted_models
+    assert any("hit 429 (rpm)" in rec.message and "GenerateRequestsPerMinute" in rec.message for rec in caplog.records)
+
+    calls.clear()
+    sleeps.clear()
+
+    def always_rpm_primary(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "gemini-4-hydrogen":
+            raise _http_error(RateLimitError, 429, "PerMinute limit hit, retry in 90s")
+        return _fake_completion(content=f"served by {model}")
+
+    fake_sdk2, _ = _fake_client(create_handler=always_rpm_primary)
+    llm2 = AgentLLMClient(
+        _make_config(),
+        client=fake_sdk2,
+        model_min_interval_s=DEFAULT_MODEL_MIN_INTERVAL_S,
+        rpm_retries_per_model=2,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+    )
+    res2 = llm2.chat_with_tools(
+        messages=[{"role": "user", "content": "hello"}],
+        role_label="SceneWorker",
+        model_candidates=["gemini-4-hydrogen", "gemini-3.8-flash"],
+    )
+    assert res2.model_used == "gemini-3.8-flash"
+    assert calls == [
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+    ]
+    assert sleeps == [65.0, 65.0]
+
+
+def test_rpd_429_marks_model_exhausted_for_session_and_skips_subsequent_calls(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = [10.0]
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "gemini-helium":
+            raise _http_error(
+                RateLimitError,
+                429,
+                "Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel (daily limit).",
+            )
+        return _fake_completion(content=f"ok from {model}")
+
+    fake_sdk, _ = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(
+        _make_config(),
+        client=fake_sdk,
+        cooldown_seconds=30.0,
+        model_min_interval_s=DEFAULT_MODEL_MIN_INTERVAL_S,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="kindus_agent.llm_client"):
+        first = llm.chat_with_tools(
+            messages=[{"role": "user", "content": "plan 1"}],
+            role_label="LeadOrchestrator",
+            model_candidates=["gemini-helium", "gemini-4-hydrogen"],
+        )
+
+    assert first.model_used == "gemini-4-hydrogen"
+    assert calls == ["gemini-helium", "gemini-4-hydrogen"]
+    assert sleeps == []
+    assert "gemini-helium" in llm.exhausted_models
+    assert any("hit 429 (rpd)" in rec.message and "GenerateRequestsPerDay" in rec.message for rec in caplog.records)
+    assert any("daily quota (RPD) exhausted for session" in rec.message for rec in caplog.records)
+
+    now[0] += 500.0
+    second = llm.chat_with_tools(
+        messages=[{"role": "user", "content": "plan 2"}],
+        role_label="LeadOrchestrator",
+        model_candidates=["gemini-helium", "gemini-4-hydrogen"],
+    )
+    assert second.model_used == "gemini-4-hydrogen"
+    assert calls == ["gemini-helium", "gemini-4-hydrogen", "gemini-4-hydrogen"]
+
+    with pytest.raises(RuntimeError, match="RPD-exhausted"):
+        llm.chat_with_tools(
+            messages=[{"role": "user", "content": "plan 3"}],
+            role_label="LeadOrchestrator",
+            model_candidates=["gemini-helium"],
+        )
+
+
+def test_default_pacing_enabled_only_for_real_client_or_explicit_override() -> None:
+    fake_sdk, _ = _fake_client(create_handler=lambda _: _fake_completion(content="ok"))
+    injected_llm = AgentLLMClient(_make_config(), client=fake_sdk)
+    assert injected_llm._min_interval_for("gemini-helium") == 0.0
+    assert injected_llm._min_interval_for("gemini-3.5-flash-lite") == 0.0
+
+    explicit_llm = AgentLLMClient(
+        _make_config(),
+        client=fake_sdk,
+        model_min_interval_s=DEFAULT_MODEL_MIN_INTERVAL_S,
+    )
+    assert explicit_llm._min_interval_for("gemini-helium") == 13.0
+    assert explicit_llm._min_interval_for("gemini-3.5-flash-lite") == 4.5
+
+    real_llm = AgentLLMClient(_make_config(), client=None)
+    assert real_llm._min_interval_for("gemini-helium") == 13.0
+    assert real_llm._min_interval_for("gemini-4-hydrogen") == 13.0
+    assert real_llm._min_interval_for("gemini-3.8-flash") == 13.0
+    assert real_llm._min_interval_for("gemini-3.5-flash-lite") == 4.5

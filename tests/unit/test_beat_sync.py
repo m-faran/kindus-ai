@@ -455,8 +455,8 @@ def test_agent_loop_timing_sync_reflexion_triggers_and_recovers(tmp_path: Path) 
     assert any(r.failure_kind == "timing_sync" for r in result.state.active_reflexions)
     assert [req["model"] for req in scripted.recorded_requests] == [
         "gemini-3.5-flash-lite",
-        "gemini-helium",
-        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
     ]
     assert result.scene_summary.beat_sync_metrics["beat_count"] == 3
     assert result.scene_summary.beat_sync_metrics["expected_audio_s"] == 12.0

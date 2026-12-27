@@ -18,9 +18,20 @@ from db import CurriculumChunk
 from kindus_agent.llm_client import AgentLLMClient
 from kindus_agent.loop import (
     AgentLoop,
+    FRONTIER_ESCALATION_KINDS,
     LoopEvent,
     SCENE_WORKER_SYSTEM_PROMPT,
+    SCHEMA_ERROR_KINDS,
     advance_phase,
+)
+from kindus_agent.tools.manim_tools import (
+    CompileAxesPlotArgs,
+    GetLayoutSkeletonArgs,
+    RenderSceneGuardedArgs,
+    ValidateSceneCodeArgs,
+    _handle_compile_axes_plot,
+    _handle_get_layout_skeleton,
+    _handle_validate_scene_code,
 )
 from kindus_agent.memory.episodic import (
     EpisodeRecord,
@@ -28,13 +39,6 @@ from kindus_agent.memory.episodic import (
     RecalledEpisode,
 )
 from kindus_agent.memory.semantic import SemanticMemory
-from kindus_agent.tools.manim_tools import (
-    CompileAxesPlotArgs,
-    RenderSceneGuardedArgs,
-    ValidateSceneCodeArgs,
-    _handle_compile_axes_plot,
-    _handle_validate_scene_code,
-)
 from kindus_agent.tools.registry import RunSandbox, ToolRegistry
 from kindus_agent.types import (
     AgentBudget,
@@ -54,7 +58,9 @@ def _make_llm_config() -> LLMConfig:
         base_url="https://example.invalid/v1",
         api_key="test-key",
         model="gemini-3.5-flash-lite",
-        planner_model="gemini-4-hydrogen",
+        planner_model="gemini-helium",
+        planner_fallback_model="gemini-4-hydrogen",
+        planner_tertiary_model="gemini-3.8-flash",
         repair_escalation_model="gemini-helium",
         repair_escalation_fallback_model="gemini-4-hydrogen",
     )
@@ -501,11 +507,12 @@ def test_ast_validation_failure_triggers_reflexion_then_recovers(tmp_path: Path)
     assert len(episodic.recorded[0].reflexion_notes) == 1
     assert [req["model"] for req in scripted.recorded_requests] == [
         "gemini-3.5-flash-lite",
-        "gemini-helium",
-        "gemini-helium",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
     ]
-    assert result.trace["escalated_steps"] == 2
-    assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-helium"]
+    assert result.trace["escalated_steps"] == 0
+    assert result.trace["frontier_calls_used"] == 0
+    assert result.trace["models_used"] == ["gemini-3.5-flash-lite"]
 
 
 def test_prism_failure_triggers_reflexion_deduplicates_then_passes(tmp_path: Path) -> None:
@@ -604,12 +611,13 @@ def test_prism_failure_triggers_reflexion_deduplicates_then_passes(tmp_path: Pat
     assert len(reflect_transitions) == 2
     assert [req["model"] for req in scripted.recorded_requests] == [
         "gemini-3.5-flash-lite",
-        "gemini-helium",
-        "gemini-helium",
-        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
     ]
-    assert result.trace["escalated_steps"] == 3
-    assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-helium"]
+    assert result.trace["escalated_steps"] == 2
+    assert result.trace["frontier_calls_used"] == 2
+    assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
 
 
 def test_forced_epoch_compaction_preserves_all_six_pinned_fields(tmp_path: Path) -> None:
@@ -922,3 +930,300 @@ def test_advance_phase_enforces_legal_transitions_and_is_pure() -> None:
         advance_phase(base, LoopEvent(kind="complete"))
 
     assert "run_id" not in SCENE_WORKER_SYSTEM_PROMPT.lower()
+
+
+def test_schema_and_compile_errors_stay_on_cheap_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = RunSandbox("ws1_schema_cheap", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[{"ok": True, "prism_counts": {"overlap": 0, "total": 0}}],
+    )
+
+    real_compile = __import__("scene_compiler").compile_axes_plot_scene
+    compile_attempts = [0]
+
+    def _flaky_compile(*args: Any, **kwargs: Any) -> str:
+        compile_attempts[0] += 1
+        if compile_attempts[0] == 1:
+            raise ValueError("Invalid domain for curve evaluation")
+        return real_compile(*args, **kwargs)
+
+    monkeypatch.setattr("scene_compiler.compile_axes_plot_scene", _flaky_compile)
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[_tool_call("s1", "compile_axes_plot", {"spec": {}})]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("s2", "compile_axes_plot", _axes_spec_args())]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("s3", "compile_axes_plot", _axes_spec_args()),
+                    _tool_call(
+                        "s4",
+                        "render_scene_guarded",
+                        {
+                            "artifact_path": "artifacts/scene_01_compiled.py",
+                            "scene_label": "scene_01",
+                        },
+                    ),
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "s5",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Fixed schema and compiled cleanly.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    llm = AgentLLMClient(_make_llm_config(), client=scripted)
+    loop = AgentLoop(llm_client=llm, registry=registry, persist_episode=False)
+
+    goal = AgentGoal(
+        run_id="ws1_schema_cheap",
+        topic="Quadratic vertex form",
+        subject="math",
+        scene_number=1,
+        visual_archetype="axes_plot",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    reflexion_kinds = [r.failure_kind for r in result.state.active_reflexions]
+    assert "validation_error" in reflexion_kinds
+    assert "compile_axes_plot_error" in reflexion_kinds
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert result.trace["frontier_calls_used"] == 0
+    assert result.trace["escalated_steps"] == 0
+    assert "validation_error" in SCHEMA_ERROR_KINDS
+    assert "compile_axes_plot_error" in SCHEMA_ERROR_KINDS
+    assert "prism_layout" in FRONTIER_ESCALATION_KINDS
+
+
+def test_non_axes_synthesis_escalates_after_skeleton_and_strictly_caps_frontier_at_two(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("ws1_non_axes_cap", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    registry.register(
+        name="get_layout_skeleton",
+        description="Get reference layout skeleton.",
+        args_model=GetLayoutSkeletonArgs,
+        handler=_handle_get_layout_skeleton,
+    )
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[
+            {
+                "ok": False,
+                "error_code": "render_failed",
+                "summary": "NameError: name 'x' is not defined",
+                "payload": {"focused_error_lines": ["NameError: name 'x' is not defined"]},
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Title overlaps box"],
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 0, "total": 0},
+                "violations": [],
+            },
+        ],
+    )
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("n1", "get_layout_skeleton", {"archetype": "process_flow"})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n2",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n3",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n4",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n5",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Completed non-axes scene within frontier cap.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    llm = AgentLLMClient(_make_llm_config(), client=scripted)
+    loop = AgentLoop(
+        llm_client=llm,
+        registry=registry,
+        persist_episode=False,
+        max_frontier_calls_per_scene=2,
+        scene_badge="Scene 1 / 3",
+    )
+    goal = AgentGoal(
+        run_id="ws1_non_axes_cap",
+        topic="ATP synthesis flow",
+        subject="biology",
+        scene_number=1,
+        visual_archetype="process_flow",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert "gemini-helium" not in [req["model"] for req in scripted.recorded_requests]
+    assert result.trace["frontier_calls_used"] == 2
+    assert result.trace["escalated_steps"] == 2
+    bootstrap_content = scripted.recorded_requests[0]["messages"][1]["content"]
+    assert '"scene_badge": "Scene 1 / 3"' in bootstrap_content
+
+
+def test_frontier_chain_falls_back_from_rpd_hydrogen_to_flash_never_helium(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from openai import RateLimitError
+
+    sandbox = RunSandbox("ws1_frontier_fb", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Overlap"],
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 0, "total": 0},
+                "violations": [],
+            },
+        ],
+    )
+
+    turns = [
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "fb1",
+                    "render_scene_guarded",
+                    {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                )
+            ]
+        ),
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "fb2",
+                    "render_scene_guarded",
+                    {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                )
+            ]
+        ),
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "fb3",
+                    "finish_scene",
+                    {
+                        "video_path": "artifacts/scene_01.mp4",
+                        "summary": "Recovered via gemini-3.8-flash fallback.",
+                    },
+                )
+            ]
+        ),
+    ]
+    attempted_models: list[str] = []
+
+    class _HydrogenRpdClient:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs: Any) -> Any:
+            model = kwargs["model"]
+            attempted_models.append(model)
+            if model == "gemini-4-hydrogen":
+                req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+                resp = httpx.Response(status_code=429, request=req)
+                raise RateLimitError(
+                    message="GenerateRequestsPerDay exceeded for hydrogen",
+                    response=resp,
+                    body={"error": {"message": "GenerateRequestsPerDay exceeded"}},
+                )
+            return turns.pop(0)
+
+    llm = AgentLLMClient(_make_llm_config(), client=_HydrogenRpdClient())
+    loop = AgentLoop(llm_client=llm, registry=registry, persist_episode=False)
+    goal = AgentGoal(
+        run_id="ws1_frontier_fb",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=6))
+
+    assert result.state.phase == "COMPLETED"
+    assert attempted_models == [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert "gemini-helium" not in attempted_models
+    assert result.trace["frontier_calls_used"] == 1
+    assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]

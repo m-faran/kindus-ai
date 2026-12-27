@@ -81,13 +81,33 @@ _RAW_MANIM_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _MAX_EPISODE_TEXT_CHARS = 440
 
+SCHEMA_ERROR_KINDS: frozenset[str] = frozenset(
+    {
+        "validation_error",
+        "ast_validation",
+        "unknown_tool",
+        "path_violation",
+        "compile_axes_plot_error",
+    }
+)
+
+FRONTIER_ESCALATION_KINDS: frozenset[str] = frozenset(
+    {
+        "render_runtime",
+        "render_timeout",
+        "prism_layout",
+        "timing_sync",
+        "vqa_visual",
+    }
+)
+
 SCENE_WORKER_SYSTEM_PROMPT = """You are the Kindus Scene Worker agent. Your job is to produce one verified, overlap-free Manim Community (v0.18+) educational STEM animation scene using the provided tools.
 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) to anchor STEM equations and facts, and call `recall_episodes` (using the topic, subject, and archetype) to avoid known pitfalls.
 2. Build and validate the scene:
-   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then `validate_scene_code` with `artifact_path` (`code: null`), then `render_scene_guarded` with `artifact_path` (`code: null`). When `beats` are provided in `[SCENE_TASK]`, set `spec.captions` to `[b.caption for b in beats]` and pass `beat_durations=[b.audio_duration_seconds for b in beats]` to `compile_axes_plot`.
-   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `BeatClock`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]` (call `fit_to_stage(main_group, max_h=4.2, center_y=0.05)` so cards/shapes stay strictly below `y = 2.6`), Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `validate_scene_code` and `render_scene_guarded`.
+   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then `validate_scene_code` with `artifact_path` (`code: null`), then `render_scene_guarded` with `artifact_path` (`code: null`) and `scene_badge` from `[SCENE_TASK]`. When `beats` are provided in `[SCENE_TASK]`, set `spec.captions` to `[b.caption for b in beats]` and pass `beat_durations=[b.audio_duration_seconds for b in beats]` to `compile_axes_plot`.
+   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `BeatClock`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]` (call `fit_to_stage(main_group, max_h=4.2, center_y=0.05)` so cards/shapes stay strictly below `y = 2.6`), Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `validate_scene_code` and `render_scene_guarded` (passing `scene_badge` from `[SCENE_TASK]`).
 3. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), `timing_sync` under-pacing error, or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
 4. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and optional TTS/VQA passes when requested in the task), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
 
@@ -117,6 +137,14 @@ class AgentLoopResult(BaseModel):
     scene_summary: SceneArtifactSummary
     trace_artifact: ArtifactRef | None = None
     trace: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass
+class AgentLoopState:
+    frontier_calls_used: int = 0
+    skeleton_fetched: bool = False
+    has_attempted_code: bool = False
+    last_step_reflexion_kind: str | None = None
 
 
 @dataclass
@@ -311,16 +339,19 @@ def _build_bootstrap_message(
     goal: AgentGoal,
     *,
     scene_label: str,
+    scene_badge: str | None = None,
     enable_tts: bool,
     enable_vqa: bool,
 ) -> str:
+    scene_number = goal.scene_number if goal.scene_number is not None else 1
     payload: dict[str, Any] = {
         "topic": goal.topic,
         "subject": goal.subject,
         "grade": goal.grade,
-        "scene_number": goal.scene_number if goal.scene_number is not None else 1,
+        "scene_number": scene_number,
         "scene_title": goal.scene_title or goal.topic,
         "scene_label": scene_label,
+        "scene_badge": scene_badge or f"Scene {scene_number}",
         "visual_archetype": goal.visual_archetype or "process_flow",
         "visual_instructions": goal.visual_instructions,
         "caption_summary": goal.caption_summary,
@@ -507,7 +538,10 @@ def _build_reflexion_note(
         return None
 
     if not obs.ok:
-        failure_kind = obs.error_code or f"{obs.tool_name}_error"
+        if obs.tool_name == "compile_axes_plot" and obs.error_code in (None, "tool_error"):
+            failure_kind = "compile_axes_plot_error"
+        else:
+            failure_kind = obs.error_code or f"{obs.tool_name}_error"
         return ReflexionNote(
             failure_kind=failure_kind,
             root_cause=_sanitize_episode_text(
@@ -586,6 +620,8 @@ class AgentLoop:
         high_water_ratio: float = 0.70,
         low_water_ratio: float = 0.35,
         keep_recent_turns: int = 2,
+        max_frontier_calls_per_scene: int = 2,
+        scene_badge: str | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.registry = registry
@@ -600,6 +636,8 @@ class AgentLoop:
         self.high_water_ratio = high_water_ratio
         self.low_water_ratio = low_water_ratio
         self.keep_recent_turns = keep_recent_turns
+        self.max_frontier_calls_per_scene = max(0, int(max_frontier_calls_per_scene))
+        self.scene_badge = scene_badge
 
         register_memory_tools(
             self.registry,
@@ -607,6 +645,48 @@ class AgentLoop:
             episodic_memory=self.episodic_memory,
         )
         _register_finish_scene_tool(self.registry)
+
+    def _should_use_frontier(
+        self,
+        goal: AgentGoal,
+        loop_state: AgentLoopState,
+        step_index: int,
+    ) -> bool:
+        if loop_state.frontier_calls_used >= self.max_frontier_calls_per_scene:
+            return False
+        if loop_state.last_step_reflexion_kind in SCHEMA_ERROR_KINDS:
+            return False
+        if loop_state.last_step_reflexion_kind in FRONTIER_ESCALATION_KINDS:
+            return True
+        archetype = goal.visual_archetype or "process_flow"
+        if (
+            archetype != "axes_plot"
+            and loop_state.frontier_calls_used == 0
+            and not loop_state.has_attempted_code
+            and (loop_state.skeleton_fetched or step_index >= 1)
+        ):
+            return True
+        return False
+
+    def _is_frontier_model(self, model_used: str | None) -> bool:
+        if not model_used:
+            return False
+        cfg = getattr(self.llm_client, "config", None)
+        if cfg is None:
+            return False
+        cheap_model = getattr(cfg, "model", None)
+        if model_used == cheap_model:
+            return False
+        frontier_models = {
+            m
+            for m in (
+                getattr(cfg, "repair_escalation_fallback_model", None),
+                getattr(cfg, "planner_tertiary_model", None),
+                getattr(cfg, "repair_escalation_model", None),
+            )
+            if m
+        }
+        return model_used in frontier_models
 
     def _effective_model_candidates(self, *, escalated: bool = False) -> list[str] | None:
         if self.model_candidates is not None:
@@ -616,20 +696,16 @@ class AgentLoop:
         cfg = getattr(self.llm_client, "config", None)
         if cfg is None:
             return None
+        cheap_model = getattr(cfg, "model", None)
+        tertiary = getattr(cfg, "planner_tertiary_model", None)
         if escalated:
             raw = [
-                getattr(cfg, "repair_escalation_model", None),
                 getattr(cfg, "repair_escalation_fallback_model", None),
-                getattr(cfg, "planner_tertiary_model", None),
-                getattr(cfg, "model", None),
+                tertiary,
+                cheap_model,
             ]
         else:
-            raw = [
-                getattr(cfg, "model", None),
-                getattr(cfg, "planner_tertiary_model", None),
-                getattr(cfg, "repair_escalation_fallback_model", None),
-                getattr(cfg, "repair_escalation_model", None),
-            ]
+            raw = [cheap_model] if cheap_model else [tertiary]
         chain: list[str] = []
         for item in raw:
             if item and item not in chain:
@@ -671,6 +747,7 @@ class AgentLoop:
             _build_bootstrap_message(
                 goal,
                 scene_label=scene_label,
+                scene_badge=self.scene_badge,
                 enable_tts=self.enable_tts,
                 enable_vqa=self.enable_vqa,
             )
@@ -679,6 +756,7 @@ class AgentLoop:
         initial_slot0_sha256 = ledger.slot0_sha256
         slot0_sha256_drift_count = 0
         escalated_steps = 0
+        loop_state = AgentLoopState()
         phase_history: list[dict[str, Any]] = []
         step_records: list[dict[str, Any]] = []
         compaction_events: list[dict[str, Any]] = []
@@ -773,13 +851,13 @@ class AgentLoop:
                 ),
             )
 
-            is_escalated = len(state.active_reflexions) > 0
+            use_frontier = self._should_use_frontier(goal, loop_state, state.step_count)
             try:
                 turn = self.llm_client.chat_with_tools(
                     ledger.build_messages(),
                     ledger.tools,
                     role_label=self.role_label,
-                    model_candidates=self._effective_model_candidates(escalated=is_escalated),
+                    model_candidates=self._effective_model_candidates(escalated=use_frontier),
                     slot0_sha256=ledger.slot0_sha256,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -793,7 +871,9 @@ class AgentLoop:
                 )
                 break
 
-            if is_escalated:
+            actual_model = self.llm_client.last_model_used or turn.model_used
+            if self._is_frontier_model(actual_model):
+                loop_state.frontier_calls_used += 1
                 escalated_steps += 1
 
             usage = turn.usage
@@ -941,61 +1021,68 @@ class AgentLoop:
                         update={"episode_recalls": state.episode_recalls + 1}
                     )
 
-                elif tc.name == "validate_scene_code" and obs.ok:
-                    _remove_open_work("Build and validate")
+                elif tc.name == "get_layout_skeleton" and obs.ok:
+                    loop_state.skeleton_fetched = True
 
-                elif tc.name == "render_scene_guarded" and obs.ok:
-                    raw_counts = obs.payload.get("prism_counts")
-                    counts, total = _extract_prism_total(
-                        raw_counts if isinstance(raw_counts, dict) else {}
-                    )
-                    video_art = next(
-                        (a for a in obs.artifacts if a.kind == "video_mp4"),
-                        None,
-                    )
-                    video_path = str(
-                        obs.payload.get("video_path")
-                        or (video_art.path if video_art is not None else "")
-                    )
-                    if video_art is None and video_path:
-                        try:
-                            resolved = self.registry.sandbox.resolve_path(video_path)
-                            if resolved.exists() and resolved.is_file():
-                                video_art = self.registry.sandbox.register_existing_artifact(
-                                    "video_mp4",
-                                    resolved,
-                                    summary=f"Rendered MP4 for {scene_label}",
-                                )
-                                if video_art.artifact_id not in seen_artifact_ids:
-                                    seen_artifact_ids.add(video_art.artifact_id)
-                                    state.verified_artifacts.append(video_art)
-                        except Exception:  # noqa: BLE001
-                            video_art = None
+                elif tc.name == "validate_scene_code":
+                    loop_state.has_attempted_code = True
+                    if obs.ok:
+                        _remove_open_work("Build and validate")
 
-                    dur_raw = obs.payload.get("duration_seconds")
-                    dur = float(dur_raw) if isinstance(dur_raw, (int, float)) else None
-                    holds_raw = obs.payload.get("hold_intervals")
-                    holds = holds_raw if isinstance(holds_raw, list) else []
-                    timings_raw = obs.payload.get("beat_timings")
-                    beat_timings = (
-                        [dict(item) for item in timings_raw if isinstance(item, dict)]
-                        if isinstance(timings_raw, list)
-                        else []
-                    )
+                elif tc.name == "render_scene_guarded":
+                    loop_state.has_attempted_code = True
+                    if obs.ok:
+                        raw_counts = obs.payload.get("prism_counts")
+                        counts, total = _extract_prism_total(
+                            raw_counts if isinstance(raw_counts, dict) else {}
+                        )
+                        video_art = next(
+                            (a for a in obs.artifacts if a.kind == "video_mp4"),
+                            None,
+                        )
+                        video_path = str(
+                            obs.payload.get("video_path")
+                            or (video_art.path if video_art is not None else "")
+                        )
+                        if video_art is None and video_path:
+                            try:
+                                resolved = self.registry.sandbox.resolve_path(video_path)
+                                if resolved.exists() and resolved.is_file():
+                                    video_art = self.registry.sandbox.register_existing_artifact(
+                                        "video_mp4",
+                                        resolved,
+                                        summary=f"Rendered MP4 for {scene_label}",
+                                    )
+                                    if video_art.artifact_id not in seen_artifact_ids:
+                                        seen_artifact_ids.add(video_art.artifact_id)
+                                        state.verified_artifacts.append(video_art)
+                            except Exception:  # noqa: BLE001
+                                video_art = None
 
-                    candidate = _RenderCandidate(
-                        video_artifact=video_art,
-                        video_path=video_path,
-                        prism_counts=counts,
-                        prism_total=total,
-                        duration_seconds=dur,
-                        hold_intervals=holds,
-                        beat_timings=beat_timings,
-                    )
-                    if best_render is None or candidate.prism_total <= best_render.prism_total:
-                        best_render = candidate
-                    if total == 0 and _is_timing_ok(candidate):
-                        _remove_open_work("Render scene via render_scene_guarded")
+                        dur_raw = obs.payload.get("duration_seconds")
+                        dur = float(dur_raw) if isinstance(dur_raw, (int, float)) else None
+                        holds_raw = obs.payload.get("hold_intervals")
+                        holds = holds_raw if isinstance(holds_raw, list) else []
+                        timings_raw = obs.payload.get("beat_timings")
+                        beat_timings = (
+                            [dict(item) for item in timings_raw if isinstance(item, dict)]
+                            if isinstance(timings_raw, list)
+                            else []
+                        )
+
+                        candidate = _RenderCandidate(
+                            video_artifact=video_art,
+                            video_path=video_path,
+                            prism_counts=counts,
+                            prism_total=total,
+                            duration_seconds=dur,
+                            hold_intervals=holds,
+                            beat_timings=beat_timings,
+                        )
+                        if best_render is None or candidate.prism_total <= best_render.prism_total:
+                            best_render = candidate
+                        if total == 0 and _is_timing_ok(candidate):
+                            _remove_open_work("Render scene via render_scene_guarded")
 
                 elif tc.name == "synthesize_audio" and obs.ok:
                     audio_art = next(
@@ -1133,6 +1220,10 @@ class AgentLoop:
                         step_index=state.step_count,
                     )
                 )
+
+            loop_state.last_step_reflexion_kind = (
+                step_notes[-1].failure_kind if step_notes else None
+            )
 
             if step_notes:
                 state = _transition(
@@ -1279,6 +1370,7 @@ class AgentLoop:
             "steps": step_records,
             "models_used": models_used,
             "escalated_steps": escalated_steps,
+            "frontier_calls_used": loop_state.frontier_calls_used,
             "kv_cache_hit_ratio": kv_cache_hit_ratio,
             "slot0_sha256": ledger.slot0_sha256,
             "slot0_sha256_drift_count": slot0_sha256_drift_count,
@@ -1311,10 +1403,13 @@ class AgentLoop:
 __all__ = [
     "AgentLoop",
     "AgentLoopResult",
+    "AgentLoopState",
+    "FRONTIER_ESCALATION_KINDS",
     "FinishSceneArgs",
     "LoopEvent",
     "LoopEventKind",
     "SCENE_WORKER_SYSTEM_PROMPT",
+    "SCHEMA_ERROR_KINDS",
     "advance_phase",
     "register_memory_tools",
 ]

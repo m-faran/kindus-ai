@@ -239,6 +239,7 @@ class LessonOrchestrator:
         max_tokens: int = 180_000,
         max_wall_seconds: float = 900.0,
         max_compactions: int = 2,
+        max_frontier_calls_per_scene: int = 2,
     ) -> None:
         self.llm_client = llm_client
         self.semantic_memory = semantic_memory if semantic_memory is not None else SemanticMemory()
@@ -258,6 +259,9 @@ class LessonOrchestrator:
         self.max_tokens = int(max_tokens)
         self.max_wall_seconds = float(max_wall_seconds)
         self.max_compactions = max(1, int(max_compactions))
+        self.max_frontier_calls_per_scene = max(0, int(max_frontier_calls_per_scene))
+        self._scene_badges: dict[str, str] = {}
+        self._scene_badges_lock = threading.Lock()
 
     def _effective_model_candidates(self) -> list[str] | None:
         if self.model_candidates is not None:
@@ -282,6 +286,8 @@ class LessonOrchestrator:
         scene_goal: AgentGoal,
         worker_sandbox: RunSandbox,
     ) -> AgentLoopResult:
+        with self._scene_badges_lock:
+            scene_badge = self._scene_badges.get(scene_goal.run_id)
         worker_registry = ToolRegistry(worker_sandbox)
         register_manim_tools(worker_registry)
         register_media_tools(worker_registry, vqa_client=self.vqa_client)
@@ -292,6 +298,8 @@ class LessonOrchestrator:
             episodic_memory=self.episodic_memory,
             enable_tts=False,
             enable_vqa=self.enable_vqa,
+            max_frontier_calls_per_scene=self.max_frontier_calls_per_scene,
+            scene_badge=scene_badge,
         )
         return worker_loop.run(
             scene_goal,
@@ -386,6 +394,8 @@ class LessonOrchestrator:
                 },
             )
 
+            total_scenes_planned = len(ctx.planned_scene_numbers) or len(specs_to_run)
+
             def _execute_scene(spec: SceneSpec) -> tuple[SceneArtifactSummary, dict[str, Any], dict[str, Any]]:
                 nonlocal active_workers
                 with concurrency_lock:
@@ -397,6 +407,8 @@ class LessonOrchestrator:
                     f"scene_{spec.scene_number:02d}",
                     base_dir=sandbox.root / "workers",
                 )
+                scene_badge = f"Scene {spec.scene_number} / {total_scenes_planned}"
+                scene_run_id = f"{ctx.run_id}_s{spec.scene_number:02d}"
                 timed_beats: list[SceneBeat] = []
                 beat_wav_paths: list[Path] = []
                 pre_synth_wav_path: Path | None = None
@@ -456,7 +468,7 @@ class LessonOrchestrator:
                         or spec.caption_summary
                     )
                     scene_goal = AgentGoal(
-                        run_id=f"{ctx.run_id}_s{spec.scene_number:02d}",
+                        run_id=scene_run_id,
                         topic=active_topic,
                         subject=ctx.subject,
                         grade=ctx.grade,
@@ -473,6 +485,8 @@ class LessonOrchestrator:
                         target_duration_seconds=target_duration_seconds,
                     )
 
+                    with self._scene_badges_lock:
+                        self._scene_badges[scene_run_id] = scene_badge
                     runner = self.worker_runner or self._run_default_worker
                     loop_result = runner(scene_goal, worker_sandbox)
                     summary = loop_result.scene_summary
@@ -489,6 +503,7 @@ class LessonOrchestrator:
                     compact_item = {
                         "scene_number": spec.scene_number,
                         "scene_title": spec.scene_title,
+                        "scene_badge": scene_badge,
                         "visual_archetype": spec.visual_archetype,
                         "status": "failed",
                         "video_path": None,
@@ -501,6 +516,7 @@ class LessonOrchestrator:
                     trace_entry = {
                         "scene_number": spec.scene_number,
                         "scene_title": spec.scene_title,
+                        "scene_badge": scene_badge,
                         "visual_archetype": spec.visual_archetype,
                         "status": "failed",
                         "steps": 0,
@@ -512,9 +528,12 @@ class LessonOrchestrator:
                         "episode_id": None,
                         "models_used": [],
                         "escalated_steps": 0,
+                        "frontier_calls_used": 0,
                     }
                     return failed_summary, compact_item, trace_entry
                 finally:
+                    with self._scene_badges_lock:
+                        self._scene_badges.pop(scene_run_id, None)
                     with concurrency_lock:
                         active_workers -= 1
 
@@ -641,6 +660,7 @@ class LessonOrchestrator:
                 compact_item = {
                     "scene_number": updated_summary.scene_number,
                     "scene_title": updated_summary.scene_title,
+                    "scene_badge": scene_badge,
                     "visual_archetype": updated_summary.visual_archetype,
                     "status": updated_summary.status,
                     "video_path": final_video_ref.path if final_video_ref is not None else None,
@@ -654,6 +674,7 @@ class LessonOrchestrator:
                 trace_entry = {
                     "scene_number": updated_summary.scene_number,
                     "scene_title": updated_summary.scene_title,
+                    "scene_badge": scene_badge,
                     "visual_archetype": updated_summary.visual_archetype,
                     "status": updated_summary.status,
                     "steps": updated_summary.steps_used,
@@ -671,6 +692,7 @@ class LessonOrchestrator:
                         list(worker_models_used) if isinstance(worker_models_used, list) else []
                     ),
                     "escalated_steps": int(worker_trace.get("escalated_steps", 0)),
+                    "frontier_calls_used": int(worker_trace.get("frontier_calls_used", 0)),
                     "beat_sync_metrics": merged_beat_metrics,
                 }
                 return updated_summary, compact_item, trace_entry

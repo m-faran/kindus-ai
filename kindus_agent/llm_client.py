@@ -6,8 +6,10 @@ import copy
 import json
 import logging
 import random
+import re
+import threading
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 from openai import (
     APITimeoutError,
@@ -30,6 +32,60 @@ from kindus_agent.types import ToolCallRequest, UsageTelemetry
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+RateLimitKind = Literal["rpm", "rpd", "unknown"]
+
+DEFAULT_MODEL_MIN_INTERVAL_S: dict[str, float] = {
+    "gemini-helium": 13.0,
+    "gemini-4-hydrogen": 13.0,
+    "gemini-3.8-flash": 13.0,
+    "gemini-3.5-flash-lite": 4.5,
+}
+
+_RPD_RE = re.compile(
+    r"PerDay|per_day|per day|daily|GenerateRequestsPerDay",
+    re.IGNORECASE,
+)
+_RPM_RE = re.compile(
+    r"PerMinute|per_minute|per minute|(?<![A-Za-z])RPM(?![A-Za-z])|"
+    r"GenerateRequestsPerMinute|TokensPerMinute|(?<![A-Za-z])TPM(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_RETRY_IN_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)s", re.IGNORECASE)
+_RETRY_DELAY_RE = re.compile(r"retryDelay['\":=\s]+(\d+(?:\.\d+)?)s?", re.IGNORECASE)
+
+
+def classify_rate_limit(exc: Exception) -> tuple[RateLimitKind, str, float | None]:
+    """Classify a 429 exception as RPD vs RPM vs unknown and extract short detail + retry delay."""
+    raw = " ".join(str(exc).split())
+    body = getattr(exc, "body", None)
+    search_text = raw
+    if body is not None:
+        body_str = " ".join(str(body).split())
+        if body_str and body_str not in raw:
+            search_text = f"{raw} {body_str}".strip()
+
+    detail = raw[:237].rstrip() + "..." if len(raw) > 240 else raw
+
+    kind: RateLimitKind
+    if _RPD_RE.search(search_text):
+        kind = "rpd"
+    elif _RPM_RE.search(search_text):
+        kind = "rpm"
+    else:
+        kind = "unknown"
+
+    retry_delay: float | None = None
+    for pattern in (_RETRY_IN_RE, _RETRY_DELAY_RE):
+        match = pattern.search(search_text)
+        if match:
+            try:
+                retry_delay = float(match.group(1))
+            except ValueError:
+                retry_delay = None
+            break
+
+    return kind, detail, retry_delay
 
 
 class LLMToolTurnResult(BaseModel):
@@ -170,13 +226,29 @@ class AgentLLMClient:
         timeout_seconds: float = 45.0,
         frontier_timeout_seconds: float = 90.0,
         final_fallback_retries: int = 3,
+        model_min_interval_s: dict[str, float] | None = None,
+        rpm_retries_per_model: int = 2,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.config = config
         self.cooldown_seconds = cooldown_seconds
         self.timeout_seconds = timeout_seconds
         self.frontier_timeout_seconds = frontier_timeout_seconds
         self.final_fallback_retries = max(1, final_fallback_retries)
+        self.rpm_retries_per_model = max(0, int(rpm_retries_per_model))
+        self._clock = clock
+        self._sleep = sleep_fn
+        self._lock = threading.Lock()
         self.last_model_used: str | None = None
+        if model_min_interval_s is not None:
+            self._model_min_interval_s = {
+                k: max(0.0, float(v)) for k, v in model_min_interval_s.items()
+            }
+        elif client is None:
+            self._model_min_interval_s = dict(DEFAULT_MODEL_MIN_INTERVAL_S)
+        else:
+            self._model_min_interval_s = {}
         self.client = (
             client
             if client is not None
@@ -189,10 +261,48 @@ class AgentLLMClient:
         )
         self._cooldown_until: dict[tuple[str, str], float] = {}
         self._failure_streak: dict[tuple[str, str], int] = {}
+        self._last_request_at: dict[str, float] = {}
+        self._exhausted_models: set[str] = set()
+
+    @property
+    def exhausted_models(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._exhausted_models)
 
     def reset_cooldowns(self) -> None:
-        self._cooldown_until.clear()
-        self._failure_streak.clear()
+        with self._lock:
+            self._cooldown_until.clear()
+            self._failure_streak.clear()
+            self._exhausted_models.clear()
+            self._last_request_at.clear()
+
+    def _min_interval_for(self, candidate: str) -> float:
+        if not self._model_min_interval_s:
+            return 0.0
+        if candidate in self._model_min_interval_s:
+            return self._model_min_interval_s[candidate]
+        lower = candidate.lower()
+        for key, val in self._model_min_interval_s.items():
+            if key.lower() == lower:
+                return val
+        return 0.0
+
+    def _wait_for_pacing_slot(self, candidate: str) -> None:
+        min_interval = self._min_interval_for(candidate)
+        if min_interval <= 0.0:
+            return
+        with self._lock:
+            now = self._clock()
+            last_at = self._last_request_at.get(candidate)
+            if last_at is None:
+                self._last_request_at[candidate] = now
+                wait_s = 0.0
+            else:
+                next_slot = max(now, last_at + min_interval)
+                self._last_request_at[candidate] = next_slot
+                wait_s = next_slot - now
+        if wait_s > 0.0:
+            self._sleep(wait_s)
 
     def _resolve_timeout(self, candidate: str) -> float:
         lower = candidate.lower()
@@ -237,37 +347,123 @@ class AgentLLMClient:
         if not chain:
             raise ValueError(f"Empty model candidate chain for role '{role_label}'.")
 
-        for idx, candidate in enumerate(chain):
-            is_last = idx == len(chain) - 1
+        with self._lock:
+            available = [c for c in chain if c not in self._exhausted_models]
+        if not available:
+            raise RuntimeError(
+                f"All {role_label} candidate models are RPD-exhausted for this session: {chain}"
+            )
+
+        for idx, candidate in enumerate(available):
+            is_last = idx == len(available) - 1
             cooldown_key = (role_label, candidate)
-            if not is_last and self._cooldown_until.get(cooldown_key, 0.0) > time.monotonic():
+            with self._lock:
+                if candidate in self._exhausted_models:
+                    if is_last:
+                        raise RuntimeError(
+                            f"All {role_label} candidate models are RPD-exhausted for this session: {chain}"
+                        )
+                    continue
+                in_cooldown = (
+                    not is_last
+                    and self._cooldown_until.get(cooldown_key, 0.0) > self._clock()
+                )
+            if in_cooldown:
                 logger.warning(
                     "%s model '%s' is in cooldown; skipping to '%s'.",
                     role_label,
                     candidate,
-                    chain[idx + 1],
+                    available[idx + 1],
                 )
                 continue
 
-            max_attempts = self.final_fallback_retries if is_last else 1
+            min_interval = self._min_interval_for(candidate)
+            rpm_retries_done = 0
+            fallback_attempts_done = 0
+            skip_next_pacing = False
             last_exc: Exception | None = None
+            marked_rpd_exhausted = False
 
-            for attempt in range(max_attempts):
+            while True:
+                if not skip_next_pacing:
+                    self._wait_for_pacing_slot(candidate)
+                skip_next_pacing = False
+
                 t0 = time.perf_counter()
                 try:
                     response = invoke(candidate)
                     latency_ms = (time.perf_counter() - t0) * 1000.0
-                    self._failure_streak.pop(cooldown_key, None)
-                    self._cooldown_until.pop(cooldown_key, None)
-                    self.last_model_used = candidate
+                    with self._lock:
+                        self._failure_streak.pop(cooldown_key, None)
+                        self._cooldown_until.pop(cooldown_key, None)
+                        self.last_model_used = candidate
                     return response, candidate, latency_ms
                 except (RateLimitError, APITimeoutError, NotFoundError, APIStatusError) as exc:
-                    if isinstance(exc, APIStatusError) and exc.status_code < 500 and exc.status_code not in (404, 429):
+                    if (
+                        isinstance(exc, APIStatusError)
+                        and exc.status_code < 500
+                        and exc.status_code not in (404, 429)
+                    ):
                         raise
                     last_exc = exc
-                    if is_last and attempt < max_attempts - 1:
-                        delay = min(30.0, (2 ** attempt) * 1.5 + random.uniform(0.25, 1.0))
-                        time.sleep(delay)
+
+                    is_429 = isinstance(exc, RateLimitError) or (
+                        isinstance(exc, APIStatusError) and exc.status_code == 429
+                    )
+                    if is_429:
+                        kind, detail, retry_delay = classify_rate_limit(exc)
+                        logger.warning(
+                            "%s model '%s' hit 429 (%s): %s",
+                            role_label,
+                            candidate,
+                            kind,
+                            detail,
+                        )
+                        if kind == "rpd":
+                            with self._lock:
+                                self._exhausted_models.add(candidate)
+                                self._failure_streak.pop(cooldown_key, None)
+                            marked_rpd_exhausted = True
+                            logger.warning(
+                                "%s model '%s' daily quota (RPD) exhausted for session; %s",
+                                role_label,
+                                candidate,
+                                "no fallback left."
+                                if is_last
+                                else f"skipping to '{available[idx + 1]}'.",
+                            )
+                            break
+
+                        if kind == "rpm":
+                            if rpm_retries_done < self.rpm_retries_per_model:
+                                wait_s = min(
+                                    65.0,
+                                    max(retry_delay or 0.0, min_interval or 13.0),
+                                )
+                                rpm_retries_done += 1
+                                logger.warning(
+                                    "%s model '%s' RPM throttled; sleeping %.2fs before retry %d/%d.",
+                                    role_label,
+                                    candidate,
+                                    wait_s,
+                                    rpm_retries_done,
+                                    self.rpm_retries_per_model,
+                                )
+                                self._sleep(wait_s)
+                                with self._lock:
+                                    self._last_request_at[candidate] = self._clock()
+                                skip_next_pacing = True
+                                continue
+                            break
+
+                    fallback_attempts_done += 1
+                    if is_last and fallback_attempts_done < self.final_fallback_retries:
+                        delay = min(
+                            30.0,
+                            (2 ** (fallback_attempts_done - 1)) * 1.5
+                            + random.uniform(0.25, 1.0),
+                        )
+                        self._sleep(delay)
                         continue
                     break
 
@@ -275,26 +471,32 @@ class AgentLLMClient:
             if is_last:
                 raise last_exc
 
-            if isinstance(last_exc, RateLimitError) or (
-                isinstance(last_exc, APIStatusError) and last_exc.status_code == 429
-            ):
-                self._cooldown_until[cooldown_key] = time.monotonic() + self.cooldown_seconds
-                self._failure_streak[cooldown_key] = 0
-            elif isinstance(last_exc, APITimeoutError) or (
-                isinstance(last_exc, APIStatusError) and last_exc.status_code >= 500
-            ):
-                streak = self._failure_streak.get(cooldown_key, 0) + 1
-                self._failure_streak[cooldown_key] = streak
-                if streak >= 2:
-                    self._cooldown_until[cooldown_key] = time.monotonic() + self.cooldown_seconds
+            if not marked_rpd_exhausted:
+                with self._lock:
+                    if isinstance(last_exc, RateLimitError) or (
+                        isinstance(last_exc, APIStatusError) and last_exc.status_code == 429
+                    ):
+                        self._cooldown_until[cooldown_key] = (
+                            self._clock() + self.cooldown_seconds
+                        )
+                        self._failure_streak[cooldown_key] = 0
+                    elif isinstance(last_exc, APITimeoutError) or (
+                        isinstance(last_exc, APIStatusError) and last_exc.status_code >= 500
+                    ):
+                        streak = self._failure_streak.get(cooldown_key, 0) + 1
+                        self._failure_streak[cooldown_key] = streak
+                        if streak >= 2:
+                            self._cooldown_until[cooldown_key] = (
+                                self._clock() + self.cooldown_seconds
+                            )
 
-            logger.warning(
-                "%s model '%s' unavailable (%s); falling back to '%s'.",
-                role_label,
-                candidate,
-                type(last_exc).__name__,
-                chain[idx + 1],
-            )
+                logger.warning(
+                    "%s model '%s' unavailable (%s); falling back to '%s'.",
+                    role_label,
+                    candidate,
+                    type(last_exc).__name__,
+                    available[idx + 1],
+                )
 
         raise RuntimeError(f"Exhausted {role_label} candidate chain: {chain}")
 
@@ -429,4 +631,10 @@ class AgentLLMClient:
         return model_instance, usage
 
 
-__all__ = ["AgentLLMClient", "LLMToolTurnResult"]
+__all__ = [
+    "AgentLLMClient",
+    "DEFAULT_MODEL_MIN_INTERVAL_S",
+    "LLMToolTurnResult",
+    "RateLimitKind",
+    "classify_rate_limit",
+]

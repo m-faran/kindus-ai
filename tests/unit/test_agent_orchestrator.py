@@ -1212,3 +1212,108 @@ def test_orchestrator_defaults_to_planner_model_chain_and_propagates_worker_mode
         "gemini-helium",
     ]
     assert result.trace["worker_traces"][0]["escalated_steps"] == 2
+    assert result.trace["worker_traces"][0]["scene_badge"] == "Scene 1 / 3"
+    assert result.trace["worker_traces"][1]["scene_badge"] == "Scene 2 / 3"
+    assert result.trace["worker_traces"][2]["scene_badge"] == "Scene 3 / 3"
+
+
+def test_orchestrator_forwards_scene_badge_and_frontier_cap_to_default_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    captured_worker_configs: list[dict[str, Any]] = []
+
+    class _CapturingAgentLoop:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_worker_configs.append(
+                {
+                    "max_frontier_calls_per_scene": kwargs.get("max_frontier_calls_per_scene"),
+                    "scene_badge": kwargs.get("scene_badge"),
+                }
+            )
+            self._sandbox = kwargs["registry"].sandbox
+
+        def run(self, goal: AgentGoal, budget: AgentBudget | None = None) -> AgentLoopResult:
+            _ = budget
+            res = _make_worker_result(goal, self._sandbox)
+            res.trace["frontier_calls_used"] = 1
+            return res
+
+    monkeypatch.setattr("kindus_agent.orchestrator.AgentLoop", _CapturingAgentLoop)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "Done."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        max_concurrency=1,
+        enable_tts=False,
+        max_frontier_calls_per_scene=2,
+    )
+    result = orchestrator.run(
+        "Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        run_id="run_badge01",
+    )
+
+    assert result.response.status == "completed"
+    assert captured_worker_configs == [
+        {"max_frontier_calls_per_scene": 2, "scene_badge": "Scene 1 / 3"},
+        {"max_frontier_calls_per_scene": 2, "scene_badge": "Scene 2 / 3"},
+        {"max_frontier_calls_per_scene": 2, "scene_badge": "Scene 3 / 3"},
+    ]
+    assert [wt["scene_badge"] for wt in result.trace["worker_traces"]] == [
+        "Scene 1 / 3",
+        "Scene 2 / 3",
+        "Scene 3 / 3",
+    ]
+    assert [wt["frontier_calls_used"] for wt in result.trace["worker_traces"]] == [1, 1, 1]
