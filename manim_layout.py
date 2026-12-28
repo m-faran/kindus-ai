@@ -29,6 +29,7 @@ from manim import (
     Mobject,
     NumberLine,
     ORANGE,
+    ORIGIN,
     ParametricFunction,
     PINK,
     PURPLE,
@@ -766,6 +767,267 @@ def make_math(
     return mob
 
 
+_SPLIT_ARROW_TOKENS: tuple[str, ...] = (
+    r"\rightarrow",
+    r"\Rightarrow",
+    r"\implies",
+    r"\to",
+    "->",
+    "→",
+)
+_SPLIT_RELATION_TOKENS: tuple[str, ...] = (
+    r"\approx",
+    r"\propto",
+    r"\equiv",
+    r"\leq",
+    r"\geq",
+    r"\neq",
+    r"\le",
+    r"\ge",
+    "=",
+    "≈",
+    "≤",
+    "≥",
+    "≠",
+)
+_SPLIT_ADDITIVE_TOKENS: tuple[str, ...] = (
+    r"\pm",
+    "+",
+    "-",
+    "−",
+    "±",
+)
+_TRAILING_TEX_CMD_RE = re.compile(r"\\[A-Za-z]+$")
+
+
+def _iter_safe_equation_positions(line: str) -> Iterator[tuple[int, int]]:
+    """Yield `(index, paren_depth)` at characters outside `{...}`, `\\left..`, `\\begin..`, and `\\cmd`."""
+    n = len(line)
+    brace_depth = 0
+    paren_depth = 0
+    left_right_depth = 0
+    env_depth = 0
+    i = 0
+
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            if i + 1 < n and line[i + 1].isalpha():
+                end = i + 2
+                while end < n and line[end].isalpha():
+                    end += 1
+                cmd = line[i + 1 : end]
+                if cmd == "left":
+                    left_right_depth += 1
+                elif cmd == "right":
+                    left_right_depth = max(0, left_right_depth - 1)
+                elif cmd == "begin":
+                    env_depth += 1
+                elif cmd == "end":
+                    env_depth = max(0, env_depth - 1)
+                i = end
+            else:
+                i += 2
+            continue
+        if ch == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if ch in "([":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch in ")]":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+
+        if brace_depth == 0 and left_right_depth == 0 and env_depth == 0:
+            yield i, paren_depth
+        i += 1
+
+
+def _split_top_level_pipes(line: str) -> list[str]:
+    """Split a line on whitespace-delimited `|` outside braces, parens, and \\left..\\right."""
+    n = len(line)
+    parts: list[str] = []
+    start = 0
+    skip_until = 0
+
+    for i, paren_depth in _iter_safe_equation_positions(line):
+        if i < skip_until or paren_depth != 0 or not line[i].isspace():
+            continue
+        j = i
+        while j < n and line[j].isspace():
+            j += 1
+        if j < n and line[j] == "|" and j + 1 < n and line[j + 1].isspace():
+            chunk = line[start:i].strip()
+            if chunk:
+                parts.append(chunk)
+            k = j + 1
+            while k < n and line[k].isspace():
+                k += 1
+            start = k
+            skip_until = k
+        else:
+            skip_until = j
+
+    tail = line[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _find_equation_split_candidates(
+    line: str,
+) -> list[tuple[str, str, int, int]]:
+    """Return safe (left, right, priority, in_paren) splits outside braces and LaTeX commands."""
+    n = len(line)
+    candidates: list[tuple[str, str, int, int]] = []
+    skip_until = 0
+
+    for i, paren_depth in _iter_safe_equation_positions(line):
+        if i < skip_until:
+            continue
+        ch = line[i]
+        in_paren = 1 if paren_depth > 0 else 0
+
+        if ch in (",", ";") and i + 1 < n and line[i + 1].isspace():
+            left = line[: i + 1].rstrip()
+            right = line[i + 1 :].lstrip()
+            if len(left) >= 2 and len(right) >= 2:
+                candidates.append((left, right, 1, in_paren))
+            continue
+
+        if not ch.isspace():
+            continue
+
+        j = i
+        while j < n and line[j].isspace():
+            j += 1
+        skip_until = j
+        if j >= n:
+            break
+
+        matched = False
+        if line[j] == "|" and in_paren == 0 and j + 1 < n and line[j + 1].isspace():
+            left = line[:i].rstrip()
+            right = line[j + 1 :].lstrip()
+            if len(left) >= 2 and len(right) >= 2:
+                candidates.append((left, right, 0, 0))
+            matched = True
+        else:
+            for priority, tokens in (
+                (2, _SPLIT_ARROW_TOKENS),
+                (3, _SPLIT_RELATION_TOKENS),
+                (4, _SPLIT_ADDITIVE_TOKENS),
+            ):
+                for tok in tokens:
+                    end_tok = j + len(tok)
+                    if (
+                        line.startswith(tok, j)
+                        and end_tok < n
+                        and line[end_tok].isspace()
+                    ):
+                        left = line[:i].rstrip()
+                        right = line[j:].lstrip()
+                        if len(left) >= 4 and len(right) >= 4:
+                            candidates.append((left, right, priority, in_paren))
+                        matched = True
+                        break
+                if matched:
+                    break
+
+        if not matched:
+            left = line[:i].rstrip()
+            right = line[j:].lstrip()
+            if (
+                len(left) >= 4
+                and len(right) >= 4
+                and not _TRAILING_TEX_CMD_RE.search(left)
+            ):
+                candidates.append((left, right, 5, in_paren))
+
+    return candidates
+
+
+def _wrap_equation_clause(clause: str, max_chars: int, max_lines: int) -> list[str]:
+    """Wrap a single equation clause into at most `max_lines` balanced lines."""
+    if max_lines <= 1 or len(clause) <= max_chars:
+        return [clause]
+
+    lines: list[str] = []
+    remaining = clause
+    budget = max_lines
+
+    while budget > 1 and len(remaining) > max_chars:
+        candidates = _find_equation_split_candidates(remaining)
+        if not candidates:
+            break
+        needed_lines = min(budget, (len(remaining) + max_chars - 1) // max_chars)
+        target = len(remaining) / float(needed_lines)
+        best_left, best_right, _, _ = min(
+            candidates,
+            key=lambda cand: (
+                (max(0, len(cand[0]) - max_chars) + max(0, len(cand[1]) - max_chars * (budget - 1))) > 0,
+                cand[3],
+                cand[2] == 5,
+                max(0, len(cand[0]) - max_chars) + max(0, len(cand[1]) - max_chars * (budget - 1)),
+                abs(len(cand[0]) - target) + cand[2] * 2.5,
+            ),
+        )
+        lines.append(best_left)
+        remaining = best_right
+        budget -= 1
+
+    if remaining:
+        lines.append(remaining)
+    return lines
+
+
+def _split_equation_clauses(equation: str, max_chars: int) -> list[str]:
+    """Split an equation on explicit newlines and, when needed, top-level ` | ` separators."""
+    unescaped = _unescape_card_newlines(equation)
+    raw_lines = [part.strip() for part in unescaped.split("\n") if part.strip()]
+    if not raw_lines:
+        return [""]
+
+    clauses: list[str] = []
+    for raw in raw_lines:
+        pipe_parts = _split_top_level_pipes(raw)
+        if len(pipe_parts) > 1 and (len(raw) > max_chars or max_chars <= 34):
+            clauses.extend(pipe_parts)
+        else:
+            clauses.append(raw)
+    return clauses
+
+
+def _split_equation_lines_tagged(equation: str, max_chars: int) -> list[tuple[str, bool]]:
+    """Split and wrap an equation into up to 3 `(line, is_latex)` entries."""
+    clauses = _split_equation_clauses(equation, max_chars)
+    if len(clauses) >= 3:
+        return [(clause, _should_render_equation_as_latex(clause)) for clause in clauses]
+
+    tagged: list[tuple[str, bool]] = []
+    remaining_clauses = len(clauses)
+    for clause in clauses:
+        remaining_clauses -= 1
+        budget = max(1, 3 - len(tagged) - remaining_clauses)
+        clause_is_latex = _should_render_equation_as_latex(clause)
+        for subline in _wrap_equation_clause(clause, max_chars, budget):
+            tagged.append((subline, clause_is_latex or _should_render_equation_as_latex(subline)))
+    return tagged or [("", False)]
+
+
+def _split_equation_lines(equation: str, max_chars: int) -> list[str]:
+    """Split and wrap an equation into up to 3 readable lines without breaking LaTeX groups."""
+    return [line for line, _ in _split_equation_lines_tagged(equation, max_chars)]
+
+
 def make_equation_box(
     equation: str,
     color: Any = YELLOW,
@@ -777,25 +1039,75 @@ def make_equation_box(
     """Create a fitted math or Unicode equation centered inside a rounded highlight box."""
     equation = _unescape_card_newlines(_repair_double_escaped_latex(equation))
     col = resolve_color(color)
-    inner_max_w = max_width - 0.85
-    if _should_render_equation_as_latex(equation):
-        eq: VMobject = make_math(
-            equation,
-            color=col,
-            font_size=int(round(font_size * 1.45)),
-            max_width=inner_max_w,
-            font=font,
+    inner_max_w = max(1.2, max_width - 0.85)
+    max_chars = int(max(18, round(inner_max_w * 7.5)))
+    tagged_lines = _split_equation_lines_tagged(equation, max_chars)
+
+    if len(tagged_lines) == 1:
+        single_line, is_latex = tagged_lines[0]
+        if is_latex:
+            eq: VMobject = make_math(
+                single_line,
+                color=col,
+                font_size=int(round(font_size * 1.45)),
+                max_width=inner_max_w,
+                font=font,
+            )
+        else:
+            eq = Text(
+                _normalize_inline_latex_to_unicode(single_line),
+                font_size=font_size,
+                color=col,
+                font=font,
+            )
+            if eq.width > inner_max_w:
+                eq.scale_to_fit_width(inner_max_w)
+            eq.set_z_index(10)
+    elif not any(is_latex for _, is_latex in tagged_lines):
+        joined = "\n".join(
+            _normalize_inline_latex_to_unicode(line) for line, _ in tagged_lines
         )
-    else:
         eq = Text(
-            _normalize_inline_latex_to_unicode(equation),
+            joined,
             font_size=font_size,
             color=col,
             font=font,
         )
         if eq.width > inner_max_w:
             eq.scale_to_fit_width(inner_max_w)
+        if eq.height > 2.4:
+            eq.scale_to_fit_height(2.4)
         eq.set_z_index(10)
+    else:
+        line_mobs: list[VMobject] = []
+        multi_math_fs = int(round(font_size * 1.35))
+        for line, is_latex in tagged_lines:
+            if is_latex:
+                mob: VMobject = make_math(
+                    line,
+                    color=col,
+                    font_size=multi_math_fs,
+                    max_width=inner_max_w,
+                    font=font,
+                )
+            else:
+                mob = Text(
+                    _normalize_inline_latex_to_unicode(line),
+                    font_size=font_size,
+                    color=col,
+                    font=font,
+                )
+                if mob.width > inner_max_w:
+                    mob.scale_to_fit_width(inner_max_w)
+                mob.set_z_index(10)
+            line_mobs.append(mob)
+        eq = VGroup(*line_mobs).arrange(DOWN, buff=0.14, aligned_edge=ORIGIN)
+        if eq.width > inner_max_w:
+            eq.scale_to_fit_width(inner_max_w)
+        if eq.height > 2.4:
+            eq.scale_to_fit_height(2.4)
+        eq.set_z_index(10)
+
     box = RoundedRectangle(
         corner_radius=0.14,
         width=eq.width + 0.85,

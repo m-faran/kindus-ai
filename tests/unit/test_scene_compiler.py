@@ -706,6 +706,25 @@ def test_compiled_axes_fixtures_have_zero_layout_violations(tmp_path: Path) -> N
         captions=["Empirical rule spans 1, 2, and 3 standard deviations."],
     )
 
+    long_eq_spring = AxesPlotSpec(
+        title="Damped Driven Harmonic Motion",
+        x_range=[0, 6, 1],
+        y_range=[-2, 2, 1],
+        x_label="t (s)",
+        y_label="x (m)",
+        x_ticks=[1, 2, 3, 4, 5],
+        y_ticks=[-1, 1],
+        curves=[
+            PlotCurveSpec(
+                expr="1.5*exp(-0.25*x)*cos(2*x)",
+                label="x(t)",
+                color="BLUE",
+            )
+        ],
+        equation_box=r"F_{net} = ma = -kx - c\dot{x} + F_0 \cos(\omega t)",
+        captions=["Long equations wrap cleanly beside the plot without collisions."],
+    )
+
     fixtures = (
         multi_curve,
         shaded,
@@ -714,6 +733,7 @@ def test_compiled_axes_fixtures_have_zero_layout_violations(tmp_path: Path) -> N
         hyperbola,
         titration,
         normal_curve,
+        long_eq_spring,
     )
     for idx, spec in enumerate(fixtures):
         code = compile_axes_plot_scene(spec)
@@ -763,4 +783,21 @@ def test_compile_axes_plot_strips_braced_scripts_and_escaped_spaces_in_labels() 
     assert "F_{app}" not in code
     assert r"\Work" not in code
     assert r"40\ N" not in code
+
+
+@pytest.mark.unit
+def test_compile_axes_plot_gives_side_equation_box_breathing_room() -> None:
+    spec = AxesPlotSpec(
+        title="Hooke's Law Energy",
+        x_range=[0, 4, 1],
+        y_range=[0, 10, 2],
+        curves=[PlotCurveSpec(expr="0.5*x**2", label="PE", color="BLUE")],
+        equation_box=r"F = -kx\nPE = \frac{1}{2}kx^2",
+        captions=["Force and potential energy stay readable beside the axes."],
+    )
+    code = compile_axes_plot_scene(spec)
+    assert validate_manim_code(code).valid
+    assert "x_length=5.2," in code
+    assert "max_width=4.7," in code
+    assert "buff=0.45)" in code
 

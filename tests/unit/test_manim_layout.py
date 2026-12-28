@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import get_args
 
-from manim import Axes, BLUE, Dot, Line, MathTex, RIGHT, Scene, Text, UP, YELLOW, tempconfig
+from manim import Axes, BLUE, Dot, Line, MathTex, RIGHT, Scene, Text, UP, VGroup, YELLOW, tempconfig
 import numpy as np
 import pytest
 
@@ -256,14 +256,101 @@ def test_make_equation_box_unescapes_newlines_and_preserves_latex_n_commands() -
         r"P_1 V_1 = P_2 V_2\nT \neq 0\n\nabla \cdot E = 0",
         max_width=8.0,
     )
-    assert isinstance(multiline_box[1], Text)
-    assert multiline_box[1].original_text == "P₁ V₁ = P₂ V₂\nT ≠ 0\n∇ · E = 0"
-    assert r"\n" not in multiline_box[1].original_text
+    assert isinstance(multiline_box[1], VGroup)
+    assert len(multiline_box[1].submobjects) == 3
+    assert all(isinstance(mob, MathTex) for mob in multiline_box[1].submobjects)
+    assert [mob.original_text for mob in multiline_box[1].submobjects] == [
+        "P_1 V_1 = P_2 V_2",
+        r"T \neq 0",
+        r"\nabla \cdot E = 0",
+    ]
+    assert multiline_box[1].z_index == 10
+
+    spring_wave_box = make_equation_box(
+        r"F = -kx\nPE = \frac{1}{2}kx^2\nc = \lambda \nu",
+        max_width=6.0,
+    )
+    assert isinstance(spring_wave_box[1], VGroup)
+    assert len(spring_wave_box[1].submobjects) == 3
+    assert all(isinstance(mob, MathTex) for mob in spring_wave_box[1].submobjects)
+    assert [mob.original_text for mob in spring_wave_box[1].submobjects] == [
+        "F = -kx",
+        r"PE = \frac{1}{2}kx^2",
+        r"c = \lambda \nu",
+    ]
+
+    prose_multiline = make_equation_box(
+        r"Line 1: Constant Temp\nLine 2: Inverse Pressure",
+        max_width=6.0,
+    )
+    assert isinstance(prose_multiline[1], Text)
+    assert prose_multiline[1].original_text == "Line 1: Constant Temp\nLine 2: Inverse Pressure"
+    assert r"\n" not in prose_multiline[1].original_text
 
     neq_box = make_equation_box(r"T \neq 0", max_width=6.0)
     nabla_box = make_equation_box(r"\nabla \cdot E = 0", max_width=6.0)
     assert isinstance(neq_box[1], MathTex)
     assert isinstance(nabla_box[1], MathTex)
+
+
+def test_make_equation_box_wraps_long_latex_and_pipe_clauses_without_downgrading() -> None:
+    long_eq = r"F_{net} = ma = -kx - c\dot{x} + F_0 \cos(\omega t)"
+    wrapped_box = make_equation_box(long_eq, max_width=4.7)
+    crushed_single = make_math(long_eq, font_size=int(round(24 * 1.45)), max_width=4.7 - 0.85)
+
+    assert isinstance(wrapped_box[1], VGroup)
+    assert 2 <= len(wrapped_box[1].submobjects) <= 3
+    assert all(isinstance(mob, MathTex) for mob in wrapped_box[1].submobjects)
+    assert wrapped_box[0].width <= 4.7 + 1e-6
+    assert wrapped_box[0].width >= wrapped_box[1].width + 0.85 - 1e-6
+    assert wrapped_box[0].height >= wrapped_box[1].height + 0.42 - 1e-6
+    assert wrapped_box[1].z_index == 10
+    assert all(mob.z_index == 10 for mob in wrapped_box[1].submobjects)
+    assert max(mob.height for mob in wrapped_box[1].submobjects) > crushed_single.height
+
+    thermo_box = make_equation_box(
+        r"\Delta G^\circ = \Delta H^\circ - T\Delta S^\circ = -RT \ln K",
+        max_width=4.7,
+    )
+    assert isinstance(thermo_box[1], VGroup)
+    assert all(isinstance(mob, MathTex) for mob in thermo_box[1].submobjects)
+    assert all(not mob.original_text.endswith(r"\Delta") for mob in thermo_box[1].submobjects)
+
+    delim_box = make_equation_box(
+        r"y = \left(\frac{a + b + c + d}{e + f + g}\right) + \left(\frac{x + y + z}{w}\right)",
+        max_width=4.7,
+    )
+    assert isinstance(delim_box[1], VGroup)
+    assert all(isinstance(mob, MathTex) for mob in delim_box[1].submobjects)
+
+    poly_box = make_equation_box(r"y = ax^3 + bx^2 + cx + d + e + f", max_width=4.7)
+    assert isinstance(poly_box[1], VGroup)
+    assert all(isinstance(mob, MathTex) for mob in poly_box[1].submobjects)
+
+    pipe_math_box = make_equation_box(r"F = -kx | PE = \frac{1}{2}kx^2", max_width=4.7)
+    assert isinstance(pipe_math_box[1], VGroup)
+    assert [mob.original_text for mob in pipe_math_box[1].submobjects] == [
+        "F = -kx",
+        r"PE = \frac{1}{2}kx^2",
+    ]
+    assert all(isinstance(mob, MathTex) for mob in pipe_math_box[1].submobjects)
+
+    cond_prob_box = make_equation_box(r"P(A | B) = \frac{P(A \cap B)}{P(B)}", max_width=4.7)
+    assert isinstance(cond_prob_box[1], VGroup)
+    assert all(isinstance(mob, MathTex) for mob in cond_prob_box[1].submobjects)
+    assert cond_prob_box[1].submobjects[0].original_text == "P(A | B)"
+
+    narrow_prose_pipe = make_equation_box("Direct: y = kx   |   Inverse: y = k / x", max_width=4.7)
+    assert isinstance(narrow_prose_pipe[1], Text)
+    assert narrow_prose_pipe[1].original_text == "Direct: y = kx\nInverse: y = k / x"
+    assert narrow_prose_pipe[0].width <= 4.7 + 1e-6
+
+    tall_box = make_equation_box(
+        r"\frac{1}{a}\n\frac{1}{b}\n\frac{1}{c}\n\frac{1}{d}\n\frac{1}{e}",
+        max_width=4.7,
+    )
+    assert isinstance(tall_box[1], VGroup)
+    assert tall_box[1].height <= 2.4 + 1e-6
 
 
 def test_make_math_text_fallback_normalizes_inline_latex_and_newlines(

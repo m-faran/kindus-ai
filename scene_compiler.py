@@ -239,7 +239,7 @@ def compile_axes_plot_scene(
     )
     use_beats = bool(clean_durs)
 
-    axes_w = 5.4 if spec.equation_box.strip() else 6.6
+    axes_w = 5.2 if spec.equation_box.strip() else 6.6
     axes_h = 3.2
 
     lines: list[str] = ["import math"]
@@ -295,8 +295,8 @@ def compile_axes_plot_scene(
     if has_eq_box:
         lines.extend(
             [
-                f"        eq_box = make_equation_box({spec.equation_box!r}, color=resolve_color({sg.secondary_color!r}), max_width=4.4, font={font_family!r})",
-                "        eq_box.next_to(VGroup(axes, axis_labels, tick_labels), RIGHT, buff=0.55)",
+                f"        eq_box = make_equation_box({spec.equation_box!r}, color=resolve_color({sg.secondary_color!r}), max_width=4.7, font={font_family!r})",
+                "        eq_box.next_to(VGroup(axes, axis_labels, tick_labels), RIGHT, buff=0.45)",
                 "        fit_to_stage(VGroup(axes, axis_labels, tick_labels, eq_box))",
             ]
         )
