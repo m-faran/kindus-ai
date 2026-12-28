@@ -14,7 +14,7 @@ The Curriculum Ingestion & Hybrid RAG pipeline splits OpenStax-formatted Markdow
 ## How to get to it (user POV)
 
 - Run `.venv/bin/python ingest.py --curriculum-dir <dir> [--force] [--batch-size <n>] [--no-prune]` in a terminal.
-- Trigger Stage A curriculum retrieval automatically on `POST /lessons`, or inspect retrieval directly via `control-kindus rag-search`.
+- Trigger curriculum retrieval automatically on `POST /lessons` (Stage A), `POST /agent/lessons`, and `agent_cli.py` (`SemanticMemory.search`), or inspect retrieval directly via `control-kindus rag-search`.
 
 ## Driving it with control-kindus
 
@@ -32,6 +32,6 @@ Preconditions:
 ## Gotchas
 
 - `ingest.py` prunes stale `curriculum_chunks` rows by default (`prune=True`) unless `--no-prune` is passed; `control-kindus ingest` does not expose `--no-prune`, so pointing it at a subset directory deletes non-matching rows in that isolated DB.
-- `control-kindus db-query --table jobs` without `--job-id` shows a summary projection omitting `scenes`, `style_guide`, and `retrieved_sources` (pass `--job-id <id>` for the full `LessonStatusResponse` row including `scene_durations`).
+- `control-kindus db-query --table jobs` without `--job-id` shows a summary projection (including `scene_durations`) that omits `scenes`, `style_guide`, and `retrieved_sources`. Pass `--job-id <id>` for the full `LessonStatusResponse` row.
 - Passing a path outside `.agents/skills/verify/fixtures/curriculum` (such as `data/curriculum/openstax`) embeds the full regenerated OpenStax corpus (`9,681` token-bounded chunks); use `--seed clone` to copy the dev DB vectors in seconds when verifying full-corpus search.
 - `BAAI/bge-base-en-v1.5` expects the local ONNX cache at `FASTEMBED_CACHE_DIR` (`~/.cache/fastembed`). If that cache is absent on a fresh machine, `fastembed` downloads model files on first run.

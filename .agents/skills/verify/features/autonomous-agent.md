@@ -10,6 +10,7 @@ The Autonomous Agent Lesson API and CLI run the tool-calling Lead Orchestrator a
 - `agent-api-video` streams the stitched H.264/AAC video at `GET /agent/videos/{run_id}.mp4` with path confinement inside `output/agent_videos`.
 - `agent-db-inspect` queries `agent_runs` and `agent_episodes` in the disposable PostgreSQL database while omitting raw 768-dim `embedding` vectors and bulky `trace` blobs from summary listings.
 - `agent-beat-sync` records `BeatClock` timing and mux drift fields (`audio_duration_s`, `raw_video_duration_s`, `tpad_freeze_s`) inside per-scene `beat_sync_metrics`.
+- `agent-worker-tools` binds `scene_badge` in Python on `RunSandbox` (removed from LLM tool arguments), runs inline AST validation inside `render_scene_guarded` (omitting standalone `validate_scene_code` from worker tools), omits worker `search_curriculum` when `goal.curriculum_facts` is already grounded, forwards `transition_note`, `recommended_primitives`, `prior_scenes`, and `total_scenes` for cross-scene continuity, and guides `compile_axes_plot` with `Field(description=...)` descriptions and `AXES_PLOT_SPEC_RULES`.
 - `agent-cli-run` executes the Lead Orchestrator directly from the command line through `agent_cli.py` into isolated sandbox and video directories.
 
 ## How to get to it (user POV)
@@ -17,7 +18,7 @@ The Autonomous Agent Lesson API and CLI run the tool-calling Lead Orchestrator a
 - Submit `POST /agent/lessons` with JSON `{"topic": ..., "subject": ..., "grade": null | "9".."12", "provider": "gemini" | "groq", "model": ..., "enable_tts": ..., "enable_vqa": ..., "voice": ..., "max_concurrency": 1 | 2}`.
 - List runs at `GET /agent/lessons` or poll a single run at `GET /agent/lessons/{run_id}`.
 - Inspect the execution trace at `GET /agent/lessons/{run_id}/trace` and download the stitched video at `GET /agent/videos/{run_id}.mp4`.
-- Run `agent_cli.py --topic "..." --runs-dir <tmp_runs> --videos-dir <tmp_videos>` directly from a shell with `DATABASE_URL` pointed at the disposable verification database (or pass `--no-db`).
+- Run `agent_cli.py --topic "..." --runs-dir <tmp_runs> --videos-dir <tmp_videos>` directly from a shell with `DATABASE_URL` pointed at the disposable verification database (add `--no-db` only to skip writing `agent_runs` and `agent_episodes`).
 
 ## Driving it with control-kindus
 
@@ -36,10 +37,11 @@ Preconditions:
 
 ## Gotchas
 
-- Never point `agent_cli.py` or `db-query` at the development `kindus` database. Always use the disposable `kindus_verify_<run_id>` URL from `/tmp/kindus-verify-<run_id>/state.json` or pass `--no-db` to `agent_cli.py`.
+- Never point `agent_cli.py` or `db-query` at the development `kindus` database. Always export the disposable `kindus_verify_<run_id>` URL from `/tmp/kindus-verify-<run_id>/state.json` as `DATABASE_URL`. `--no-db` skips only writing `agent_runs` and `agent_episodes`, while `LessonOrchestrator` still reads `SemanticMemory` and `EpisodicMemory` from `DATABASE_URL`.
 - Keep `--run-id` and `--agent-run-id` separate in `control-kindus db-query`. `--run-id` selects the verification session in `/tmp/kindus-verify-<run_id>`, while `--agent-run-id` filters rows in `agent_runs` and `agent_episodes`.
 - `control-kindus cleanup` deletes `/tmp/kindus-verify-<run_id>/work` (including `output/agent_runs` and `output/agent_videos`) while keeping `/tmp/kindus-verify-evidence/<run_id>/`. Download any MP4 you need to inspect into the evidence directory before cleanup.
 - `main.py` serializes background `/agent/lessons` execution through `AGENT_RENDER_SEMAPHORE = asyncio.Semaphore(1)` while each orchestrator run fans out up to `max_concurrency` (1 or 2) Scene Workers. Concurrent `POST /agent/lessons` requests queue behind the active run.
-- `AgentLLMClient` uses a `45.0s` default request timeout and a `90.0s` frontier timeout for `helium`, `hydrogen`, and `pro` models, with a `60.0s` per-`(role_label, model)` cooldown after `429` responses or repeated `5xx`/timeout failures. Lead Orchestrator calls fall back across `planner_model`, `planner_fallback_model`, `planner_tertiary_model`, and `model`, while Scene Worker repair steps fall back across `repair_escalation_model`, `repair_escalation_fallback_model`, and `model`. Use `--timeout 900` when polling live runs.
+- `AgentLLMClient` uses a `45.0s` default request timeout, a `90.0s` frontier timeout for `helium`, `hydrogen`, and `pro` models, and per-model RPM pacing (`13.0s` on `gemini-helium`, `gemini-4-hydrogen`, and `gemini-3.8-flash`, and `4.5s` on `gemini-3.5-flash-lite`). On HTTP `429`, `classify_rate_limit` splits errors into `rpd` (permanent session exhaustion in `_exhausted_models`), `rpm` (sleep up to `65.0s`, `rpm_retries_per_model=2`), and `unknown` (`60.0s` per-`(role_label, model)` cooldown, also used after repeated `5xx` or timeout failures). Lead Orchestrator calls fall back across `planner_model`, `planner_fallback_model`, `planner_tertiary_model`, and `model`. `AgentLoop` Scene Workers default to `[cfg.model]`, keep `SCHEMA_ERROR_KINDS` (`validation_error`, `invalid_json`, `ast_validation`, `unknown_tool`, `path_violation`) on the cheap model, and escalate on first non-`axes_plot` codegen or `FRONTIER_ESCALATION_KINDS` (`max_frontier_calls_per_scene=2`) across `[repair_escalation_fallback_model, planner_tertiary_model, model]` (omitting `repair_escalation_model`). Use `--timeout 900` when polling live runs.
+- Execution traces do not show separate `validate_scene_code` calls or LLM-supplied `scene_badge` arguments because `render_scene_guarded` validates AST inline and `RunSandbox` binds `scene_badge` in Python. Worker tools also omit `search_curriculum` when `goal.curriculum_facts` is already grounded.
 - `BeatClock` pads each beat inside Manim so `raw_video_duration_s` matches the pre-synthesized beat audio and keeps FFmpeg `tpad_freeze_s` near `0.0`. A large `tpad_freeze_s` indicates the scene under-ran its spoken narration or fell back to un-timed muxing.
 - Live runs require a valid `GEMINI_API_KEY` or `GROQ_API_KEY` and network access. If a key or quota is missing, record the failure output and do not mock endpoints to force a pass.
