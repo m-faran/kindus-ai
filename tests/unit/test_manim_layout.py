@@ -353,6 +353,28 @@ def test_make_equation_box_wraps_long_latex_and_pipe_clauses_without_downgrading
     assert tall_box[1].height <= 2.4 + 1e-6
 
 
+def test_make_equation_box_strips_outer_math_delimiters_before_wrapping_and_keeps_inline_prose() -> None:
+    base = r"F_{net} = ma = -kx - c\dot{x} + F_0 \cos(\omega t)"
+    for wrapped_expr in (
+        f"${base}$",
+        f"$${base}$$",
+        rf"\[{base}\]",
+        rf"\({base}\)",
+    ):
+        box = make_equation_box(wrapped_expr, max_width=4.7)
+        assert isinstance(box[1], VGroup)
+        assert 2 <= len(box[1].submobjects) <= 3
+        assert all(isinstance(mob, MathTex) for mob in box[1].submobjects)
+        assert all("$" not in mob.original_text for mob in box[1].submobjects)
+        assert box[0].width <= 4.7 + 1e-6
+
+    inline_prose = make_equation_box("Force ($F = ma$) | Work ($W = Fd$)", max_width=4.7)
+    assert isinstance(inline_prose[1], Text)
+    assert inline_prose[1].original_text == "Force (F = ma)\nWork (W = Fd)"
+    assert "$" not in inline_prose[1].original_text
+    assert inline_prose[0].width <= 4.7 + 1e-6
+
+
 def test_make_math_text_fallback_normalizes_inline_latex_and_newlines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

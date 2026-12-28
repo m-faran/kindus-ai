@@ -244,6 +244,9 @@ class ToolRegistry:
             handler=handler,
         )
 
+    def unregister(self, name: str) -> bool:
+        return self._tools.pop(name.strip(), None) is not None
+
     def tool_names(self) -> list[str]:
         return sorted(self._tools.keys())
 

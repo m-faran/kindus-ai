@@ -1305,6 +1305,75 @@ def test_render_scene_guarded_ast_validation_error_stays_on_cheap_model(tmp_path
     assert result.trace["escalated_steps"] == 0
 
 
+def test_render_scene_guarded_schema_validation_error_stays_on_cheap_model(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix_render_val", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[{"ok": True, "prism_counts": {"overlap": 0, "total": 0}}],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "rv1",
+                        "render_scene_guarded",
+                        {
+                            "code": _clean_manim_script(),
+                            "scene_label": "scene_01",
+                            "scene_badge": "Scene 1 / 3",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "rv2",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "rv3",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Fixed unexpected scene_badge kwarg and rendered cleanly.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    llm = AgentLLMClient(_make_llm_config(), client=scripted)
+    loop = AgentLoop(llm_client=llm, registry=registry, persist_episode=False)
+    goal = AgentGoal(
+        run_id="fix_render_val",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=6))
+
+    assert result.state.phase == "COMPLETED"
+    assert [r.failure_kind for r in result.state.active_reflexions] == ["validation_error"]
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert result.trace["frontier_calls_used"] == 0
+    assert result.trace["escalated_steps"] == 0
+
+
 def test_worker_omits_search_curriculum_only_when_curriculum_facts_provided(tmp_path: Path) -> None:
     semantic = _make_fake_semantic_memory()
     episodic = _InMemoryEpisodicMemory()
@@ -1372,6 +1441,15 @@ def test_worker_omits_search_curriculum_only_when_curriculum_facts_provided(tmp_
                     )
                 ]
             ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "u2",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
         ]
     )
     loop_ungrounded = AgentLoop(
@@ -1400,6 +1478,25 @@ def test_worker_omits_search_curriculum_only_when_curriculum_facts_provided(tmp_
     assert "search_curriculum" in ungrounded_tool_names
     assert "recall_episodes" in ungrounded_tool_names
     assert any("search_curriculum" in item for item in res_ungrounded.state.open_work)
+
+    res_reused_grounded = loop_ungrounded.run(
+        AgentGoal(
+            run_id="fix1_rag_reused_grounded",
+            topic="Boyle's Law",
+            subject="chemistry",
+            scene_number=1,
+            visual_archetype="process_flow",
+            curriculum_facts="CURRICULUM FACTS:\nBoyle's law: P1*V1 = P2*V2 at constant T.",
+        ),
+        budget=AgentBudget(max_steps=1),
+    )
+    assert res_reused_grounded.state.phase == "BUDGET_EXCEEDED"
+    reused_tool_names = [
+        t["function"]["name"] for t in scripted_ungrounded.recorded_requests[-1]["tools"]
+    ]
+    assert "search_curriculum" not in registry_ungrounded.tool_names()
+    assert "search_curriculum" not in reused_tool_names
+    assert "recall_episodes" in reused_tool_names
 
 
 def test_bootstrap_includes_continuity_fields_and_prompt_enforces_shared_continuity(

@@ -1023,9 +1023,27 @@ def _split_equation_lines_tagged(equation: str, max_chars: int) -> list[tuple[st
     return tagged or [("", False)]
 
 
-def _split_equation_lines(equation: str, max_chars: int) -> list[str]:
-    """Split and wrap an equation into up to 3 readable lines without breaking LaTeX groups."""
-    return [line for line, _ in _split_equation_lines_tagged(equation, max_chars)]
+def _strip_outer_math_delimiters(equation: str) -> str:
+    """Strip a single matching outer math delimiter pair wrapping the whole equation."""
+    stripped = equation.strip()
+    for left, right in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
+        if not (
+            stripped.startswith(left)
+            and stripped.endswith(right)
+            and len(stripped) > len(left) + len(right)
+        ):
+            continue
+        if left == right:
+            clean_outer = stripped.count(left) == 2 and (
+                left != "$$" or stripped.count("$") == 4
+            )
+        else:
+            clean_outer = stripped.count(left) == 1 and stripped.count(right) == 1
+        if clean_outer:
+            inner = stripped[len(left) : -len(right)].strip()
+            if inner:
+                return inner
+    return equation
 
 
 def make_equation_box(
@@ -1037,7 +1055,9 @@ def make_equation_box(
     font: str = DEFAULT_FONT,
 ) -> VGroup:
     """Create a fitted math or Unicode equation centered inside a rounded highlight box."""
-    equation = _unescape_card_newlines(_repair_double_escaped_latex(equation))
+    equation = _strip_outer_math_delimiters(
+        _unescape_card_newlines(_repair_double_escaped_latex(equation))
+    )
     col = resolve_color(color)
     inner_max_w = max(1.2, max_width - 0.85)
     max_chars = int(max(18, round(inner_max_w * 7.5)))

@@ -84,6 +84,7 @@ _MAX_EPISODE_TEXT_CHARS = 440
 SCHEMA_ERROR_KINDS: frozenset[str] = frozenset(
     {
         "validation_error",
+        "invalid_json",
         "ast_validation",
         "unknown_tool",
         "path_violation",
@@ -429,6 +430,26 @@ def _build_reflexion_note(
     *,
     expected_audio_s: float | None = None,
 ) -> ReflexionNote | None:
+    if not obs.ok and obs.error_code in (
+        "validation_error",
+        "invalid_json",
+        "unknown_tool",
+        "path_violation",
+    ):
+        return ReflexionNote(
+            failure_kind=obs.error_code,
+            root_cause=_sanitize_episode_text(
+                f"Tool '{obs.tool_name}' failed: {obs.summary}"
+            ),
+            do_not_repeat=_sanitize_episode_text(
+                f"Do not repeat invalid '{obs.tool_name}' call: {obs.summary}"
+            ),
+            next_action=_sanitize_episode_text(
+                f"Correct arguments or prerequisites for '{obs.tool_name}' before retrying."
+            ),
+            step_index=step_index,
+        )
+
     if obs.tool_name == "validate_scene_code" and not obs.ok:
         errors = obs.payload.get("errors")
         first_err = str(errors[0]) if isinstance(errors, list) and errors else obs.summary
@@ -756,6 +777,8 @@ class AgentLoop:
         archetype: VisualArchetype = goal.visual_archetype or "process_flow"
 
         has_curriculum_facts = bool(goal.curriculum_facts.strip())
+        if has_curriculum_facts:
+            self.registry.unregister("search_curriculum")
         register_memory_tools(
             self.registry,
             semantic_memory=self.semantic_memory,
