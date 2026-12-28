@@ -321,3 +321,18 @@ def test_bare_math_scripts_normalize_in_titles_and_labels_without_mangling_ident
     assert "E₁ ground" in stack_texts
     assert "E₂ excited" in stack_texts
     assert "Eₐ = h*f" in stack_texts
+
+
+def test_braced_scripts_escaped_spaces_and_unknown_tex_words_normalize_cleanly() -> None:
+    title = make_title(r"Force F_{app} = kx at (0.20\ m, 40\ N) with \Work = PE_el")
+    assert title.original_text == "Force Fₐₚₚ = kx at (0.20 m, 40 N) with Work = PEₑₗ"
+    assert "{" not in title.original_text
+    assert "\\" not in title.original_text
+
+    fallback_sub = make_title("G_{reactants} -> G_{products} and x^{2} = 4")
+    assert fallback_sub.original_text == "G (reactants) -> G (products) and x² = 4"
+    assert "{" not in fallback_sub.original_text
+
+    identifiers = make_title("Keep scene_01, axes_plot, my_var, and Rate_1 intact")
+    assert identifiers.original_text == "Keep scene_01, axes_plot, my_var, and Rate_1 intact"
+

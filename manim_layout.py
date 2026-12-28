@@ -403,6 +403,7 @@ _SUBSCRIPT_INV: dict[str, str] = {
     **{v.upper(): k for k, v in _SUBSCRIPT_MAP.items() if v.isalpha()},
 }
 _BARE_SUP_RE = re.compile(r"([A-Za-z0-9)\]])\^(-?[0-9]+|[+-])(?![A-Za-z0-9_])")
+_BARE_UPPER_SUB_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Z]{1,2})_([A-Za-z]{2,3})(?![A-Za-z0-9_])")
 _BARE_SUB_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{1,2})_([0-9]+|[A-Za-z])(?![A-Za-z0-9_])")
 _TEX_TO_UNICODE_MAP: dict[str, str] = {
     **{
@@ -527,44 +528,53 @@ def _expand_latex_wrappers(text: str) -> str:
     return "".join(out)
 
 
+def _convert_braced_scripts(text: str) -> str:
+    if "^{" in text:
+        text = _SUP_BRACED_RE.sub(
+            lambda m: "".join(_SUPERSCRIPT_INV[c] for c in m.group(1))
+            if m.group(1) and all(c in _SUPERSCRIPT_INV for c in m.group(1))
+            else f"^{m.group(1)}",
+            text,
+        )
+    if "_{" in text:
+        text = _SUB_BRACED_RE.sub(
+            lambda m: "".join(_SUBSCRIPT_INV[c] for c in m.group(1))
+            if m.group(1) and all(c in _SUBSCRIPT_INV for c in m.group(1))
+            else f" ({m.group(1)})",
+            text,
+        )
+    return text
+
+
 def _convert_latex_fragment(fragment: str, *, convert_scripts: bool) -> str:
     converted = _expand_latex_wrappers(fragment)
     converted = _DEGREE_SUP_RE.sub("°", converted)
-    converted = re.sub(r"\\[,;:]", " ", converted)
+    converted = re.sub(r"\\(?:[,;: ]|quad\b|qquad\b)", " ", converted)
     converted = converted.replace(r"\!", "")
 
     def _replace_cmd(match: re.Match[str]) -> str:
         cmd = match.group(1)
         ws = match.group(2)
-        if cmd in ("left", "right"):
+        if cmd in ("left", "right", "displaystyle", "limits"):
             return ""
         sym = _TEX_TO_UNICODE_MAP.get(cmd)
         if sym is None:
-            return match.group(0)
+            return cmd + ws
         if ws and cmd in _GREEK_TEX_COMMANDS and _GREEK_FOLLOW_RE.match(converted, match.end()):
             return sym
         return sym + ws
 
     converted = _TEX_TOKEN_RE.sub(_replace_cmd, converted)
     if convert_scripts:
-        converted = _SUP_BRACED_RE.sub(
-            lambda m: "".join(_SUPERSCRIPT_INV[c] for c in m.group(1))
-            if all(c in _SUPERSCRIPT_INV for c in m.group(1))
-            else m.group(0),
-            converted,
-        )
+        converted = _convert_braced_scripts(converted)
         converted = _SUP_SINGLE_RE.sub(lambda m: _SUPERSCRIPT_INV[m.group(1)], converted)
-        converted = _SUB_BRACED_RE.sub(
-            lambda m: "".join(_SUBSCRIPT_INV[c] for c in m.group(1))
-            if all(c in _SUBSCRIPT_INV for c in m.group(1))
-            else m.group(0),
-            converted,
-        )
         converted = _SUB_SINGLE_RE.sub(lambda m: _SUBSCRIPT_INV[m.group(1)], converted)
     return re.sub(r"[ \t]{2,}", " ", converted)
 
 
 def _normalize_bare_math_scripts(text: str) -> str:
+    if "^{" in text or "_{" in text:
+        text = _convert_braced_scripts(text)
     if "^" in text:
         text = _BARE_SUP_RE.sub(
             lambda m: m.group(1) + "".join(_SUPERSCRIPT_INV[c] for c in m.group(2))
@@ -573,6 +583,12 @@ def _normalize_bare_math_scripts(text: str) -> str:
             text,
         )
     if "_" in text:
+        text = _BARE_UPPER_SUB_RE.sub(
+            lambda m: m.group(1) + "".join(_SUBSCRIPT_INV[c] for c in m.group(2))
+            if all(c in _SUBSCRIPT_INV for c in m.group(2))
+            else m.group(0),
+            text,
+        )
         text = _BARE_SUB_RE.sub(
             lambda m: m.group(1) + "".join(_SUBSCRIPT_INV[c] for c in m.group(2))
             if all(c in _SUBSCRIPT_INV for c in m.group(2))

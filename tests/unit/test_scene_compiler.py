@@ -720,3 +720,46 @@ def test_compiled_axes_fixtures_have_zero_layout_violations(tmp_path: Path) -> N
         rep = run_guarded_scene(code, tmp_path / f"fixture_{idx}", scene_badge=f"{idx + 1} / {len(fixtures)}")
         assert rep["violations"] == [], f"Fixture {idx} ({spec.title}) violations: {rep['violations']}"
         assert sum(rep["prism_counts"].values()) == 0, f"Fixture {idx} ({spec.title}) counts: {rep['prism_counts']}"
+
+
+def test_compile_axes_plot_strips_braced_scripts_and_escaped_spaces_in_labels() -> None:
+    spec = AxesPlotSpec(
+        title="Force vs. Displacement",
+        x_range=[0.0, 0.25, 0.05],
+        y_range=[0.0, 50.0, 10.0],
+        x_label=r"Displacement x (m)",
+        y_label=r"Force F_{app} (N)",
+        curves=[
+            PlotCurveSpec(
+                expr="200 * x",
+                label=r"F_{app} = kx",
+                color="BLUE",
+            )
+        ],
+        shaded_regions=[
+            ShadedRegionSpec(
+                curve_index=0,
+                x_min=0.0,
+                x_max=0.2,
+                color="TEAL",
+                label=r"\Work = 4.0\ J",
+            )
+        ],
+        points_on_curve=[
+            PointOnCurve(
+                curve_index=0,
+                x=0.2,
+                label=r"(0.20\ m, 40\ N)",
+                color="ORANGE",
+            )
+        ],
+        captions=[r"PE_el = (1/2)kx^{2} = 4.0\ J at 0.20\ m"],
+    )
+    code = compile_axes_plot_scene(spec)
+    assert "Fₐₚₚ = kx" in code
+    assert "Work = 4.0 J" in code
+    assert "(0.20 m, 40 N)" in code
+    assert "F_{app}" not in code
+    assert r"\Work" not in code
+    assert r"40\ N" not in code
+
