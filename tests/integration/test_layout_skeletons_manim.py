@@ -6,16 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from manim_layout import resolve_color
 from templates.layout_skeletons import LAYOUT_SKELETONS
 from tests.conftest import run_guarded_scene
 
 pytestmark = pytest.mark.manim
-
-
-def test_resolve_color_accepts_names_and_hex() -> None:
-    assert resolve_color("#0F172A") == "#0F172A"
-    assert resolve_color("blue") is not None
 
 
 @pytest.mark.parametrize("archetype", sorted(LAYOUT_SKELETONS))

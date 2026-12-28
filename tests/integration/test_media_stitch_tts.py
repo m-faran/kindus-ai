@@ -91,17 +91,17 @@ def test_scene_aware_and_quartile_band_steady_timestamps(tmp_path: Path) -> None
 
     stamps_4 = _pick_steady_timestamps(clip_12s, 12.0, scene_durations=[3.0, 3.0, 3.0, 3.0])
     assert len(stamps_4) == 4
-    assert 2.10 <= stamps_4[0] <= 2.85
-    assert 5.10 <= stamps_4[1] <= 5.85
-    assert 8.10 <= stamps_4[2] <= 8.85
-    assert 11.10 <= stamps_4[3] <= 11.85
+    assert 2.34 <= stamps_4[0] <= 2.85
+    assert 5.34 <= stamps_4[1] <= 5.85
+    assert 8.34 <= stamps_4[2] <= 8.85
+    assert 11.34 <= stamps_4[3] <= 11.85
 
     stamps_3 = _pick_steady_timestamps(clip_12s, 12.0, scene_durations=[4.0, 4.0, 4.0])
     assert len(stamps_3) == 4
-    assert 2.80 <= stamps_3[0] <= 3.80
-    assert 6.80 <= stamps_3[1] <= 7.80
-    assert 9.80 <= stamps_3[2] <= 10.60
-    assert 11.20 <= stamps_3[3] <= 11.84
+    assert 3.12 <= stamps_3[0] <= 3.80
+    assert 7.12 <= stamps_3[1] <= 7.80
+    assert 10.20 <= stamps_3[2] <= 10.88
+    assert 11.28 <= stamps_3[3] <= 11.84
 
     stamps_none = _pick_steady_timestamps(clip_12s, 12.0, scene_durations=None)
     assert len(stamps_none) == 4

@@ -354,21 +354,25 @@ def test_resolve_timeout_extends_frontier_models_and_keeps_flash_fast() -> None:
     )
     llm = AgentLLMClient(cfg, client=fake_sdk, timeout_seconds=45.0, frontier_timeout_seconds=90.0)
 
-    assert llm._resolve_timeout("gemini-helium") == 90.0
-    assert llm._resolve_timeout("gemini-4-hydrogen") == 90.0
-    assert llm._resolve_timeout("gemini-2.5-pro") == 90.0
-    assert llm._resolve_timeout("gemini-3.5-flash-lite") == 45.0
-    assert llm._resolve_timeout("gemini-3.8-flash") == 45.0
-
     llm.chat_with_tools(
         messages=[{"role": "user", "content": "plan"}],
         role_label="Orchestrator",
         model_candidates=["gemini-helium"],
     )
     llm.chat_with_tools(
+        messages=[{"role": "user", "content": "pro"}],
+        role_label="Orchestrator",
+        model_candidates=["gemini-2.5-pro"],
+    )
+    llm.chat_with_tools(
         messages=[{"role": "user", "content": "code"}],
         role_label="SceneWorker",
         model_candidates=["gemini-3.5-flash-lite"],
+    )
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "flash"}],
+        role_label="SceneWorker",
+        model_candidates=["gemini-3.8-flash"],
     )
     llm.parse_structured(
         messages=[{"role": "user", "content": "parse"}],
@@ -377,11 +381,18 @@ def test_resolve_timeout_extends_frontier_models_and_keeps_flash_fast() -> None:
     )
 
     assert completions.create_calls[0]["timeout"] == 90.0
-    assert completions.create_calls[1]["timeout"] == 45.0
+    assert completions.create_calls[1]["timeout"] == 90.0
+    assert completions.create_calls[2]["timeout"] == 45.0
+    assert completions.create_calls[3]["timeout"] == 45.0
     assert completions.parse_calls[0]["timeout"] == 90.0
 
     short_llm = AgentLLMClient(cfg, client=fake_sdk, timeout_seconds=10.0, frontier_timeout_seconds=90.0)
-    assert short_llm._resolve_timeout("gemini-helium") == 10.0
+    short_llm.chat_with_tools(
+        messages=[{"role": "user", "content": "short"}],
+        role_label="Orchestrator",
+        model_candidates=["gemini-helium"],
+    )
+    assert completions.create_calls[4]["timeout"] == 10.0
 
 
 def test_classify_rate_limit_parses_rpd_rpm_unknown_and_retry_delay() -> None:
@@ -612,22 +623,60 @@ def test_rpd_429_marks_model_exhausted_for_session_and_skips_subsequent_calls(
         )
 
 
-def test_default_pacing_enabled_only_for_real_client_or_explicit_override() -> None:
-    fake_sdk, _ = _fake_client(create_handler=lambda _: _fake_completion(content="ok"))
-    injected_llm = AgentLLMClient(_make_config(), client=fake_sdk)
-    assert injected_llm._min_interval_for("gemini-helium") == 0.0
-    assert injected_llm._min_interval_for("gemini-3.5-flash-lite") == 0.0
+def test_default_pacing_enabled_only_for_real_client_or_explicit_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    sleeps: list[float] = []
 
-    explicit_llm = AgentLLMClient(
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(round(dt, 4))
+        now[0] += dt
+
+    fake_sdk, _ = _fake_client(create_handler=lambda _: _fake_completion(content="ok"))
+    injected_llm = AgentLLMClient(
         _make_config(),
         client=fake_sdk,
-        model_min_interval_s=DEFAULT_MODEL_MIN_INTERVAL_S,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
     )
-    assert explicit_llm._min_interval_for("gemini-helium") == 13.0
-    assert explicit_llm._min_interval_for("gemini-3.5-flash-lite") == 4.5
+    for model in ("gemini-helium", "gemini-3.5-flash-lite"):
+        injected_llm.chat_with_tools(
+            messages=[{"role": "user", "content": "1"}],
+            model_candidates=[model],
+        )
+        now[0] += 1.0
+        injected_llm.chat_with_tools(
+            messages=[{"role": "user", "content": "2"}],
+            model_candidates=[model],
+        )
+    assert sleeps == []
 
-    real_llm = AgentLLMClient(_make_config(), client=None)
-    assert real_llm._min_interval_for("gemini-helium") == 13.0
-    assert real_llm._min_interval_for("gemini-4-hydrogen") == 13.0
-    assert real_llm._min_interval_for("gemini-3.8-flash") == 13.0
-    assert real_llm._min_interval_for("gemini-3.5-flash-lite") == 4.5
+    monkeypatch.setattr("kindus_agent.llm_client.OpenAI", lambda **_kw: fake_sdk)
+    real_llm = AgentLLMClient(
+        _make_config(),
+        client=None,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+    )
+    for model, expected_gap in (
+        ("gemini-helium", 13.0),
+        ("gemini-4-hydrogen", 13.0),
+        ("gemini-3.8-flash", 13.0),
+        ("gemini-3.5-flash-lite", 4.5),
+    ):
+        sleeps.clear()
+        real_llm.chat_with_tools(
+            messages=[{"role": "user", "content": "1"}],
+            model_candidates=[model],
+        )
+        assert sleeps == []
+        now[0] += 1.0
+        real_llm.chat_with_tools(
+            messages=[{"role": "user", "content": "2"}],
+            model_candidates=[model],
+        )
+        assert sleeps == [pytest.approx(expected_gap - 1.0, abs=1e-3)]

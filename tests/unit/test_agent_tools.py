@@ -495,25 +495,6 @@ def test_render_scene_guarded_strips_rich_box_drawing_borders_from_error_extract
     assert not any("│ │" in line for line in wrapped_obs.payload["focused_error_lines"])
 
 
-def test_make_card_normalizes_literal_newlines_and_inline_latex() -> None:
-    import manim_layout
-
-    card = manim_layout.make_card(
-        r"Boyle's Law ($\Delta T = 0$)",
-        r"P \propto \frac{1}{V}\nP_1 V_1 = P_2 V_2\nT \neq 0",
-    )
-    title_mob, body_mob = card[1][0], card[1][1]
-    assert title_mob.original_text == "Boyle's Law (ΔT = 0)"
-    assert body_mob.original_text == "P ∝ 1/V\nP₁ V₁ = P₂ V₂\nT ≠ 0"
-    assert r"\n" not in body_mob.original_text
-    assert r"\propto" not in body_mob.original_text
-    assert r"\frac" not in body_mob.original_text
-
-    assert manim_layout._unescape_card_newlines(r"c = \lambda \nu\n\nabla \cdot E = 0") == (
-        "c = \\lambda \\nu\n\\nabla \\cdot E = 0"
-    )
-
-
 def test_compile_axes_plot_unescapes_equation_box_newlines_and_render_formats_badge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

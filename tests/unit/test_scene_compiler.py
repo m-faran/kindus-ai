@@ -722,6 +722,7 @@ def test_compiled_axes_fixtures_have_zero_layout_violations(tmp_path: Path) -> N
         assert sum(rep["prism_counts"].values()) == 0, f"Fixture {idx} ({spec.title}) counts: {rep['prism_counts']}"
 
 
+@pytest.mark.unit
 def test_compile_axes_plot_strips_braced_scripts_and_escaped_spaces_in_labels() -> None:
     spec = AxesPlotSpec(
         title="Force vs. Displacement",

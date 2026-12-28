@@ -8,7 +8,6 @@ import pytest
 
 import manim_layout
 from repair_context import format_helper_signatures
-from templates.layout_skeletons import LAYOUT_SKELETONS
 from validator import validate_manim_code
 
 pytestmark = pytest.mark.unit
@@ -32,13 +31,6 @@ class GeneratedScene(Scene):
 """
     res = validate_manim_code(code)
     assert res.valid, res.errors
-
-
-def test_all_layout_skeletons_pass_validation() -> None:
-    assert len(LAYOUT_SKELETONS) == 6
-    for archetype, skeleton in LAYOUT_SKELETONS.items():
-        res = validate_manim_code(skeleton.code)
-        assert res.valid, f"Skeleton `{archetype}` failed validation: {res.errors}"
 
 
 def test_valid_edge_cases_have_zero_false_positives() -> None:

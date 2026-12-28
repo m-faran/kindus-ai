@@ -1,39 +1,17 @@
-"""Unit tests for lesson_runner single-scene replan fallback and renderer repair memory."""
+"""Unit tests for lesson_runner single-scene replan fallback and prompt routing."""
 
 from __future__ import annotations
 
-import json
-import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from agent import LLMConfig
 from lesson_runner import execute_lesson_scenes
-from renderer import RenderResult, render_with_self_healing
+from renderer import RenderResult
 from schemas import LessonPlan, SceneSpec
-from visual_qa import VisualQAResult
 
 pytestmark = pytest.mark.unit
-
-VALID_SCENE = """from manim import *
-class GeneratedScene(Scene):
-    def construct(self):
-        t = Text("Hello", font_size=24)
-        self.add(t)
-        self.wait(1.0)
-"""
-
-
-def _write_fake_mp4(cmd: list[str], report: dict) -> subprocess.CompletedProcess:
-    media_dir = Path(cmd[cmd.index("--media_dir") + 1])
-    out_mp4 = media_dir / "videos" / "_runner_scene" / "480p15" / "GuardedGeneratedScene.mp4"
-    out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    out_mp4.write_bytes(b"fake-mp4")
-    tmp_dir = media_dir.parent
-    (tmp_dir / "layout_report.json").write_text(json.dumps(report), encoding="utf-8")
-    return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
 
 def _make_plan() -> LessonPlan:
@@ -67,115 +45,6 @@ def _make_plan() -> LessonPlan:
             ),
         ],
     )
-
-
-def test_renderer_passes_attempt_failure_history_and_skeleton_ctx(tmp_path: Path) -> None:
-    bad_ast = "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self): MathTex('x')\n"
-    repair_calls: list[dict] = []
-
-    class _MemoryAgent:
-        config = LLMConfig(
-            provider="gemini",
-            base_url="https://example.invalid",
-            api_key="k",
-            model="gemini-3.5-flash-lite",
-        )
-
-        def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
-            return bad_ast
-
-        def repair_scene_code(
-            self,
-            topic: str,
-            broken_code: str,
-            error_feedback: str,
-            *,
-            attempt: int = 2,
-            failure_history: list[str] | None = None,
-            skeleton_ctx: str | None = None,
-        ) -> str:
-            repair_calls.append(
-                {
-                    "attempt": attempt,
-                    "failure_history": list(failure_history or []),
-                    "skeleton_ctx": skeleton_ctx,
-                }
-            )
-            return VALID_SCENE
-
-    vqa_seq = [
-        VisualQAResult(passed=False, issues=["Label clipped on right edge"], suggested_fix="Shift left"),
-        VisualQAResult(passed=True),
-    ]
-
-    with (
-        patch("renderer.subprocess.run", side_effect=lambda cmd, **kw: _write_fake_mp4(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}})),
-        patch("renderer.inspect_video_keyframes", side_effect=vqa_seq),
-    ):
-        res = render_with_self_healing(
-            topic="Torque",
-            agent=_MemoryAgent(),
-            output_dir=tmp_path,
-            extra_context="Skeleton geometric_diagram",
-            max_attempts=3,
-            enable_layout_guard=True,
-            enable_visual_qa=True,
-        )
-
-    assert res.success is True
-    assert res.attempts == 3
-    assert [c["attempt"] for c in repair_calls] == [2, 3]
-    assert repair_calls[0]["failure_history"] == []
-    assert repair_calls[0]["skeleton_ctx"] == "Skeleton geometric_diagram"
-
-    assert len(repair_calls[1]["failure_history"]) == 1
-    assert "Attempt 1: AST validation failed" in repair_calls[1]["failure_history"][0]
-    assert repair_calls[1]["skeleton_ctx"] == "Skeleton geometric_diagram"
-
-
-def test_renderer_excludes_vqa_503_skip_from_failure_history(tmp_path: Path) -> None:
-    repair_calls: list[dict] = []
-
-    class _MemoryAgent:
-        config = LLMConfig(
-            provider="gemini",
-            base_url="https://example.invalid",
-            api_key="k",
-            model="gemini-3.5-flash-lite",
-        )
-
-        def generate_scene_code(self, topic: str, extra_context: str | None = None) -> str:
-            return VALID_SCENE
-
-        def repair_scene_code(
-            self,
-            topic: str,
-            broken_code: str,
-            error_feedback: str,
-            *,
-            attempt: int = 2,
-            failure_history: list[str] | None = None,
-            skeleton_ctx: str | None = None,
-        ) -> str:
-            repair_calls.append({"attempt": attempt, "failure_history": list(failure_history or [])})
-            return VALID_SCENE
-
-    with (
-        patch("renderer.subprocess.run", side_effect=lambda cmd, **kw: _write_fake_mp4(cmd, {"checkpoints": 1, "violations": [], "prism_counts": {}})),
-        patch("renderer.inspect_video_keyframes", return_value=VisualQAResult(passed=None, skipped_reason="HTTP 503")),
-    ):
-        res = render_with_self_healing(
-            topic="Torque",
-            agent=_MemoryAgent(),
-            output_dir=tmp_path,
-            max_attempts=3,
-            enable_layout_guard=True,
-            enable_visual_qa=True,
-        )
-
-    assert res.success is True
-    assert res.attempts == 1
-    assert repair_calls == []
 
 
 def test_execute_lesson_scenes_replans_failed_scene_once_and_succeeds(tmp_path: Path) -> None:

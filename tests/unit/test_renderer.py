@@ -484,6 +484,7 @@ def test_renderer_does_not_duplicate_latest_error_in_failure_history(
                     "attempt": attempt,
                     "error_feedback": error_feedback,
                     "failure_history": list(failure_history or []),
+                    "skeleton_ctx": skeleton_ctx,
                 }
             )
             return VALID_SCENE_A
@@ -501,15 +502,19 @@ def test_renderer_does_not_duplicate_latest_error_in_failure_history(
             topic="Torque",
             agent=_RecordingAgent(),
             output_dir=tmp_path,
+            extra_context="Skeleton geometric_diagram",
             max_attempts=3,
             enable_layout_guard=False,
             enable_visual_qa=True,
         )
 
     assert res.success is True
+    assert res.attempts == 3
     assert [c["attempt"] for c in repair_calls] == [2, 3]
     assert "AST validation failed" in repair_calls[0]["error_feedback"]
     assert repair_calls[0]["failure_history"] == []
+    assert repair_calls[0]["skeleton_ctx"] == "Skeleton geometric_diagram"
     assert "Multimodal Visual QA rejected keyframes" in repair_calls[1]["error_feedback"]
     assert len(repair_calls[1]["failure_history"]) == 1
     assert "Attempt 1: AST validation failed" in repair_calls[1]["failure_history"][0]
+    assert repair_calls[1]["skeleton_ctx"] == "Skeleton geometric_diagram"

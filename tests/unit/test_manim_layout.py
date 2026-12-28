@@ -336,3 +336,19 @@ def test_braced_scripts_escaped_spaces_and_unknown_tex_words_normalize_cleanly()
     identifiers = make_title("Keep scene_01, axes_plot, my_var, and Rate_1 intact")
     assert identifiers.original_text == "Keep scene_01, axes_plot, my_var, and Rate_1 intact"
 
+
+def test_make_card_normalizes_literal_newlines_and_inline_latex() -> None:
+    card = make_card(
+        r"Boyle's Law ($\Delta T = 0$)",
+        r"P \propto \frac{1}{V}\nP_1 V_1 = P_2 V_2\nT \neq 0",
+    )
+    title_mob, body_mob = card[1][0], card[1][1]
+    assert title_mob.original_text == "Boyle's Law (ΔT = 0)"
+    assert body_mob.original_text == "P ∝ 1/V\nP₁ V₁ = P₂ V₂\nT ≠ 0"
+    assert r"\n" not in body_mob.original_text
+    assert r"\propto" not in body_mob.original_text
+    assert r"\frac" not in body_mob.original_text
+
+    wave_card = make_card("Waves", r"c = \lambda \nu\n\nabla \cdot E = 0")
+    assert wave_card[1][1].original_text == "c = λ ν\n∇ · E = 0"
+
