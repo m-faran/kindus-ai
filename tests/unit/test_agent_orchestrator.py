@@ -1233,6 +1233,7 @@ def test_orchestrator_forwards_scene_badge_and_frontier_cap_to_default_worker(
                 {
                     "max_frontier_calls_per_scene": kwargs.get("max_frontier_calls_per_scene"),
                     "scene_badge": kwargs.get("scene_badge"),
+                    "tool_names": kwargs["registry"].tool_names(),
                 }
             )
             self._sandbox = kwargs["registry"].sandbox
@@ -1306,11 +1307,18 @@ def test_orchestrator_forwards_scene_badge_and_frontier_cap_to_default_worker(
     )
 
     assert result.response.status == "completed"
-    assert captured_worker_configs == [
+    assert [
+        {
+            "max_frontier_calls_per_scene": cfg["max_frontier_calls_per_scene"],
+            "scene_badge": cfg["scene_badge"],
+        }
+        for cfg in captured_worker_configs
+    ] == [
         {"max_frontier_calls_per_scene": 2, "scene_badge": "Scene 1 / 3"},
         {"max_frontier_calls_per_scene": 2, "scene_badge": "Scene 2 / 3"},
         {"max_frontier_calls_per_scene": 2, "scene_badge": "Scene 3 / 3"},
     ]
+    assert all("validate_scene_code" not in cfg["tool_names"] for cfg in captured_worker_configs)
     assert [wt["scene_badge"] for wt in result.trace["worker_traces"]] == [
         "Scene 1 / 3",
         "Scene 2 / 3",

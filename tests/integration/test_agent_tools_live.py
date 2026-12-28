@@ -34,7 +34,7 @@ def _dispatch(
 
 def test_live_sandboxed_tool_chain_end_to_end(tmp_path: Path) -> None:
     run_id = "pr02_live_chain"
-    sandbox = RunSandbox(run_id, base_dir=tmp_path)
+    sandbox = RunSandbox(run_id, base_dir=tmp_path, scene_badge="1 / 1")
     registry = build_default_tool_registry(sandbox)
     observations: list[ToolObservation] = []
 
@@ -98,7 +98,6 @@ def test_live_sandboxed_tool_chain_end_to_end(tmp_path: Path) -> None:
             "scene_label": "quadratic_vertex",
             "background_color": "#0F172A",
             "font_family": "DejaVu Sans",
-            "scene_badge": "1 / 1",
             "timeout_seconds": 120,
         },
         call_id="step_3_render",

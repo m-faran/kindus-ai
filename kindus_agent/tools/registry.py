@@ -59,6 +59,7 @@ class RunSandbox:
         self,
         run_id: str,
         base_dir: Path | str = Path("output/agent_runs"),
+        scene_badge: str | None = None,
     ) -> None:
         if (
             not isinstance(run_id, str)
@@ -73,6 +74,7 @@ class RunSandbox:
             raise SandboxPathError(f"Unsafe run_id: {run_id!r}")
 
         self.run_id = run_id
+        self.scene_badge: str | None = scene_badge
         self.base_dir = Path(base_dir).resolve()
         self.root = (self.base_dir / run_id).resolve()
         if not self.root.is_relative_to(self.base_dir) or self.root == self.base_dir:

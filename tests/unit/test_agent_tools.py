@@ -330,7 +330,8 @@ def test_render_scene_guarded_failure_projects_focused_lines_without_progress_ba
         "from manim import *\n\n"
         "class GeneratedScene(Scene):\n"
         "    def construct(self):\n"
-        "        self.play(Create(missing_obj))\n"
+        "        dot = Dot()\n"
+        "        self.play(Create(dot))\n"
     )
     obs = _call(
         registry,
@@ -448,7 +449,7 @@ def test_render_scene_guarded_strips_rich_box_drawing_borders_from_error_extract
         "class GeneratedScene(Scene):\n"
         "    def construct(self):\n"
         "        axes = Axes()\n"
-        "        axes.bad_method()\n"
+        "        self.play(Create(axes))\n"
     )
     obs = _call(
         registry,
@@ -506,8 +507,13 @@ def test_compile_axes_plot_unescapes_equation_box_newlines_and_render_formats_ba
     parsed = CompileAxesPlotArgs.model_validate(args)
     assert parsed.spec.equation_box == "P_1 V_1 = P_2 V_2\nc = \\lambda \\nu\n\\nabla \\cdot E \\neq 0"
 
-    sandbox = RunSandbox("run_badge_fmt", base_dir=tmp_path)
+    sandbox = RunSandbox("run_badge_fmt", base_dir=tmp_path, scene_badge="scene_01")
     registry = build_default_tool_registry(sandbox)
+
+    render_tool_schema = next(
+        t for t in registry.openai_tools() if t["function"]["name"] == "render_scene_guarded"
+    )
+    assert "scene_badge" not in render_tool_schema["function"]["parameters"]["properties"]
 
     monkeypatch.setattr(
         subprocess,
@@ -526,10 +532,19 @@ def test_compile_axes_plot_unescapes_equation_box_newlines_and_render_formats_ba
         "    def construct(self):\n"
         "        self.wait(0.2)\n"
     )
-    _call(
+    bad_badge_arg = _call(
         registry,
         "render_scene_guarded",
         {"code": source, "scene_label": "scene_01", "scene_badge": "scene_01"},
+        call_id="c_badge_extra",
+    )
+    assert bad_badge_arg.ok is False
+    assert bad_badge_arg.error_code == "validation_error"
+
+    _call(
+        registry,
+        "render_scene_guarded",
+        {"code": source, "scene_label": "scene_01"},
         call_id="c_badge_fmt",
     )
     runner_text = (sandbox.artifacts_dir / "_scene_01_runner.py").read_text(encoding="utf-8")
@@ -622,4 +637,45 @@ def test_compile_axes_plot_normalizes_horizontal_and_vertical_shaded_regions(tmp
     ]
     with pytest.raises(ValidationError):
         CompileAxesPlotArgs.model_validate(invalid_orientation)
+
+
+def test_render_scene_guarded_rejects_bad_ast_without_spawning_manim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = RunSandbox("run_ast_inline", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    register_manim_tools(registry, include_validate_tool=False)
+    assert "validate_scene_code" not in registry.tool_names()
+    assert "render_scene_guarded" in registry.tool_names()
+
+    spawned = False
+
+    def _fail_if_called(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("Manim subprocess must not spawn when AST validation fails")
+
+    monkeypatch.setattr(subprocess, "run", _fail_if_called)
+
+    bad_source = (
+        "from manim import *\n\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        eq = MathTex('x^2')\n"
+        "        self.play(GrowFromBottom(eq))\n"
+    )
+    obs = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": bad_source, "scene_label": "scene_01"},
+        call_id="c_inline_ast",
+    )
+    assert spawned is False
+    assert obs.ok is False
+    assert obs.error_code == "ast_validation"
+    assert obs.payload["valid"] is False
+    assert obs.payload["errors"]
+    assert any("MathTex" in err for err in obs.payload["errors"])
+
 

@@ -104,10 +104,10 @@ FRONTIER_ESCALATION_KINDS: frozenset[str] = frozenset(
 SCENE_WORKER_SYSTEM_PROMPT = """You are the Kindus Scene Worker agent. Your job is to produce one verified, overlap-free Manim Community (v0.18+) educational STEM animation scene using the provided tools.
 
 Follow this workflow strictly:
-1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) to anchor STEM equations and facts, and call `recall_episodes` (using the topic, subject, and archetype) to avoid known pitfalls.
-2. Build and validate the scene:
-   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then `validate_scene_code` with `artifact_path` (`code: null`), then `render_scene_guarded` with `artifact_path` (`code: null`) and `scene_badge` from `[SCENE_TASK]`. When `beats` are provided in `[SCENE_TASK]`, set `spec.captions` to `[b.caption for b in beats]` and pass `beat_durations=[b.audio_duration_seconds for b in beats]` to `compile_axes_plot`.
-   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `BeatClock`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]` (call `fit_to_stage(main_group, max_h=4.2, center_y=0.05)` so cards/shapes stay strictly below `y = 2.6`), Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `validate_scene_code` and `render_scene_guarded` (passing `scene_badge` from `[SCENE_TASK]`).
+1. Ground first: Use the provided `CURRICULUM FACTS` directly when supplied in the task instead of re-querying RAG (call `search_curriculum` only when it is available and curriculum facts were not already provided). Call `recall_episodes` (using the topic, subject, and archetype) to avoid known pitfalls.
+2. Build and render the scene:
+   - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then call `render_scene_guarded` directly with `artifact_path` (`code: null`) (`render_scene_guarded` runs AST validation automatically before rendering). When `beats` are provided in `[SCENE_TASK]`, set `spec.captions` to `[b.caption for b in beats]` and pass `beat_durations=[b.audio_duration_seconds for b in beats]` to `compile_axes_plot`.
+   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `BeatClock`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]` (call `fit_to_stage(main_group, max_h=4.2, center_y=0.05)` so cards/shapes stay strictly below `y = 2.6`), Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `render_scene_guarded` directly (`render_scene_guarded` runs AST validation automatically before rendering).
 3. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), `timing_sync` under-pacing error, or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
 4. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and optional TTS/VQA passes when requested in the task), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
 
@@ -274,10 +274,11 @@ def register_memory_tools(
     *,
     semantic_memory: SemanticMemory | None = None,
     episodic_memory: EpisodicMemory | None = None,
+    include_search: bool = True,
 ) -> None:
     existing = set(registry.tool_names())
 
-    if semantic_memory is not None and "search_curriculum" not in existing:
+    if include_search and semantic_memory is not None and "search_curriculum" not in existing:
         def _handle_search_curriculum(
             args: SearchCurriculumArgs,
             sandbox: RunSandbox,
@@ -321,12 +322,18 @@ def register_memory_tools(
         )
 
 
-def _initial_open_work(enable_tts: bool, enable_vqa: bool) -> list[str]:
-    items = [
-        "Ground STEM facts with search_curriculum and check recall_episodes",
-        "Build and validate Manim scene code",
-        "Render scene via render_scene_guarded with 0 PRISM violations",
-    ]
+def _initial_open_work(
+    enable_tts: bool,
+    enable_vqa: bool,
+    *,
+    has_curriculum_facts: bool = False,
+) -> list[str]:
+    items: list[str] = []
+    if has_curriculum_facts:
+        items.append("Check recall_episodes for prior pitfalls")
+    else:
+        items.append("Ground STEM facts with search_curriculum and check recall_episodes")
+    items.append("Render scene via render_scene_guarded with 0 PRISM violations")
     if enable_tts:
         items.append("Synthesize narration audio and mux into scene MP4")
     if enable_vqa:
@@ -339,7 +346,6 @@ def _build_bootstrap_message(
     goal: AgentGoal,
     *,
     scene_label: str,
-    scene_badge: str | None = None,
     enable_tts: bool,
     enable_vqa: bool,
 ) -> str:
@@ -351,7 +357,6 @@ def _build_bootstrap_message(
         "scene_number": scene_number,
         "scene_title": goal.scene_title or goal.topic,
         "scene_label": scene_label,
-        "scene_badge": scene_badge or f"Scene {scene_number}",
         "visual_archetype": goal.visual_archetype or "process_flow",
         "visual_instructions": goal.visual_instructions,
         "caption_summary": goal.caption_summary,
@@ -432,6 +437,21 @@ def _build_reflexion_note(
         )
 
     if obs.tool_name == "render_scene_guarded" and not obs.ok:
+        if obs.error_code == "ast_validation":
+            errors = obs.payload.get("errors")
+            first_err = str(errors[0]) if isinstance(errors, list) and errors else obs.summary
+            return ReflexionNote(
+                failure_kind="ast_validation",
+                root_cause=_sanitize_episode_text(f"AST validation failed: {first_err}"),
+                do_not_repeat=_sanitize_episode_text(
+                    f"Avoid invalid Manim code pattern: {first_err}"
+                ),
+                next_action=(
+                    "Fix the reported syntax or disallowed API call and re-run "
+                    "render_scene_guarded."
+                ),
+                step_index=step_index,
+            )
         focused = obs.payload.get("focused_error_lines")
         err_excerpt = obs.summary
         if isinstance(focused, list) and focused:
@@ -454,7 +474,7 @@ def _build_reflexion_note(
             ),
             next_action=(
                 "Inspect Manim helper signatures if needed, fix the runtime error, "
-                "validate_scene_code, and re-run render_scene_guarded."
+                "and re-run render_scene_guarded."
             ),
             step_index=step_index,
         )
@@ -638,11 +658,14 @@ class AgentLoop:
         self.keep_recent_turns = keep_recent_turns
         self.max_frontier_calls_per_scene = max(0, int(max_frontier_calls_per_scene))
         self.scene_badge = scene_badge
+        if self.scene_badge:
+            self.registry.sandbox.scene_badge = self.scene_badge
 
         register_memory_tools(
             self.registry,
-            semantic_memory=self.semantic_memory,
+            semantic_memory=None,
             episodic_memory=self.episodic_memory,
+            include_search=False,
         )
         _register_finish_scene_tool(self.registry)
 
@@ -723,14 +746,26 @@ class AgentLoop:
         scene_label = f"scene_{scene_number:02d}"
         archetype: VisualArchetype = goal.visual_archetype or "process_flow"
 
-        initial_facts = [goal.curriculum_facts.strip()] if goal.curriculum_facts.strip() else []
+        has_curriculum_facts = bool(goal.curriculum_facts.strip())
+        register_memory_tools(
+            self.registry,
+            semantic_memory=self.semantic_memory,
+            episodic_memory=self.episodic_memory,
+            include_search=not has_curriculum_facts,
+        )
+
+        initial_facts = [goal.curriculum_facts.strip()] if has_curriculum_facts else []
         state = AgentRunState(
             run_id=goal.run_id,
             phase="INIT",
             goal=goal,
             budget=active_budget,
             curriculum_facts=initial_facts,
-            open_work=_initial_open_work(self.enable_tts, self.enable_vqa),
+            open_work=_initial_open_work(
+                self.enable_tts,
+                self.enable_vqa,
+                has_curriculum_facts=has_curriculum_facts,
+            ),
         )
 
         bootstrap_cap = min(2_000, max(256, active_budget.working_context_tokens // 2))
@@ -747,7 +782,6 @@ class AgentLoop:
             _build_bootstrap_message(
                 goal,
                 scene_label=scene_label,
-                scene_badge=self.scene_badge,
                 enable_tts=self.enable_tts,
                 enable_vqa=self.enable_vqa,
             )
@@ -950,8 +984,8 @@ class AgentLoop:
                     else:
                         nudge = (
                             "No tool call was emitted. Call the next required tool "
-                            "(`search_curriculum`, `compile_axes_plot`/`get_layout_skeleton`, "
-                            "`validate_scene_code`, `render_scene_guarded`, or `finish_scene`) "
+                            "(`compile_axes_plot`/`get_layout_skeleton`, "
+                            "`render_scene_guarded`, or `finish_scene`) "
                             "to progress."
                         )
                     ledger.append_user_message(nudge)
@@ -981,25 +1015,7 @@ class AgentLoop:
             finish_summary = ""
 
             for tc in turn.tool_calls:
-                effective_tc = tc
-                if tc.name == "render_scene_guarded" and self.scene_badge:
-                    try:
-                        parsed_args = json.loads(tc.arguments_json)
-                    except json.JSONDecodeError:
-                        parsed_args = None
-                    if isinstance(parsed_args, dict):
-                        raw_badge = parsed_args.get("scene_badge")
-                        raw_str = str(raw_badge).strip() if raw_badge is not None else ""
-                        if (
-                            not raw_str
-                            or (raw_str.startswith("[") and raw_str.endswith("]"))
-                            or raw_str.lower().startswith("scene_")
-                        ):
-                            parsed_args["scene_badge"] = self.scene_badge
-                            effective_tc = tc.model_copy(
-                                update={"arguments_json": json.dumps(parsed_args)}
-                            )
-                obs = self.registry.dispatch(effective_tc)
+                obs = self.registry.dispatch(tc)
                 step_observations.append(obs)
                 state = state.model_copy(
                     update={"tool_calls_total": state.tool_calls_total + 1}
@@ -1038,6 +1054,7 @@ class AgentLoop:
                     state = state.model_copy(
                         update={"episode_recalls": state.episode_recalls + 1}
                     )
+                    _remove_open_work("Check recall_episodes")
 
                 elif tc.name == "get_layout_skeleton" and obs.ok:
                     loop_state.skeleton_fetched = True

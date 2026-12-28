@@ -130,7 +130,6 @@ class RenderSceneGuardedArgs(BaseModel):
     scene_label: str = "scene_01"
     background_color: str | None = None
     font_family: str | None = None
-    scene_badge: str | None = None
     timeout_seconds: int = Field(default=120, ge=5, le=600)
 
 
@@ -433,6 +432,29 @@ def _handle_render_scene_guarded(
         return err_obs
     assert source is not None
 
+    val = validator.validate_manim_code(source)
+    if not val.valid:
+        errors = list(val.errors)[:10]
+        warnings = list(getattr(val, "warnings", []))[:10]
+        first_err = errors[0] if errors else "unknown error"
+        return ToolObservation(
+            call_id="",
+            tool_name="render_scene_guarded",
+            ok=False,
+            error_code="ast_validation",
+            summary=(
+                f"AST validation failed for '{scene_label}' with "
+                f"{len(val.errors)} error(s): {first_err}"
+            ),
+            payload={
+                "valid": False,
+                "scene_label": scene_label,
+                "error_count": len(val.errors),
+                "errors": errors,
+                "warnings": warnings,
+            },
+        )
+
     source_ref = sandbox.write_artifact(
         "manim_source",
         f"{scene_label}.py",
@@ -450,7 +472,7 @@ def _handle_render_scene_guarded(
         report_path,
         background_color=args.background_color,
         font_family=args.font_family,
-        scene_badge=layout_guard.format_scene_badge(args.scene_badge),
+        scene_badge=layout_guard.format_scene_badge(sandbox.scene_badge),
     )
     runner_path.write_text(runner_code, encoding="utf-8")
 
@@ -636,7 +658,11 @@ def _handle_render_scene_guarded(
     )
 
 
-def register_manim_tools(registry: ToolRegistry) -> None:
+def register_manim_tools(
+    registry: ToolRegistry,
+    *,
+    include_validate_tool: bool = True,
+) -> None:
     registry.register(
         name="get_layout_skeleton",
         description="Load a deterministic Manim layout skeleton and helper guidelines for a VisualArchetype.",
@@ -655,15 +681,19 @@ def register_manim_tools(registry: ToolRegistry) -> None:
         args_model=CompileAxesPlotArgs,
         handler=_handle_compile_axes_plot,
     )
-    registry.register(
-        name="validate_scene_code",
-        description="Run static AST and live Manim API validation on inline or sandbox Manim Python code.",
-        args_model=ValidateSceneCodeArgs,
-        handler=_handle_validate_scene_code,
-    )
+    if include_validate_tool:
+        registry.register(
+            name="validate_scene_code",
+            description="Run static AST and live Manim API validation on inline or sandbox Manim Python code.",
+            args_model=ValidateSceneCodeArgs,
+            handler=_handle_validate_scene_code,
+        )
     registry.register(
         name="render_scene_guarded",
-        description="Render a Manim scene inside the sandbox under layout_guard and return PRISM counts and MP4 artifact.",
+        description=(
+            "Validate Manim AST/APIs and render a scene inside the sandbox under layout_guard, "
+            "returning PRISM counts and the MP4 artifact."
+        ),
         args_model=RenderSceneGuardedArgs,
         handler=_handle_render_scene_guarded,
     )

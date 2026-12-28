@@ -1127,8 +1127,9 @@ def test_non_axes_synthesis_escalates_after_skeleton_and_strictly_caps_frontier_
     assert "gemini-helium" not in [req["model"] for req in scripted.recorded_requests]
     assert result.trace["frontier_calls_used"] == 2
     assert result.trace["escalated_steps"] == 2
+    assert sandbox.scene_badge == "Scene 1 / 3"
     bootstrap_content = scripted.recorded_requests[0]["messages"][1]["content"]
-    assert '"scene_badge": "Scene 1 / 3"' in bootstrap_content
+    assert "scene_badge" not in bootstrap_content
 
 
 def test_frontier_chain_falls_back_from_rpd_hydrogen_to_flash_never_helium(
@@ -1227,3 +1228,176 @@ def test_frontier_chain_falls_back_from_rpd_hydrogen_to_flash_never_helium(
     assert "gemini-helium" not in attempted_models
     assert result.trace["frontier_calls_used"] == 1
     assert result.trace["models_used"] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+def test_render_scene_guarded_ast_validation_error_stays_on_cheap_model(tmp_path: Path) -> None:
+    sandbox = RunSandbox("fix1_render_ast", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[
+            {
+                "ok": False,
+                "error_code": "ast_validation",
+                "summary": "AST validation failed for 'scene_01': MathTex is disallowed",
+                "payload": {
+                    "valid": False,
+                    "errors": ["Disallowed call 'MathTex' at line 4."],
+                    "warnings": [],
+                },
+            },
+            {"ok": True, "prism_counts": {"overlap": 0, "total": 0}},
+        ],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "ra1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "ra2",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "ra3",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Fixed inline AST validation error and rendered cleanly.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    llm = AgentLLMClient(_make_llm_config(), client=scripted)
+    loop = AgentLoop(llm_client=llm, registry=registry, persist_episode=False)
+    goal = AgentGoal(
+        run_id="fix1_render_ast",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=6))
+
+    assert result.state.phase == "COMPLETED"
+    assert [r.failure_kind for r in result.state.active_reflexions] == ["ast_validation"]
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert result.trace["frontier_calls_used"] == 0
+    assert result.trace["escalated_steps"] == 0
+
+
+def test_worker_omits_search_curriculum_only_when_curriculum_facts_provided(tmp_path: Path) -> None:
+    semantic = _make_fake_semantic_memory()
+    episodic = _InMemoryEpisodicMemory()
+
+    sandbox_grounded = RunSandbox("fix1_rag_skip", base_dir=tmp_path)
+    registry_grounded = ToolRegistry(sandbox_grounded)
+    _register_stub_scene_tools(
+        registry_grounded,
+        render_outcomes=[{"ok": True, "prism_counts": {"overlap": 0, "total": 0}}],
+    )
+    scripted_grounded = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "g1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+        ]
+    )
+    loop_grounded = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted_grounded),
+        registry=registry_grounded,
+        semantic_memory=semantic,
+        episodic_memory=episodic,  # type: ignore[arg-type]
+        persist_episode=False,
+    )
+    res_grounded = loop_grounded.run(
+        AgentGoal(
+            run_id="fix1_rag_skip",
+            topic="Boyle's Law",
+            subject="chemistry",
+            scene_number=1,
+            visual_archetype="process_flow",
+            curriculum_facts="CURRICULUM FACTS:\nBoyle's law: P1*V1 = P2*V2 at constant T.",
+        ),
+        budget=AgentBudget(max_steps=1),
+    )
+    assert res_grounded.state.phase == "BUDGET_EXCEEDED"
+    grounded_tool_names = [
+        t["function"]["name"] for t in scripted_grounded.recorded_requests[0]["tools"]
+    ]
+    assert "search_curriculum" not in registry_grounded.tool_names()
+    assert "search_curriculum" not in grounded_tool_names
+    assert "recall_episodes" in grounded_tool_names
+    assert not any("search_curriculum" in item for item in res_grounded.state.open_work)
+
+    sandbox_ungrounded = RunSandbox("fix1_rag_keep", base_dir=tmp_path)
+    registry_ungrounded = ToolRegistry(sandbox_ungrounded)
+    _register_stub_scene_tools(
+        registry_ungrounded,
+        render_outcomes=[{"ok": True, "prism_counts": {"overlap": 0, "total": 0}}],
+    )
+    scripted_ungrounded = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "u1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+        ]
+    )
+    loop_ungrounded = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted_ungrounded),
+        registry=registry_ungrounded,
+        semantic_memory=semantic,
+        episodic_memory=episodic,  # type: ignore[arg-type]
+        persist_episode=False,
+    )
+    res_ungrounded = loop_ungrounded.run(
+        AgentGoal(
+            run_id="fix1_rag_keep",
+            topic="Boyle's Law",
+            subject="chemistry",
+            scene_number=1,
+            visual_archetype="process_flow",
+            curriculum_facts="",
+        ),
+        budget=AgentBudget(max_steps=1),
+    )
+    assert res_ungrounded.state.phase == "BUDGET_EXCEEDED"
+    ungrounded_tool_names = [
+        t["function"]["name"] for t in scripted_ungrounded.recorded_requests[0]["tools"]
+    ]
+    assert "search_curriculum" in registry_ungrounded.tool_names()
+    assert "search_curriculum" in ungrounded_tool_names
+    assert "recall_episodes" in ungrounded_tool_names
+    assert any("search_curriculum" in item for item in res_ungrounded.state.open_work)
+

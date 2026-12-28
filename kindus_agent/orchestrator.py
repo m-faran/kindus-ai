@@ -289,7 +289,7 @@ class LessonOrchestrator:
         with self._scene_badges_lock:
             scene_badge = self._scene_badges.get(scene_goal.run_id)
         worker_registry = ToolRegistry(worker_sandbox)
-        register_manim_tools(worker_registry)
+        register_manim_tools(worker_registry, include_validate_tool=False)
         register_media_tools(worker_registry, vqa_client=self.vqa_client)
         worker_loop = AgentLoop(
             llm_client=self.llm_client,
