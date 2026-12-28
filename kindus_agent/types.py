@@ -68,6 +68,10 @@ class AgentGoal(BaseModel):
     curriculum_facts: str = ""
     beats: list[SceneBeat] = Field(default_factory=list)
     target_duration_seconds: float | None = Field(default=None, gt=0.0)
+    transition_note: str = ""
+    recommended_primitives: list[str] = Field(default_factory=list)
+    prior_scenes: list[str] = Field(default_factory=list)
+    total_scenes: int | None = None
 
 
 class ArtifactRef(BaseModel):

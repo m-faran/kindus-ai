@@ -1397,3 +1397,148 @@ def test_orchestrator_auto_stitches_when_wall_budget_expires_after_all_scenes_co
     assert result.video_path is not None
     assert Path(result.video_path).read_bytes() == b"stitched-all-3"
 
+
+def test_orchestrator_forwards_continuity_ledger_and_prior_scenes_across_initial_and_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    plan["scenes"][0]["transition_note"] = "Establish 1 atm at 4 L before compressing."
+    plan["scenes"][0]["recommended_primitives"] = ["make_card", "Arrow"]
+    plan["scenes"][1]["transition_note"] = "Plot the 1 atm -> 2 atm isotherm from Scene 1."
+    plan["scenes"][1]["recommended_primitives"] = ["Axes", "Dot"]
+    plan["scenes"][2]["transition_note"] = "Connect molecular collisions to Scene 2's 2 atm point."
+    plan["scenes"][2]["recommended_primitives"] = ["VGroup", "Dot"]
+
+    scene_2_retry = dict(plan["scenes"][1])
+    scene_2_retry["transition_note"] = "Retry: preserve 1 atm/4 L -> 2 atm/2 L isotherm."
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law P1V1 = P2V2", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("c3", "delegate_scene_worker", {"retry_scenes": [scene_2_retry]})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "output_name": "lesson.mp4",
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c5",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Completed 3-scene continuity lesson.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+
+    captured_goals: list[tuple[int, int, AgentGoal]] = []
+    attempts: dict[int, int] = {}
+    lock = threading.Lock()
+
+    def _recording_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        scene_num = goal.scene_number or 0
+        with lock:
+            attempt = attempts.get(scene_num, 0) + 1
+            attempts[scene_num] = attempt
+            captured_goals.append((scene_num, attempt, goal))
+        if scene_num == 2 and attempt == 1:
+            return _make_worker_result(goal, sb, status="failed", error="RuntimeError: retry me")
+        res = _make_worker_result(goal, sb)
+        if scene_num == 1:
+            res = res.model_copy(
+                update={
+                    "state": res.state.model_copy(
+                        update={"final_summary": "Showed initial 4 L volume at 1 atm."}
+                    )
+                }
+            )
+        return res
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        max_concurrency=2,
+        enable_tts=False,
+        worker_runner=_recording_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law P1V1 = P2V2",
+        subject="chemistry",
+        grade="10",
+        run_id="run_cont01",
+    )
+
+    assert result.response.status == "completed"
+    goals_by_key = {(scene_num, attempt): g for scene_num, attempt, g in captured_goals}
+
+    g1 = goals_by_key[(1, 1)]
+    assert g1.total_scenes == 3
+    assert g1.prior_scenes == []
+    assert g1.transition_note == "Establish 1 atm at 4 L before compressing."
+    assert g1.recommended_primitives == ["make_card", "Arrow"]
+
+    g2_initial = goals_by_key[(2, 1)]
+    assert g2_initial.total_scenes == 3
+    assert g2_initial.prior_scenes == ["Scene 1 (Boyle Scene 1): Scene 1: P1 V1 equals P2 V2."]
+    assert g2_initial.transition_note == "Plot the 1 atm -> 2 atm isotherm from Scene 1."
+    assert g2_initial.recommended_primitives == ["Axes", "Dot"]
+
+    g3 = goals_by_key[(3, 1)]
+    assert g3.total_scenes == 3
+    assert g3.prior_scenes == [
+        "Scene 1 (Boyle Scene 1): Scene 1: P1 V1 equals P2 V2.",
+        "Scene 2 (Boyle Scene 2): Scene 2: P1 V1 equals P2 V2.",
+    ]
+    assert g3.transition_note == "Connect molecular collisions to Scene 2's 2 atm point."
+    assert g3.recommended_primitives == ["VGroup", "Dot"]
+
+    g2_retry = goals_by_key[(2, 2)]
+    assert g2_retry.total_scenes == 3
+    assert g2_retry.prior_scenes == ["Scene 1 (Boyle Scene 1): Showed initial 4 L volume at 1 atm."]
+    assert g2_retry.transition_note == "Retry: preserve 1 atm/4 L -> 2 atm/2 L isotherm."
+    assert g2_retry.recommended_primitives == ["Axes", "Dot"]
+
+    assert "worked example" in ORCHESTRATOR_SYSTEM_PROMPT.lower()
+    assert "transition_note" in ORCHESTRATOR_SYSTEM_PROMPT
+
+

@@ -55,7 +55,7 @@ ORCHESTRATOR_SYSTEM_PROMPT = """You are the Kindus Lead Orchestrator agent. Your
 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) and `recall_episodes` to anchor authoritative OpenStax facts and avoid known scene pitfalls. If `matched_tier` is `"abstained"` or `"subject_only"`, or if the topic spans multiple concepts, issue targeted follow-up `search_curriculum` sub-queries before planning.
-2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Every `SceneSpec` MUST include `beats`: 3 to 4 `SceneBeat` objects, each with 1 spoken sentence (`narration`, 12 to 22 words), a concise `caption` (<= 65 characters), and a specific `visual_action` describing what animates during that spoken sentence, alongside `narration_script` as the joined narration (<= 450 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
+2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Lock ONE concrete worked example and keep its exact equations, symbols, numerical values, and color roles unchanged across all scenes (reinforcing the handoff in each scene's `transition_note`) so scenes never introduce competing examples or contradictory numbers. Every `SceneSpec` MUST include `beats`: 3 to 4 `SceneBeat` objects, each with 1 spoken sentence (`narration`, 12 to 22 words), a concise `caption` (<= 65 characters), and a specific `visual_action` describing what animates during that spoken sentence, alongside `narration_script` as the joined narration (<= 450 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
 3. Stitch and finish: Once scenes complete, call `stitch_lesson` with the ordered list of completed scene `video_path` values (`has_audio` matching `enable_tts`), then call `finish_lesson` with the stitched `video_path` and a concise summary of the finished lesson."""
 
 _ORCHESTRATOR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -208,6 +208,8 @@ class _OrchestratorRunContext:
     completed_scene_results: dict[
         int, tuple[SceneArtifactSummary, dict[str, Any], dict[str, Any]]
     ] = field(default_factory=dict)
+    completed_scene_summaries: dict[int, str] = field(default_factory=dict)
+    planned_specs: dict[int, SceneSpec] = field(default_factory=dict)
     planned_scene_numbers: list[int] = field(default_factory=list)
     latest_stitched_path: str | None = None
     final_sandbox_video_path: str | None = None
@@ -353,6 +355,7 @@ class LessonOrchestrator:
                 ctx.shared_continuity = args.lesson_plan.shared_continuity
                 ctx.lesson_topic = args.lesson_plan.topic or ctx.topic
                 planned_specs = sorted(args.lesson_plan.scenes, key=lambda s: s.scene_number)
+                ctx.planned_specs = {s.scene_number: s for s in planned_specs}
                 ctx.planned_scene_numbers = [s.scene_number for s in planned_specs]
             else:
                 planned_specs = []
@@ -367,6 +370,12 @@ class LessonOrchestrator:
             skipped_completed_scenes: list[int] = []
             if args.retry_scenes is not None:
                 specs_to_run = sorted(args.retry_scenes, key=lambda s: s.scene_number)
+                for spec in specs_to_run:
+                    ctx.planned_specs[spec.scene_number] = spec
+                    if spec.scene_number not in ctx.planned_scene_numbers:
+                        ctx.planned_scene_numbers = sorted(
+                            {*ctx.planned_scene_numbers, spec.scene_number}
+                        )
                 retry_nums = {s.scene_number for s in specs_to_run}
                 skipped_completed_scenes = sorted(
                     num for num in ctx.completed_scene_results if num not in retry_nums
@@ -394,7 +403,24 @@ class LessonOrchestrator:
                 },
             )
 
-            total_scenes_planned = len(ctx.planned_scene_numbers) or len(specs_to_run)
+            planned_specs_snapshot = dict(ctx.planned_specs)
+            completed_summaries_snapshot = dict(ctx.completed_scene_summaries)
+            total_scenes_planned = len(planned_specs_snapshot) or len(specs_to_run)
+
+            def _build_prior_scenes(scene_number: int) -> list[str]:
+                prior: list[str] = []
+                for prior_num in sorted(planned_specs_snapshot):
+                    if prior_num >= scene_number:
+                        break
+                    prior_spec = planned_specs_snapshot[prior_num]
+                    prior_text = (
+                        completed_summaries_snapshot.get(prior_num)
+                        or prior_spec.caption_summary
+                    ).strip()
+                    prior.append(
+                        f"Scene {prior_spec.scene_number} ({prior_spec.scene_title}): {prior_text}"
+                    )
+                return prior
 
             def _execute_scene(spec: SceneSpec) -> tuple[SceneArtifactSummary, dict[str, Any], dict[str, Any]]:
                 nonlocal active_workers
@@ -483,6 +509,10 @@ class LessonOrchestrator:
                         curriculum_facts=curriculum_handoff,
                         beats=timed_beats,
                         target_duration_seconds=target_duration_seconds,
+                        transition_note=spec.transition_note,
+                        recommended_primitives=list(spec.recommended_primitives),
+                        prior_scenes=_build_prior_scenes(spec.scene_number),
+                        total_scenes=total_scenes_planned,
                     )
 
                     with self._scene_badges_lock:
@@ -491,6 +521,10 @@ class LessonOrchestrator:
                     loop_result = runner(scene_goal, worker_sandbox)
                     summary = loop_result.scene_summary
                     worker_trace = dict(loop_result.trace)
+                    worker_final_summary = (
+                        _sanitize_for_orchestrator(loop_result.state.final_summary, max_chars=180)
+                        or ""
+                    )
                 except Exception as exc:  # noqa: BLE001
                     safe_err = _sanitize_for_orchestrator(f"{type(exc).__name__}: {exc}") or "Scene worker failed."
                     failed_summary = SceneArtifactSummary(
@@ -694,6 +728,7 @@ class LessonOrchestrator:
                     "escalated_steps": int(worker_trace.get("escalated_steps", 0)),
                     "frontier_calls_used": int(worker_trace.get("frontier_calls_used", 0)),
                     "beat_sync_metrics": merged_beat_metrics,
+                    "final_summary": worker_final_summary,
                 }
                 return updated_summary, compact_item, trace_entry
 
@@ -711,11 +746,15 @@ class LessonOrchestrator:
                         results_by_scene[scene_num] = future.result()
 
             for scene_num, result_tuple in results_by_scene.items():
-                summary_item, compact_item, _ = result_tuple
+                summary_item, compact_item, trace_item = result_tuple
                 if summary_item.status == "completed" and compact_item["video_path"]:
                     ctx.completed_scene_results[scene_num] = result_tuple
+                    completed_summary = str(trace_item.get("final_summary") or "").strip()
+                    if completed_summary:
+                        ctx.completed_scene_summaries[scene_num] = completed_summary
                 elif scene_num in ctx.completed_scene_results:
                     del ctx.completed_scene_results[scene_num]
+                    ctx.completed_scene_summaries.pop(scene_num, None)
 
             prev_scenes_by_num = {s.scene_number: s for s in ctx.scenes}
             prev_traces_by_num = {

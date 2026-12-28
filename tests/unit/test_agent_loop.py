@@ -1401,3 +1401,79 @@ def test_worker_omits_search_curriculum_only_when_curriculum_facts_provided(tmp_
     assert "recall_episodes" in ungrounded_tool_names
     assert any("search_curriculum" in item for item in res_ungrounded.state.open_work)
 
+
+def test_bootstrap_includes_continuity_fields_and_prompt_enforces_shared_continuity(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix3_continuity", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[{"ok": True, "prism_counts": {"overlap": 0, "total": 0}}],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_02"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c2",
+                        "finish_scene",
+                        {"video_path": "artifacts/scene_02.mp4", "summary": "Consistent Scene 2."},
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix3_continuity",
+        topic="Boyle's Law P1V1 = P2V2",
+        subject="chemistry",
+        grade="10",
+        scene_number=2,
+        scene_title="Pressure-Volume Curve",
+        visual_archetype="axes_plot",
+        shared_continuity=SharedContinuity(
+            canonical_equations=["P_1 V_1 = P_2 V_2"],
+            key_values={"P1": "1 atm", "V1": "4 L", "P2": "2 atm", "V2": "2 L"},
+            axes_range="V in [1, 5], P in [0, 5]",
+            entity_roles={"gas": "BLUE"},
+        ),
+        transition_note="Plot the exact 1 atm/4 L -> 2 atm/2 L compression from Scene 1.",
+        recommended_primitives=["Axes", "Dot"],
+        prior_scenes=["Scene 1 (Gas Compression): Halving volume from 4 L to 2 L doubles pressure."],
+        total_scenes=3,
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=4))
+    assert result.state.phase == "COMPLETED"
+
+    first_messages = scripted.recorded_requests[0]["messages"]
+    system_prompt = first_messages[0]["content"]
+    assert "shared_continuity" in system_prompt
+    assert "style_guide" in system_prompt
+    assert "transition_note" in system_prompt
+    assert "prior_scenes" in system_prompt
+
+    bootstrap = first_messages[1]["content"]
+    assert bootstrap.startswith("[SCENE_TASK]\n\n")
+    payload = json.loads(bootstrap.split("\n\n", 1)[1])
+    assert payload["transition_note"] == goal.transition_note
+    assert payload["recommended_primitives"] == ["Axes", "Dot"]
+    assert payload["prior_scenes"] == goal.prior_scenes
+    assert payload["total_scenes"] == 3
+    assert payload["shared_continuity"]["canonical_equations"] == ["P_1 V_1 = P_2 V_2"]
+
+
