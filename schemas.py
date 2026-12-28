@@ -193,16 +193,72 @@ def eval_safe_math_expr(expr: str, x_val: float, *, var: str = "x") -> float:
     return float(val)
 
 
+AXES_PLOT_SPEC_RULES: str = (
+    "AxesPlotSpec rules:\n"
+    "- Explicit curves use `expr` in variable `x` (`+`, `-`, `*`, `/`, `**`, `pi`, `e`, "
+    "`sin`, `cos`, `tan`, `exp`, `log`, `log10`, `sqrt`, `abs`, e.g. `'0.5*x**2'`). "
+    "Never use `np.` or `math.` prefixes, LaTeX, or `=` inside expressions.\n"
+    "- Parametric curves omit `expr` and set `x_expr`, `y_expr` in variable `t` with "
+    "`t_min < t_max` (never mix `expr` with `x_expr`/`y_expr`/`t_min`/`t_max`).\n"
+    "- Keep `x_range` `[x_min, x_max, step]` and `y_range` `[y_min, y_max, step]` strictly "
+    "increasing (`min < max`, `step > 0`) so curves and points stay in bounds.\n"
+    "- Prefer `points_on_curve` (`curve_index`, `x`) for dots on an explicit `y = f(x)` curve; "
+    "use standalone `points` (`x`, `y`) only for foci, intercepts, or parametric points.\n"
+    "- `shaded_regions` supports `orientation='vertical'` (`curve_index`, optional distinct "
+    "`other_curve_index`, `x_min < x_max`) or `orientation='horizontal'` (`y_min < y_max`, "
+    "no curve_index/x bounds). Draw flat reference lines as constant `curves`, never zero-height bands.\n"
+    "- Keep `equation_box` <= 90 chars and use allowed Manim colors: "
+    "`BLUE`, `YELLOW`, `ORANGE`, `GREEN`, `RED`, `TEAL`, `PURPLE`, `GOLD`, `WHITE`, `GRAY_B`."
+)
+
+
 class PlotCurveSpec(BaseModel):
-    expr: str | None = Field(default=None, max_length=120)
-    x_expr: str | None = Field(default=None, max_length=120)
-    y_expr: str | None = Field(default=None, max_length=120)
-    t_min: float | None = None
-    t_max: float | None = None
-    label: str = Field(default="", max_length=50)
-    color: str = Field(default="YELLOW", max_length=30)
-    x_min: float | None = None
-    x_max: float | None = None
+    expr: str | None = Field(
+        default=None,
+        max_length=120,
+        description=(
+            "Explicit y = f(x) math expression in `x` using only +,-,*,/,**,pi,e,sin,cos,tan,"
+            "exp,log,log10,sqrt,abs (never `np.`/`math.` prefixes or `=`). Leave null for parametric curves."
+        ),
+    )
+    x_expr: str | None = Field(
+        default=None,
+        max_length=120,
+        description=(
+            "Parametric x(t) expression in `t` using safe bare math ops/funcs (no `np.`/`math.`). "
+            "Must be paired with `y_expr`, `t_min`, `t_max`, and `expr=null`."
+        ),
+    )
+    y_expr: str | None = Field(
+        default=None,
+        max_length=120,
+        description=(
+            "Parametric y(t) expression in `t` using safe bare math ops/funcs (no `np.`/`math.`). "
+            "Must be paired with `x_expr`, `t_min`, `t_max`, and `expr=null`."
+        ),
+    )
+    t_min: float | None = Field(
+        default=None,
+        description="Parametric start parameter; required with `x_expr`/`y_expr` and must satisfy `t_min < t_max`.",
+    )
+    t_max: float | None = Field(
+        default=None,
+        description="Parametric end parameter; required with `x_expr`/`y_expr` and must satisfy `t_min < t_max`.",
+    )
+    label: str = Field(default="", max_length=50, description="Short curve legend/label (<= 50 chars).")
+    color: str = Field(
+        default="YELLOW",
+        max_length=30,
+        description="Allowed Manim color: BLUE, YELLOW, ORANGE, GREEN, RED, TEAL, PURPLE, GOLD, WHITE, or GRAY_B.",
+    )
+    x_min: float | None = Field(
+        default=None,
+        description="Optional explicit-curve domain start (`x_min < x_max`); leave null for parametric curves.",
+    )
+    x_max: float | None = Field(
+        default=None,
+        description="Optional explicit-curve domain end (`x_min < x_max`); leave null for parametric curves.",
+    )
 
     @property
     def is_parametric(self) -> bool:
@@ -233,32 +289,73 @@ class PlotCurveSpec(BaseModel):
 
 
 class PlotPointSpec(BaseModel):
-    x: float
-    y: float
-    label: str = Field(default="", max_length=40)
-    color: str = Field(default="ORANGE", max_length=30)
+    x: float = Field(description="Standalone point x-coordinate inside `x_range` (prefer `points_on_curve` for explicit curves).")
+    y: float = Field(description="Standalone point y-coordinate inside `y_range`.")
+    label: str = Field(default="", max_length=40, description="Concise point label (<= 40 chars).")
+    color: str = Field(
+        default="ORANGE",
+        max_length=30,
+        description="Allowed Manim color: BLUE, YELLOW, ORANGE, GREEN, RED, TEAL, PURPLE, GOLD, WHITE, or GRAY_B.",
+    )
 
 
 class PointOnCurve(BaseModel):
     """Curve-bound point whose y-coordinate is computed as y = f(x) from curves[curve_index]."""
 
-    curve_index: int = Field(ge=0, le=2)
-    x: float
-    label: str = Field(default="", max_length=40)
-    color: str = Field(default="ORANGE", max_length=30)
+    curve_index: int = Field(
+        ge=0,
+        le=2,
+        description="0-based index of an explicit `y = f(x)` curve in `curves` (preferred over standalone `points`).",
+    )
+    x: float = Field(description="x-coordinate where y = f(x) is evaluated automatically.")
+    label: str = Field(default="", max_length=40, description="Concise point label (<= 40 chars).")
+    color: str = Field(
+        default="ORANGE",
+        max_length=30,
+        description="Allowed Manim color: BLUE, YELLOW, ORANGE, GREEN, RED, TEAL, PURPLE, GOLD, WHITE, or GRAY_B.",
+    )
 
 
 class ShadedRegionSpec(BaseModel):
-    orientation: Literal["vertical", "horizontal"] | None = None
-    curve_index: int | None = Field(default=None, ge=0, le=2)
-    other_curve_index: int | None = Field(default=None, ge=0, le=2)
-    x_min: float | None = None
-    x_max: float | None = None
-    y_min: float | None = None
-    y_max: float | None = None
-    color: str = Field(default="BLUE", max_length=30)
-    opacity: float = Field(default=0.25, ge=0.05, le=0.35)
-    label: str = Field(default="", max_length=40)
+    orientation: Literal["vertical", "horizontal"] | None = Field(
+        default=None,
+        description="'vertical' (under/between explicit curves over `x_min < x_max`) or 'horizontal' (y-band `y_min < y_max`).",
+    )
+    curve_index: int | None = Field(
+        default=None,
+        ge=0,
+        le=2,
+        description="0-based explicit curve index for vertical bands; must be null for horizontal bands.",
+    )
+    other_curve_index: int | None = Field(
+        default=None,
+        ge=0,
+        le=2,
+        description="Optional distinct explicit curve index for between-curve vertical shading (`!= curve_index`).",
+    )
+    x_min: float | None = Field(
+        default=None,
+        description="Vertical band left bound (`x_min < x_max`); must be null for horizontal bands.",
+    )
+    x_max: float | None = Field(
+        default=None,
+        description="Vertical band right bound (`x_min < x_max`); must be null for horizontal bands.",
+    )
+    y_min: float | None = Field(
+        default=None,
+        description="Horizontal band lower bound (`y_min < y_max`, non-zero height); must be null for vertical bands.",
+    )
+    y_max: float | None = Field(
+        default=None,
+        description="Horizontal band upper bound (`y_min < y_max`, non-zero height); must be null for vertical bands.",
+    )
+    color: str = Field(
+        default="BLUE",
+        max_length=30,
+        description="Allowed Manim color: BLUE, YELLOW, ORANGE, GREEN, RED, TEAL, PURPLE, GOLD, WHITE, or GRAY_B.",
+    )
+    opacity: float = Field(default=0.25, ge=0.05, le=0.35, description="Shading opacity in [0.05, 0.35].")
+    label: str = Field(default="", max_length=40, description="Optional short region label (<= 40 chars).")
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> "ShadedRegionSpec":
@@ -288,19 +385,51 @@ class ShadedRegionSpec(BaseModel):
 
 
 class AxesPlotSpec(BaseModel):
-    title: str = Field(min_length=2, max_length=90)
-    x_range: list[float] = Field(min_length=3, max_length=3)
-    y_range: list[float] = Field(min_length=3, max_length=3)
-    x_label: str = Field(default="x", min_length=1, max_length=24)
-    y_label: str = Field(default="y", min_length=1, max_length=24)
-    x_ticks: list[float] = Field(default_factory=list, max_length=8)
-    y_ticks: list[float] = Field(default_factory=list, max_length=8)
-    curves: list[PlotCurveSpec] = Field(min_length=1, max_length=3)
-    points: list[PlotPointSpec] = Field(default_factory=list, max_length=4)
-    points_on_curve: list[PointOnCurve] = Field(default_factory=list, max_length=4)
-    shaded_regions: list[ShadedRegionSpec] = Field(default_factory=list, max_length=6)
-    equation_box: str = Field(default="", max_length=90)
-    captions: list[str] = Field(min_length=1, max_length=6)
+    title: str = Field(min_length=2, max_length=90, description="Concise top-zone scene title (<= 90 chars).")
+    x_range: list[float] = Field(
+        min_length=3,
+        max_length=3,
+        description="[x_min, x_max, step] with strictly x_min < x_max and step > 0.",
+    )
+    y_range: list[float] = Field(
+        min_length=3,
+        max_length=3,
+        description="[y_min, y_max, step] with strictly y_min < y_max and step > 0.",
+    )
+    x_label: str = Field(default="x", min_length=1, max_length=24, description="Short x-axis label (<= 24 chars).")
+    y_label: str = Field(default="y", min_length=1, max_length=24, description="Short y-axis label (<= 24 chars).")
+    x_ticks: list[float] = Field(default_factory=list, max_length=8, description="Clean numeric x-axis ticks (<= 8).")
+    y_ticks: list[float] = Field(default_factory=list, max_length=8, description="Clean numeric y-axis ticks (<= 8).")
+    curves: list[PlotCurveSpec] = Field(
+        min_length=1,
+        max_length=3,
+        description="1 to 3 curves; each uses either explicit `expr` in `x` or parametric `x_expr`/`y_expr`/`t_min`/`t_max` in `t`, never both.",
+    )
+    points: list[PlotPointSpec] = Field(
+        default_factory=list,
+        max_length=4,
+        description="Standalone (x, y) points (use only for foci, intercepts, or parametric points; prefer `points_on_curve` for explicit curves).",
+    )
+    points_on_curve: list[PointOnCurve] = Field(
+        default_factory=list,
+        max_length=4,
+        description="Preferred for points on an explicit y = f(x) curve; y is computed automatically from curves[curve_index].",
+    )
+    shaded_regions: list[ShadedRegionSpec] = Field(
+        default_factory=list,
+        max_length=6,
+        description="Up to 6 vertical (curve_index, optional distinct other_curve_index, x_min < x_max) or horizontal (y_min < y_max) bands.",
+    )
+    equation_box: str = Field(
+        default="",
+        max_length=90,
+        description="Optional concise LaTeX or Unicode equation summary box (<= 90 chars).",
+    )
+    captions: list[str] = Field(
+        min_length=1,
+        max_length=6,
+        description="1 to 6 short student-friendly bottom captions (match `beats` captions when beats are supplied).",
+    )
 
     @model_validator(mode="after")
     def _validate_axes_spec(self) -> "AxesPlotSpec":

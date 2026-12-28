@@ -389,6 +389,12 @@ class ToolRegistry:
             )
             return self._project_observation(call, obs)
 
+        def _validation_summary(exc: ValidationError) -> str:
+            base = _format_validation_error(call.name, exc)
+            hint_fn = getattr(tool.args_model, "validation_error_hint", None)
+            hint = hint_fn(exc, parsed) if callable(hint_fn) else ""
+            return f"{base} {hint}".strip() if hint else base
+
         try:
             validated_args = tool.args_model.model_validate(parsed)
         except ValidationError as exc:
@@ -397,7 +403,7 @@ class ToolRegistry:
                 tool_name=call.name,
                 ok=False,
                 error_code="validation_error",
-                summary=_format_validation_error(call.name, exc),
+                summary=_validation_summary(exc),
             )
             return self._project_observation(call, obs)
 
@@ -417,7 +423,7 @@ class ToolRegistry:
                 tool_name=call.name,
                 ok=False,
                 error_code="validation_error",
-                summary=_format_validation_error(call.name, exc),
+                summary=_validation_summary(exc),
             )
         except Exception as exc:  # noqa: BLE001
             obs = ToolObservation(

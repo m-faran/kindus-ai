@@ -679,3 +679,72 @@ def test_render_scene_guarded_rejects_bad_ast_without_spawning_manim(
     assert any("MathTex" in err for err in obs.payload["errors"])
 
 
+def test_compile_axes_plot_exports_schema_descriptions_and_math_rules(tmp_path: Path) -> None:
+    from schemas import AXES_PLOT_SPEC_RULES
+
+    sandbox = RunSandbox("run_axes_schema_docs", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+    compile_tool = next(
+        t for t in registry.openai_tools() if t["function"]["name"] == "compile_axes_plot"
+    )
+    fn = compile_tool["function"]
+    assert AXES_PLOT_SPEC_RULES in fn["description"]
+    assert "np." in fn["description"]
+    assert "points_on_curve" in fn["description"]
+
+    defs = fn["parameters"].get("$defs", {})
+    for model_name, required_fields in (
+        ("AxesPlotSpec", ("x_range", "y_range", "curves", "points_on_curve", "shaded_regions", "equation_box")),
+        ("PlotCurveSpec", ("expr", "x_expr", "y_expr", "t_min", "t_max", "color")),
+        ("PlotPointSpec", ("x", "y", "color")),
+        ("PointOnCurve", ("curve_index", "x")),
+        ("ShadedRegionSpec", ("orientation", "curve_index", "other_curve_index", "x_min", "y_min")),
+    ):
+        assert model_name in defs
+        props = defs[model_name]["properties"]
+        for field_name in required_fields:
+            desc = props[field_name].get("description", "")
+            assert isinstance(desc, str) and desc.strip(), f"{model_name}.{field_name} missing description"
+
+
+def test_compile_axes_plot_validation_errors_include_actionable_hints(tmp_path: Path) -> None:
+    sandbox = RunSandbox("run_axes_hints", base_dir=tmp_path)
+    registry = build_default_tool_registry(sandbox)
+
+    np_args = _quadratic_axes_args(output_name="bad_np.py")
+    np_args["spec"]["curves"] = [{"expr": "np.exp(-x)", "label": "decay", "color": "YELLOW"}]
+    obs_np = _call(registry, "compile_axes_plot", np_args, call_id="c_hint_np")
+    assert obs_np.ok is False
+    assert obs_np.error_code == "validation_error"
+    assert "Hint:" in obs_np.summary
+    assert "np." in obs_np.summary and "math." in obs_np.summary
+
+    mixed_args = _quadratic_axes_args(output_name="bad_mix.py")
+    mixed_args["spec"]["curves"] = [
+        {
+            "expr": "x**2",
+            "x_expr": "cos(t)",
+            "y_expr": "sin(t)",
+            "t_min": 0.0,
+            "t_max": 6.28,
+            "color": "BLUE",
+        }
+    ]
+    obs_mix = _call(registry, "compile_axes_plot", mixed_args, call_id="c_hint_mix")
+    assert obs_mix.ok is False
+    assert obs_mix.error_code == "validation_error"
+    assert "Hint:" in obs_mix.summary
+    assert "parametric" in obs_mix.summary.lower()
+
+    bounds_args = _quadratic_axes_args(output_name="bad_bounds.py")
+    bounds_args["spec"]["curves"] = [
+        {"expr": "x**2", "x_min": 4.0, "x_max": 1.0, "color": "YELLOW"}
+    ]
+    obs_bounds = _call(registry, "compile_axes_plot", bounds_args, call_id="c_hint_bounds")
+    assert obs_bounds.ok is False
+    assert obs_bounds.error_code == "validation_error"
+    assert "Hint:" in obs_bounds.summary
+    assert "x_min < x_max" in obs_bounds.summary
+
+
+

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import layout_guard
 import manim_layout
@@ -20,7 +20,7 @@ import scene_compiler
 import validator
 from kindus_agent.tools.registry import RunSandbox, SandboxPathError, ToolRegistry
 from kindus_agent.types import ArtifactRef, ToolObservation
-from schemas import AxesPlotSpec, StyleGuide, VisualArchetype
+from schemas import AXES_PLOT_SPEC_RULES, AxesPlotSpec, StyleGuide, VisualArchetype
 from templates.layout_skeletons import format_skeleton_context, get_skeleton
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -112,6 +112,65 @@ class CompileAxesPlotArgs(BaseModel):
             normalized["spec"] = spec_copy
             obj = normalized
         return super().model_validate(obj, *args, **kwargs)
+
+    @classmethod
+    def validation_error_hint(
+        cls,
+        exc: ValidationError,
+        raw: dict[str, Any] | None = None,
+    ) -> str:
+        messages = " ".join(str(err.get("msg", "")) for err in exc.errors())
+        raw_exprs: list[str] = []
+        if isinstance(raw, dict) and isinstance(raw.get("spec"), dict):
+            curves = raw["spec"].get("curves")
+            if isinstance(curves, list):
+                for curve in curves:
+                    if isinstance(curve, dict):
+                        for key in ("expr", "x_expr", "y_expr"):
+                            val = curve.get(key)
+                            if isinstance(val, str):
+                                raw_exprs.append(val)
+
+        hints: list[str] = []
+        if any(re.search(r"\b(?:np|numpy|math)\s*\.", expr) for expr in raw_exprs) or (
+            "Disallowed construct Attribute" in messages
+        ):
+            hints.append(
+                "Use bare safe math names like `exp(x)`, `sin(x)`, `sqrt(x)` without `np.` or `math.` prefixes."
+            )
+        if any("=" in expr for expr in raw_exprs):
+            hints.append(
+                "Write only the right-hand side expression in `x` (e.g. `'2*x + 1'`), never `'y = ...'`."
+            )
+        if "not both" in messages or "Parametric curves" in messages:
+            hints.append(
+                "Use either explicit `expr` in `x` (with `x_expr`/`y_expr`/`t_min`/`t_max` null) "
+                "or parametric `x_expr`/`y_expr` in `t` with `t_min < t_max` (with `expr`/`x_min`/`x_max` null)."
+            )
+        if any(
+            token in messages
+            for token in (
+                "strictly less than",
+                "x_range must be",
+                "y_range must be",
+                "does not overlap",
+            )
+        ):
+            hints.append(
+                "Ensure all bounds are strictly increasing (`x_min < x_max`, `y_min < y_max`, `t_min < t_max`, `step > 0`)."
+            )
+        if "shaded_regions" in messages or "shaded region" in messages.lower():
+            hints.append(
+                "Vertical shaded regions need `curve_index` (and distinct `other_curve_index` if set) with `x_min < x_max`; "
+                "horizontal bands need `orientation='horizontal'` with `y_min < y_max` only."
+            )
+        if "fewer than 2 in-bounds points" in messages:
+            hints.append(
+                "Adjust `x_range`/`y_range` or the curve expression so at least 2 points lie inside the plotted axes window."
+            )
+        if not hints:
+            return ""
+        return "Hint: " + " ".join(hints[:2])
 
 
 class ValidateSceneCodeArgs(BaseModel):
@@ -677,7 +736,10 @@ def register_manim_tools(
     )
     registry.register(
         name="compile_axes_plot",
-        description="Compile a structured AxesPlotSpec into overlap-free Manim Python code inside the sandbox.",
+        description=(
+            "Compile a structured AxesPlotSpec into overlap-free Manim Python code inside the sandbox.\n"
+            f"{AXES_PLOT_SPEC_RULES}"
+        ),
         args_model=CompileAxesPlotArgs,
         handler=_handle_compile_axes_plot,
     )
