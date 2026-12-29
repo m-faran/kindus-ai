@@ -263,3 +263,125 @@ class GeneratedScene(Scene):
 """
     assert not validate_manim_code(raw_mathtex).valid
     assert not validate_manim_code(raw_template).valid
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_substrings"),
+    [
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("Negative logarithm base 10 of hydronium concentration")\n',
+            ("use make_equation_box or Text for prose/units",),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("Ohm\'s Law: V = I R")\n',
+            ("use make_equation_box or Text for prose/units",),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("v = 2 m/s, d = 24 m")\n',
+            ("use make_equation_box or Text for prose/units",),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("f(x) = x^2 \\\\\\\\quad \\\\\\\\implies f\'(1) = 2")\n',
+            ("quad",),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_equation_box\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_equation_box("f(x) = x^2 \\\\\\\\quad \\\\\\\\implies f\'(1) = 2")\n',
+            ("quad",),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("\\frac{1}{2}")\n',
+            ('Use r"..." raw strings',),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("\\times")\n',
+            ('Use r"..." raw strings',),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math("\\beta + \\right)")\n',
+            ('Use r"..." raw strings',),
+        ),
+        (
+            'from manim import *\nfrom manim_layout import make_math\nclass GeneratedScene(Scene):\n    def construct(self):\n        make_math(r"\\Δv / \\Δt")\n',
+            ("Δ",),
+        ),
+        (
+            'from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        Text(r"\\Δv / \\Δt")\n',
+            ("Δ",),
+        ),
+        (
+            'from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        Text("v_0=2")\n',
+            ("make_math", "make_equation_box"),
+        ),
+        (
+            'from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        Text("K_w = 10^-14")\n',
+            ("make_math", "make_equation_box"),
+        ),
+        (
+            'from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        Text(r"\\frac{a}{b}")\n',
+            ("make_math", "make_equation_box"),
+        ),
+    ],
+)
+def test_shift_left_latex_and_text_string_bugs_rejected(
+    code: str, expected_substrings: tuple[str, ...]
+) -> None:
+    res = validate_manim_code(code)
+    assert not res.valid, f"Expected failure for:\n{code}"
+    joined = "\n".join(res.errors)
+    for substr in expected_substrings:
+        assert substr in joined, f"Expected {substr!r} in errors:\n{joined}"
+
+
+def test_shift_left_latex_checks_allow_clean_prose_units_and_valid_latex() -> None:
+    code = '''from manim import *
+from manim_layout import make_equation_box, make_math
+
+class GeneratedScene(Scene):
+    def construct(self):
+        t1 = Text("Circuit A: 3 A")
+        t2 = Text("Step 1: Rise +2")
+        t3 = Text("y = 2x + 1")
+        t4 = Text("Col A\\tCol B")
+        t5 = Text("scene_01 my_var_name")
+        eq1 = make_equation_box("Ohm's Law: V = I R")
+        eq2 = make_equation_box("v = 2 m/s, d = 24 m")
+        eq3 = make_equation_box("Col A\\tCol B")
+        m1 = make_math(r"a \\\\ b")
+        m2 = make_math("\\\\frac{1}{2}")
+        self.add(t1, t2, t3, t4, t5, eq1, eq2, eq3, m1, m2)
+'''
+    res = validate_manim_code(code)
+    assert res.valid, res.errors
+
+
+def test_shift_left_text_check_survives_manim_layout_star_import() -> None:
+    code = '''from manim import *
+from manim_layout import *
+
+class GeneratedScene(Scene):
+    def construct(self):
+        lbl = Text("v_0=2")
+        self.add(lbl)
+'''
+    res = validate_manim_code(code)
+    assert not res.valid
+    assert any("v_0" in err or "subscript" in err.lower() for err in res.errors)
+
+
+def test_detect_latex_string_issues_shared_pure_function() -> None:
+    from manim_layout import detect_latex_string_issues
+
+    assert detect_latex_string_issues("Ohm's Law: V = I R", mode="math")
+    assert not detect_latex_string_issues("Ohm's Law: V = I R", mode="equation_box")
+    assert not detect_latex_string_issues("Circuit A: 3 A", mode="text")
+    assert not detect_latex_string_issues("Col A\tCol B", mode="text")
+    assert not detect_latex_string_issues("Col A\tCol B", mode="equation_box")
+    assert detect_latex_string_issues("\times", mode="math")
+    assert detect_latex_string_issues("\frac{1}{2}", mode="equation_box")
+    assert detect_latex_string_issues("v_0=2", mode="text")
+    assert detect_latex_string_issues("K_w = 10^-14", mode="text")
+    assert detect_latex_string_issues(r"\frac{a}{b}", mode="text")
+    assert detect_latex_string_issues(r"\Δv / \Δt", mode="math")
+    assert detect_latex_string_issues(r"\Δv / \Δt", mode="text")
+    assert not detect_latex_string_issues(r"a \\ b", mode="math")
+    assert not detect_latex_string_issues(r"f(x) = \frac{1}{2}x^2", mode="math")

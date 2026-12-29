@@ -1574,3 +1574,410 @@ def test_bootstrap_includes_continuity_fields_and_prompt_enforces_shared_continu
     assert payload["shared_continuity"]["canonical_equations"] == ["P_1 V_1 = P_2 V_2"]
 
 
+def test_inline_vqa_failure_emits_reflexion_escalates_and_blocks_finish_until_pass(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("vqa_inline_loop", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+
+    outcomes = [
+        {
+            "ok": True,
+            "prism_counts": {"overlap": 0, "total": 0},
+            "vqa": {
+                "passed": False,
+                "issues": ["Formula overlaps card"],
+                "suggested_fix": "Shift box down",
+                "contact_sheet_path": None,
+            },
+        },
+        {
+            "ok": True,
+            "prism_counts": {"overlap": 0, "total": 0},
+            "vqa": {
+                "passed": True,
+                "issues": [],
+                "suggested_fix": "",
+                "contact_sheet_path": None,
+            },
+        },
+    ]
+
+    def _stub_render_vqa(args: RenderSceneGuardedArgs, sb: RunSandbox) -> ToolObservation:
+        outcome = outcomes.pop(0)
+        mp4_ref = sb.write_artifact(
+            "video_mp4",
+            f"{args.scene_label}.mp4",
+            b"\x00\x00\x00\x18ftypmp42stub",
+            summary=f"Stub MP4 for {args.scene_label}",
+        )
+        payload: dict[str, Any] = {
+            "exit_code": 0,
+            "scene_label": args.scene_label,
+            "video_path": mp4_ref.path,
+            "duration_seconds": 6.0,
+            "prism_counts": outcome["prism_counts"],
+            "violations": [],
+            "violation_count": 0,
+            "hold_intervals": [[1.0, 3.0]],
+        }
+        if "vqa" in outcome:
+            payload["vqa"] = outcome["vqa"]
+        return ToolObservation(
+            call_id="",
+            tool_name="render_scene_guarded",
+            ok=True,
+            summary="Rendered cleanly.",
+            payload=payload,
+            artifacts=[mp4_ref],
+        )
+
+    registry.register(
+        name="render_scene_guarded",
+        description="Render Manim scene under layout_guard.",
+        args_model=RenderSceneGuardedArgs,
+        handler=_stub_render_vqa,
+    )
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "v1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "v2",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Premature finish while VQA failed.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "v3",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "v4",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Finalized after VQA passed.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="vqa_inline_loop",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.scene_summary.vqa_passed is True
+    assert result.scene_summary.vqa_issues == []
+    assert any(
+        r.failure_kind == "vqa_visual" and "Formula overlaps card" in r.root_cause
+        for r in result.state.active_reflexions
+    )
+    assert [req["model"] for req in scripted.recorded_requests] == [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    ]
+    turn2_messages = scripted.recorded_requests[1]["messages"]
+    assert any(
+        m["role"] == "user"
+        and isinstance(m["content"], str)
+        and "[REFLEXION]" in m["content"]
+        and "vqa_visual" in m["content"]
+        and "Shift box down" in m["content"]
+        for m in turn2_messages
+    )
+
+
+def test_finish_scene_blocked_when_enable_vqa_and_latest_vqa_is_none(tmp_path: Path) -> None:
+    sandbox = RunSandbox("vqa_none_block", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+
+    outcomes: list[dict[str, Any]] = [
+        {"prism_counts": {"overlap": 0, "total": 0}},
+        {
+            "prism_counts": {"overlap": 0, "total": 0},
+            "vqa": {"passed": True, "issues": [], "suggested_fix": ""},
+        },
+    ]
+
+    def _stub_render(args: RenderSceneGuardedArgs, sb: RunSandbox) -> ToolObservation:
+        outcome = outcomes.pop(0)
+        mp4_ref = sb.write_artifact(
+            "video_mp4",
+            f"{args.scene_label}.mp4",
+            b"\x00\x00\x00\x18ftypmp42stub",
+            summary="Stub MP4",
+        )
+        payload: dict[str, Any] = {
+            "exit_code": 0,
+            "scene_label": args.scene_label,
+            "video_path": mp4_ref.path,
+            "duration_seconds": 6.0,
+            "prism_counts": outcome["prism_counts"],
+            "violations": [],
+            "violation_count": 0,
+            "hold_intervals": [[1.0, 2.0]],
+        }
+        if "vqa" in outcome:
+            payload["vqa"] = outcome["vqa"]
+        return ToolObservation(
+            call_id="",
+            tool_name="render_scene_guarded",
+            ok=True,
+            summary="Rendered cleanly.",
+            payload=payload,
+            artifacts=[mp4_ref],
+        )
+
+    registry.register(
+        name="render_scene_guarded",
+        description="Render scene.",
+        args_model=RenderSceneGuardedArgs,
+        handler=_stub_render,
+    )
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n2",
+                        "finish_scene",
+                        {"video_path": "artifacts/scene_01.mp4", "summary": "Early finish"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n3",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "n4",
+                        "finish_scene",
+                        {"video_path": "artifacts/scene_01.mp4", "summary": "Verified finish"},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="vqa_none_block",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=6))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.state.step_count == 4
+    assert result.scene_summary.vqa_passed is True
+    assert any(r.failure_kind == "vqa_visual" for r in result.state.active_reflexions)
+
+
+def test_scene_worker_system_prompt_contains_math_unicode_raw_string_and_helper_signatures() -> None:
+    assert 'r"..."' in SCENE_WORKER_SYSTEM_PROMPT
+    assert "make_math" in SCENE_WORKER_SYSTEM_PROMPT
+    assert "pure math" in SCENE_WORKER_SYSTEM_PROMPT.lower()
+    assert "underscore" in SCENE_WORKER_SYSTEM_PROMPT.lower()
+    assert "unicode" in SCENE_WORKER_SYSTEM_PROMPT.lower()
+    for sig_prefix in ("make_title(", "make_card(", "make_math(", "make_equation_box("):
+        assert sig_prefix in SCENE_WORKER_SYSTEM_PROMPT
+
+
+def test_frontier_timeout_fallback_to_cheap_model_counts_toward_frontier_cap(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from openai import APITimeoutError
+
+    sandbox = RunSandbox("frontier_timeout_cap", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Overlap 1"],
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Overlap 2"],
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Overlap 3"],
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 0, "total": 0},
+                "violations": [],
+            },
+        ],
+    )
+
+    turns = [
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "t1",
+                    "render_scene_guarded",
+                    {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                )
+            ]
+        ),
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "t2",
+                    "render_scene_guarded",
+                    {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                )
+            ]
+        ),
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "t3",
+                    "render_scene_guarded",
+                    {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                )
+            ]
+        ),
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "t4",
+                    "render_scene_guarded",
+                    {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                )
+            ]
+        ),
+        _fake_completion(
+            tool_calls=[
+                _tool_call(
+                    "t5",
+                    "finish_scene",
+                    {
+                        "video_path": "artifacts/scene_01.mp4",
+                        "summary": "Recovered on cheap model without thrashing frontier timeouts.",
+                    },
+                )
+            ]
+        ),
+    ]
+    attempted_models: list[str] = []
+
+    class _FrontierTimeoutClient:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs: Any) -> Any:
+            model = kwargs["model"]
+            attempted_models.append(model)
+            if model in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+                req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+                raise APITimeoutError(request=req)
+            return turns.pop(0)
+
+    llm = AgentLLMClient(
+        _make_llm_config(),
+        client=_FrontierTimeoutClient(),
+        cooldown_seconds=0.0,
+    )
+    loop = AgentLoop(
+        llm_client=llm,
+        registry=registry,
+        persist_episode=False,
+        max_frontier_calls_per_scene=2,
+    )
+    goal = AgentGoal(
+        run_id="frontier_timeout_cap",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.trace["frontier_calls_used"] == 0
+    assert result.trace["frontier_fallback_attempts"] == 2
+    assert attempted_models == [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+
+
+
+

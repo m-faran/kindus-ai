@@ -18,6 +18,7 @@ import renderer
 import repair_context
 import scene_compiler
 import validator
+from kindus_agent.tools.media_tools import _to_hold_tuples, run_keyframe_vqa
 from kindus_agent.tools.registry import RunSandbox, SandboxPathError, ToolRegistry
 from kindus_agent.types import ArtifactRef, ToolObservation
 from schemas import AXES_PLOT_SPEC_RULES, AxesPlotSpec, StyleGuide, VisualArchetype
@@ -484,6 +485,10 @@ def _handle_validate_scene_code(
 def _handle_render_scene_guarded(
     args: RenderSceneGuardedArgs,
     sandbox: RunSandbox,
+    *,
+    enable_vqa: bool = False,
+    vqa_client: Any | None = None,
+    vqa_topic: str | None = None,
 ) -> ToolObservation:
     scene_label = _validate_scene_label(args.scene_label)
     source, err_obs = _load_scene_source(args.code, args.artifact_path, sandbox)
@@ -687,32 +692,70 @@ def _handle_render_scene_guarded(
     except Exception:  # noqa: BLE001
         duration_seconds = None
 
-    summary = (
-        f"Rendered '{scene_label}' cleanly ({prism_counts['total']} PRISM violations)."
-        if not violations
-        else (
+    payload: dict[str, Any] = {
+        "exit_code": 0,
+        "scene_label": scene_label,
+        "video_path": video_ref.path,
+        "log_path": log_ref.path,
+        "duration_seconds": duration_seconds,
+        "checkpoints": int(report.get("checkpoints", 0)),
+        "prism_counts": prism_counts,
+        "violations": violations[:10],
+        "violation_count": len(violations),
+        "hold_intervals": hold_intervals,
+        "beat_timings": beat_timings,
+    }
+
+    if enable_vqa and prism_counts["total"] == 0:
+        sheet_path = sandbox.resolve_artifact_path(f"{scene_label}_vqa_sheet.png")
+        hold_tuples = _to_hold_tuples(hold_intervals) if hold_intervals else None
+        vqa_payload, vqa_artifacts, _vqa_summary = run_keyframe_vqa(
+            final_mp4,
+            sandbox,
+            topic=(vqa_topic or scene_label),
+            vqa_client=vqa_client,
+            contact_sheet_path=sheet_path,
+            single_scene=True,
+            hold_intervals=hold_tuples,
+        )
+        artifacts.extend(vqa_artifacts)
+        payload["vqa"] = vqa_payload
+        if vqa_payload.get("passed") is True:
+            summary = f"Rendered '{scene_label}' cleanly (0 PRISM violations; Visual QA passed)."
+        elif vqa_payload.get("passed") is False:
+            first_issue = (
+                vqa_payload["issues"][0]
+                if vqa_payload.get("issues")
+                else "layout defect detected"
+            )
+            summary = (
+                f"Rendered '{scene_label}' cleanly (0 PRISM violations), "
+                f"but Visual QA failed: {first_issue}"
+            )
+        else:
+            reason = (
+                vqa_payload.get("error")
+                or vqa_payload.get("skipped_reason")
+                or "unavailable"
+            )
+            summary = (
+                f"Rendered '{scene_label}' cleanly "
+                f"(0 PRISM violations; Visual QA skipped: {reason})."
+            )
+    elif not violations:
+        summary = f"Rendered '{scene_label}' cleanly ({prism_counts['total']} PRISM violations)."
+    else:
+        summary = (
             f"Rendered '{scene_label}' with {len(violations)} layout violation(s) "
             f"(PRISM total={prism_counts['total']})."
         )
-    )
+
     return ToolObservation(
         call_id="",
         tool_name="render_scene_guarded",
         ok=True,
         summary=summary,
-        payload={
-            "exit_code": 0,
-            "scene_label": scene_label,
-            "video_path": video_ref.path,
-            "log_path": log_ref.path,
-            "duration_seconds": duration_seconds,
-            "checkpoints": int(report.get("checkpoints", 0)),
-            "prism_counts": prism_counts,
-            "violations": violations[:10],
-            "violation_count": len(violations),
-            "hold_intervals": hold_intervals,
-            "beat_timings": beat_timings,
-        },
+        payload=payload,
         artifacts=artifacts,
     )
 
@@ -721,6 +764,9 @@ def register_manim_tools(
     registry: ToolRegistry,
     *,
     include_validate_tool: bool = True,
+    enable_vqa: bool = False,
+    vqa_client: Any | None = None,
+    vqa_topic: str | None = None,
 ) -> None:
     registry.register(
         name="get_layout_skeleton",
@@ -750,6 +796,19 @@ def register_manim_tools(
             args_model=ValidateSceneCodeArgs,
             handler=_handle_validate_scene_code,
         )
+
+    def _render_handler(
+        args: RenderSceneGuardedArgs,
+        sandbox: RunSandbox,
+    ) -> ToolObservation:
+        return _handle_render_scene_guarded(
+            args,
+            sandbox,
+            enable_vqa=enable_vqa,
+            vqa_client=vqa_client,
+            vqa_topic=vqa_topic,
+        )
+
     registry.register(
         name="render_scene_guarded",
         description=(
@@ -757,7 +816,7 @@ def register_manim_tools(
             "returning PRISM counts and the MP4 artifact."
         ),
         args_model=RenderSceneGuardedArgs,
-        handler=_handle_render_scene_guarded,
+        handler=_render_handler,
     )
 
 

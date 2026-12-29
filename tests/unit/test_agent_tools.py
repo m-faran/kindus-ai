@@ -747,4 +747,191 @@ def test_compile_axes_plot_validation_errors_include_actionable_hints(tmp_path: 
     assert "x_min < x_max" in obs_bounds.summary
 
 
+def _mock_guarded_render_env(
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox: RunSandbox,
+    *,
+    prism_counts: dict[str, int] | None = None,
+    violations: list[str] | None = None,
+) -> None:
+    import renderer
+
+    counts = dict(prism_counts or {"overlap": 0})
+    v_list = list(violations or [])
+
+    def _fake_run(cmd: list[str], **_kwargs):
+        runner_path = Path(cmd[-2])
+        mp4_path = (
+            sandbox.media_dir
+            / "videos"
+            / runner_path.stem
+            / "480p15"
+            / "GuardedGeneratedScene.mp4"
+        )
+        mp4_path.parent.mkdir(parents=True, exist_ok=True)
+        mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+
+        scene_label = runner_path.stem.removeprefix("_").removesuffix("_runner")
+        report_path = sandbox.artifacts_dir / f"{scene_label}_layout_report.json"
+        report_path.write_text(
+            json.dumps(
+                {
+                    "checkpoints": 2,
+                    "violations": v_list,
+                    "prism_counts": counts,
+                    "hold_intervals": [[1.0, 2.5], [3.0, 4.5]],
+                    "beat_timings": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(renderer, "probe_mp4", lambda _p: {"duration": 5.0})
+
+
+def test_render_scene_guarded_auto_runs_vqa_on_zero_prism_and_handles_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = RunSandbox("run_auto_vqa", base_dir=tmp_path)
+    _mock_guarded_render_env(monkeypatch, sandbox, prism_counts={"overlap": 0}, violations=[])
+
+    responses = [
+        {"passed": True, "issues": [], "suggested_fix": ""},
+        {
+            "passed": False,
+            "issues": ["Formula overlaps card"],
+            "suggested_fix": "Shift box down by 0.5 units",
+        },
+    ]
+
+    class _FakeCompletions:
+        def create(self, **_kwargs):
+            payload = responses.pop(0)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=json.dumps(payload))
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+
+    def _fake_extract(_mp4: Path, out_png: Path, **_kwargs) -> Path:
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\nfake-sheet")
+        return out_png
+
+    monkeypatch.setattr(visual_qa, "_get_video_duration", lambda _p: 5.0)
+    monkeypatch.setattr(visual_qa, "_pick_steady_timestamps", lambda *_a, **_kw: [1.0, 2.0, 3.0, 4.0])
+    monkeypatch.setattr(visual_qa, "extract_contact_sheet", _fake_extract)
+
+    registry = ToolRegistry(sandbox)
+    register_manim_tools(registry, enable_vqa=True, vqa_client=fake_client)
+
+    clean_source = (
+        "from manim import *\n\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        self.wait(1.0)\n"
+    )
+    obs_pass = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": clean_source, "scene_label": "scene_01"},
+        call_id="c_auto_vqa_pass",
+    )
+    assert obs_pass.ok is True
+    assert "vqa" in obs_pass.payload
+    assert obs_pass.payload["vqa"]["passed"] is True
+    assert obs_pass.payload["vqa"]["issues"] == []
+    assert obs_pass.payload["vqa"]["suggested_fix"] == ""
+    assert obs_pass.payload["vqa"]["contact_sheet_path"] == "artifacts/scene_01_vqa_sheet.png"
+    assert any(a.kind == "contact_sheet_png" for a in obs_pass.artifacts)
+
+    obs_fail = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": clean_source, "scene_label": "scene_02"},
+        call_id="c_auto_vqa_fail",
+    )
+    assert obs_fail.ok is True
+    assert obs_fail.payload["vqa"]["passed"] is False
+    assert obs_fail.payload["vqa"]["issues"] == ["Formula overlaps card"]
+    assert obs_fail.payload["vqa"]["suggested_fix"] == "Shift box down by 0.5 units"
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("transient vision API outage")
+
+    monkeypatch.setattr(visual_qa, "inspect_video_keyframes", _boom)
+    obs_err = _call(
+        registry,
+        "render_scene_guarded",
+        {"code": clean_source, "scene_label": "scene_03"},
+        call_id="c_auto_vqa_err",
+    )
+    assert obs_err.ok is True
+    assert obs_err.payload["vqa"]["passed"] is None
+    assert "transient vision API outage" in obs_err.payload["vqa"]["error"]
+    assert obs_err.payload["vqa"]["issues"] == []
+    assert obs_err.payload["vqa"]["suggested_fix"] == ""
+
+
+def test_render_scene_guarded_skips_vqa_when_prism_nonzero_or_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vqa_calls = 0
+
+    def _forbid_vqa(*_args, **_kwargs):
+        nonlocal vqa_calls
+        vqa_calls += 1
+        raise AssertionError("VQA should not be invoked")
+
+    monkeypatch.setattr(visual_qa, "inspect_video_keyframes", _forbid_vqa)
+
+    clean_source = (
+        "from manim import *\n\n"
+        "class GeneratedScene(Scene):\n"
+        "    def construct(self):\n"
+        "        self.wait(1.0)\n"
+    )
+
+    sandbox_prism = RunSandbox("run_vqa_prism_skip", base_dir=tmp_path)
+    _mock_guarded_render_env(
+        monkeypatch,
+        sandbox_prism,
+        prism_counts={"overlap": 2},
+        violations=["Overlap between labels"],
+    )
+    reg_vqa = ToolRegistry(sandbox_prism)
+    register_manim_tools(reg_vqa, enable_vqa=True, vqa_client=object())
+    obs_prism = _call(
+        reg_vqa,
+        "render_scene_guarded",
+        {"code": clean_source, "scene_label": "scene_01"},
+        call_id="c_skip_prism",
+    )
+    assert obs_prism.ok is True
+    assert "vqa" not in obs_prism.payload
+    assert vqa_calls == 0
+
+    sandbox_off = RunSandbox("run_vqa_disabled", base_dir=tmp_path)
+    _mock_guarded_render_env(monkeypatch, sandbox_off, prism_counts={"overlap": 0}, violations=[])
+    reg_default = ToolRegistry(sandbox_off)
+    register_manim_tools(reg_default)
+    obs_off = _call(
+        reg_default,
+        "render_scene_guarded",
+        {"code": clean_source, "scene_label": "scene_01"},
+        call_id="c_skip_off",
+    )
+    assert obs_off.ok is True
+    assert "vqa" not in obs_off.payload
+    assert vqa_calls == 0
+
+
+
 

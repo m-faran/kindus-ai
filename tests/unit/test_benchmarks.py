@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1274,5 +1275,362 @@ def test_visual_qa_late_hold_windows_and_expected_scenes(tmp_path: Path) -> None
     assert len(sampled_timestamps) == 4
     for ts, (lo, hi) in zip(sampled_timestamps, expected_3):
         assert lo <= ts <= hi
+
+
+def test_benchmark_vqa_defaults_true_with_no_vqa_flag_and_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).vqa is True
+    assert parser.parse_args(["--no-vqa"]).vqa is False
+    assert parser.parse_args(["--vqa"]).vqa is True
+
+    seen_factory_kwargs: list[dict[str, object]] = []
+
+    class _FakeOrchestrator:
+        def __init__(self, videos_dir: Path) -> None:
+            self.videos_dir = videos_dir
+
+        def run(
+            self,
+            topic: str,
+            *,
+            subject: str,
+            grade: str | None = None,
+            run_id: str | None = None,
+        ) -> OrchestratorResult:
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+            )
+
+    def _factory(**kwargs: object) -> _FakeOrchestrator:
+        seen_factory_kwargs.append(dict(kwargs))
+        return _FakeOrchestrator(Path(str(kwargs["videos_dir"])))
+
+    _render_agent_lesson_video(
+        uid="vqa_default",
+        topic_prompt="Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        out_dir=tmp_path / "vqa_default",
+        enable_tts=False,
+        orchestrator_factory=_factory,
+    )
+    assert seen_factory_kwargs[0]["enable_vqa"] is True
+
+    _render_agent_lesson_video(
+        uid="vqa_off",
+        topic_prompt="Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        out_dir=tmp_path / "vqa_off",
+        enable_tts=False,
+        enable_vqa=False,
+        orchestrator_factory=_factory,
+    )
+    assert seen_factory_kwargs[1]["enable_vqa"] is False
+
+    captured_orch_kwargs: list[dict[str, object]] = []
+
+    class _StubLessonOrchestrator:
+        def __init__(self, **kwargs: object) -> None:
+            captured_orch_kwargs.append(dict(kwargs))
+            self.videos_dir = Path(str(kwargs["videos_dir"]))
+
+        def run(
+            self,
+            topic: str,
+            *,
+            subject: str,
+            grade: str | None = None,
+            run_id: str | None = None,
+        ) -> OrchestratorResult:
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    with (
+        patch("kindus_agent.llm_client.AgentLLMClient", return_value=MagicMock()),
+        patch("kindus_agent.orchestrator.LessonOrchestrator", _StubLessonOrchestrator),
+    ):
+        _render_agent_lesson_video(
+            uid="direct_vqa_on",
+            topic_prompt="Hooke's Law",
+            subject="physics",
+            grade="12",
+            out_dir=tmp_path / "direct_vqa_on",
+            use_rag=False,
+            enable_tts=False,
+        )
+        _render_agent_lesson_video(
+            uid="direct_vqa_off",
+            topic_prompt="Hooke's Law",
+            subject="physics",
+            grade="12",
+            out_dir=tmp_path / "direct_vqa_off",
+            use_rag=False,
+            enable_tts=False,
+            enable_vqa=False,
+        )
+    assert captured_orch_kwargs[0]["enable_vqa"] is True
+    assert captured_orch_kwargs[1]["enable_vqa"] is False
+
+    with patch(
+        "benchmark.run_paired_eval",
+        return_value={"engine": "agent", "topics_completed": 1, "topics_total": 1, "prism_total": 0},
+    ) as mock_paired:
+        benchmark_main(
+            [
+                "--suite",
+                "paired_eval",
+                "--engine",
+                "agent",
+                "--topics",
+                "07_boyles_law",
+                "--no-vqa",
+            ]
+        )
+    assert mock_paired.call_args.kwargs["enable_vqa"] is False
+
+
+def test_summarize_agent_result_excludes_non_completed_scene_durations_and_sums_tool_calls(
+    tmp_path: Path,
+) -> None:
+    from benchmark import _summarize_agent_result
+
+    mp4 = tmp_path / "01_linear_slope.mp4"
+    mp4.write_bytes(b"stitched-2-scenes")
+    scenes = [
+        SceneArtifactSummary(
+            scene_number=1,
+            scene_title="Slope Concept",
+            visual_archetype="axes_plot",
+            status="completed",
+            duration_seconds=19.2,
+            prism_counts={"overlap": 0, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        ),
+        SceneArtifactSummary(
+            scene_number=2,
+            scene_title="Rise Over Run",
+            visual_archetype="axes_plot",
+            status="completed",
+            duration_seconds=19.8,
+            prism_counts={"overlap": 0, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+        ),
+        SceneArtifactSummary(
+            scene_number=3,
+            scene_title="Worked Example",
+            visual_archetype="geometric_diagram",
+            status="budget_exceeded",
+            duration_seconds=11.2,
+            prism_counts={"overlap": 0, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+            error="max_steps (16) reached",
+        ),
+        SceneArtifactSummary(
+            scene_number=4,
+            scene_title="Summary",
+            visual_archetype="process_flow",
+            status="failed",
+            duration_seconds=5.5,
+            prism_counts={"overlap": 0, "out_of_bounds": 0, "leakage": 0, "occlusion": 0, "shape_overlap": 0},
+            error="render failed",
+        ),
+    ]
+    response = AgentRunResponse(
+        run_id="bench_01_linear_slope",
+        topic="Linear Slope",
+        subject="math",
+        grade="9",
+        status="partial_success",
+        provider="gemini",
+        model="gemini-helium",
+        created_at="2026-12-29T00:00:00+00:00",
+        updated_at="2026-12-29T00:05:00+00:00",
+        video_url="/agent/videos/bench_01_linear_slope.mp4",
+        error="Incomplete lesson: 2/4 planned scene(s) completed; incomplete/missing scene(s): 3, 4.",
+        scenes=scenes,
+        telemetry={"tool_calls_total": 5},
+    )
+    orch_result = OrchestratorResult(
+        response=response,
+        video_path=str(mp4),
+        trace={
+            "tool_calls_total": 5,
+            "worker_traces": [
+                {"scene_number": 1, "tool_calls_total": 4},
+                {"scene_number": 2, "tool_calls_total": 6},
+                {"scene_number": 3, "tool_calls_total": 9},
+            ],
+        },
+    )
+
+    summary = _summarize_agent_result(orch_result, mp4, wall_seconds=120.5)
+    assert summary["success"] is False
+    assert summary["partial_success"] is True
+    assert summary["scenes_total"] == 4
+    assert summary["scenes_passed"] == 2
+    assert summary["scene_durations"] == [19.2, 19.8]
+    assert summary["video_duration_seconds"] == 39.0
+    assert summary["agent_telemetry"]["tool_calls_total"] == 24
+
+
+def test_benchmark_batches_share_exhausted_models_across_topics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("benchmark.OUTPUT_DIR", tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    shared_set: set[str] = {"gemini-4-hydrogen"}
+    captured_client_kwargs: list[dict[str, object]] = []
+
+    def _spy_llm_client(*args: object, **kwargs: object) -> MagicMock:
+        captured_client_kwargs.append(dict(kwargs))
+        return MagicMock()
+
+    class _StubOrch:
+        def __init__(self, **kwargs: object) -> None:
+            self.videos_dir = Path(str(kwargs["videos_dir"]))
+
+        def run(
+            self,
+            topic: str,
+            *,
+            subject: str,
+            grade: str | None = None,
+            run_id: str | None = None,
+        ) -> OrchestratorResult:
+            return _make_fake_orchestrator_result(
+                self.videos_dir / f"{run_id}.mp4",
+                run_id=run_id or "bench",
+                topic=topic,
+                subject=subject,
+                grade=grade or "10",
+            )
+
+    with (
+        patch("kindus_agent.llm_client.AgentLLMClient", side_effect=_spy_llm_client),
+        patch("kindus_agent.orchestrator.LessonOrchestrator", _StubOrch),
+    ):
+        _render_agent_lesson_video(
+            uid="rpd_share_direct",
+            topic_prompt="Hooke's Law",
+            subject="physics",
+            grade="12",
+            out_dir=tmp_path / "direct_rpd",
+            use_rag=False,
+            enable_tts=False,
+            exhausted_models=shared_set,
+        )
+    assert len(captured_client_kwargs) == 1
+    assert captured_client_kwargs[0].get("exhausted_models") is shared_set
+
+    def _make_tracking_factory() -> tuple[list[set[str] | None], Callable[..., Any]]:
+        seen: list[set[str] | None] = []
+
+        def _factory(**kwargs: object) -> _StubOrch:
+            ex = kwargs.get("exhausted_models")
+            seen.append(ex if isinstance(ex, set) else None)
+            if isinstance(ex, set) and len(seen) == 1:
+                ex.add("gemini-4-hydrogen")
+            return _StubOrch(videos_dir=kwargs["videos_dir"])
+
+        return seen, _factory
+
+    fake_probe = {
+        "video": {"codec_name": "h264", "width": 854, "height": 480, "pix_fmt": "yuv420p", "duration": "26.5"},
+        "audio": {"codec_name": "aac", "sample_rate": "24000", "channels": 1, "duration": "26.5"},
+    }
+    paired_seen, paired_factory = _make_tracking_factory()
+    with patch("video_stitcher.probe_media_streams", return_value=fake_probe):
+        run_paired_eval(
+            engine="agent",
+            topics=["02_quadratic_vertex", "07_boyles_law"],
+            output_dir=tmp_path / "paired_rpd",
+            enable_tts=False,
+            orchestrator_factory=paired_factory,
+        )
+    assert len(paired_seen) == 2
+    assert paired_seen[0] is not None
+    assert paired_seen[0] is paired_seen[1]
+    assert "gemini-4-hydrogen" in paired_seen[1]
+
+    fake_teb_score = SimpleNamespace(
+        model_dump=lambda: {
+            "accuracy": 4.0,
+            "depth": 4.0,
+            "logical_flow": 4.0,
+            "visual_relevance": 4.0,
+            "element_layout": 4.0,
+            "eduvis_clarity": 4.0,
+            "eduvis_scaffolding": 4.0,
+            "teb_overall": 4.0,
+            "eduvis_overall": 4.0,
+            "strengths": [],
+            "weaknesses": [],
+        }
+    )
+    teb_seen, teb_factory = _make_tracking_factory()
+    with patch("benchmark.evaluate_teb_video", return_value=fake_teb_score):
+        run_teb(
+            theorems=[
+                {"uid": "t1", "subject": "math", "theorem": "T1", "description": "D1"},
+                {"uid": "t2", "subject": "physics", "theorem": "T2", "description": "D2"},
+            ],
+            engine="agent",
+            enable_tts=False,
+            orchestrator_factory=teb_factory,
+        )
+    assert len(teb_seen) == 2
+    assert teb_seen[0] is not None
+    assert teb_seen[0] is teb_seen[1]
+    assert "gemini-4-hydrogen" in teb_seen[1]
+
+    fake_curr_score = SimpleNamespace(
+        model_dump=lambda: {
+            "curriculum_alignment": 4.0,
+            "grade_appropriateness": 4.0,
+            "visual_pedagogy": 4.0,
+            "overall": 4.0,
+            "grounded_concepts": [],
+            "gaps": [],
+        }
+    )
+    ablation_seen, ablation_factory = _make_tracking_factory()
+    with (
+        patch("benchmark.evaluate_curriculum_alignment", return_value=fake_curr_score),
+        patch("benchmark.evaluate_teb_video", return_value=fake_teb_score),
+    ):
+        run_rag_ablation(
+            topics=[
+                {
+                    "uid": "a1",
+                    "topic": "Topic A",
+                    "subject": "math",
+                    "grade": "10",
+                    "description": "Desc A",
+                    "expected_concepts": ["Concept A"],
+                }
+            ],
+            engine="agent",
+            enable_tts=False,
+            orchestrator_factory=ablation_factory,
+        )
+    assert len(ablation_seen) == 2
+    assert ablation_seen[0] is not None
+    assert ablation_seen[0] is ablation_seen[1]
+    assert "gemini-4-hydrogen" in ablation_seen[1]
+
+
 
 

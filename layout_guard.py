@@ -269,7 +269,7 @@ class GuardedGeneratedScene(_UserScene):
             if (gw <= 0.01 and gh <= 0.01) or (gw >= 12.5 and gh >= 7.0):
                 continue
             if isinstance(g, _CONTAINER_TYPES) and gw > 0.05 and gh > 0.05:
-                container_boxes.append((gx0, gy0, gx1, gy1, type(g).__name__))
+                container_boxes.append((gx0, gy0, gx1, gy1, type(g).__name__, gw * gh, g))
             if gy1 >= TITLE_ZONE_Y:
                 self._record_prism("out_of_bounds", type(g).__name__, "title_zone")
                 self._layout_violations.append(
@@ -339,7 +339,7 @@ class GuardedGeneratedScene(_UserScene):
 
             cx = (x0 + x1) / 2.0
             cy = (y0 + y1) / 2.0
-            for cx0, cy0, cx1, cy1, ctype in container_boxes:
+            for cx0, cy0, cx1, cy1, ctype, _carea, _cmob in container_boxes:
                 if (cx0 - 0.15) <= cx <= (cx1 + 0.15) and (cy0 - 0.15) <= cy <= (cy1 + 0.15):
                     if x0 < (cx0 - 0.08) or x1 > (cx1 + 0.08) or y0 < (cy0 - 0.08) or y1 > (cy1 + 0.08):
                         self._record_prism("leakage", snippet, ctype)
@@ -412,6 +412,37 @@ class GuardedGeneratedScene(_UserScene):
                             f"Overlapping Text at {{label}}: {{s1}} overlaps {{s2}} "
                             f"(FadeOut old text or reposition cleanly)."
                         )
+
+        for i in range(len(container_boxes)):
+            x0_i, y0_i, x1_i, y1_i, type_i, area_i, mob_i = container_boxes[i]
+            if isinstance(mob_i, SurroundingRectangle):
+                continue
+            for j in range(i + 1, len(container_boxes)):
+                x0_j, y0_j, x1_j, y1_j, type_j, area_j, mob_j = container_boxes[j]
+                if isinstance(mob_j, SurroundingRectangle):
+                    continue
+                dx = min(x1_i, x1_j) - max(x0_i, x0_j)
+                dy = min(y1_i, y1_j) - max(y0_i, y0_j)
+                if dx <= 0.08 or dy <= 0.08:
+                    continue
+                inter_area = dx * dy
+                min_area = min(area_i, area_j)
+                max_area = max(area_i, area_j)
+                if min_area <= 0:
+                    continue
+                overlap_ratio = inter_area / min_area
+                if overlap_ratio >= 0.85 and max_area >= 1.35 * min_area:
+                    continue
+                if overlap_ratio > 0.05:
+                    self._record_prism(
+                        "shape_overlap",
+                        f"container:{{type_i}}#{{i}}",
+                        f"container:{{type_j}}#{{j}}",
+                    )
+                    self._layout_violations.append(
+                        f"Container overlap at {{label}}: {{type_i}} overlaps {{type_j}} "
+                        f"(dx={{dx:.2f}}, dy={{dy:.2f}}; separate sibling boxes or FadeOut old cards)."
+                    )
 
         if label == "final":
             has_stage_text = any(

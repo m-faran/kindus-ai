@@ -109,9 +109,19 @@ Follow this workflow strictly:
 2. Preserve cross-scene continuity: Strictly reuse the exact canonical equations, symbols, numerical values, axes ranges, and entity color roles from `shared_continuity`, `style_guide`, `transition_note`, and `prior_scenes` in `[SCENE_TASK]`. Build seamlessly from `prior_scenes` without inventing competing worked examples or contradicting prior numbers.
 3. Build and render the scene:
    - For `axes_plot`: Construct a valid `AxesPlotSpec` (with `title`, `x_range`, `y_range`, `x_label`, `y_label`, `curves`, optional `points_on_curve` / `equation_box`, and `captions`; for explicit `y = f(x)` curves set `expr` and leave `x_expr`/`y_expr`/`t_min`/`t_max` as null) and call `compile_axes_plot`, then call `render_scene_guarded` directly with `artifact_path` (`code: null`) (`render_scene_guarded` runs AST validation automatically before rendering). When `beats` are provided in `[SCENE_TASK]`, set `spec.captions` to `[b.caption for b in beats]` and pass `beat_durations=[b.audio_duration_seconds for b in beats]` to `compile_axes_plot`.
-   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need helper signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` that uses `manim_layout` helpers (`make_title`, `CaptionManager`, `BeatClock`, `make_card`, `make_math`, `make_equation_box`, `place_label_with_clearance`, `fit_to_stage`) and TinyTeX `make_math` (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]` (call `fit_to_stage(main_group, max_h=4.2, center_y=0.05)` so cards/shapes stay strictly below `y = 2.6`), Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `render_scene_guarded` directly (`render_scene_guarded` runs AST validation automatically before rendering).
-4. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), `timing_sync` under-pacing error, or Visual QA failure, follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
-5. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and optional TTS/VQA passes when requested in the task), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
+   - For non-axes archetypes (`two_panel_comparison`, `process_flow`, `energy_stack`, `particle_motion`, `geometric_diagram`): Call `get_layout_skeleton` for the requested archetype (and `inspect_manim_api` if you need extra signatures). Write a complete Manim script defining `class GeneratedScene(Scene):` using `manim_layout` helpers (NEVER call raw `MathTex`, `Tex`, `SingleStringMathTex`, `Title`, `DecimalNumber`, `Integer`, `.add_coordinates()`, or `include_numbers=True`). When `beats` are provided in `[SCENE_TASK]`, import `BeatClock` from `manim_layout`, set `BEAT_DURATIONS = [...]` from each beat's `audio_duration_seconds`, initialize `clock = BeatClock(self, BEAT_DURATIONS)`, and wrap EACH beat's animations inside `with clock.beat(i, captions, caption_i):` with 1.5 to 3.0s of active animation per beat (`BeatClock` pads remaining time and records exact timestamps). Keep all mobjects inside `x in [-6.2, 6.2]`, `y in [-3.4, 3.4]` across the 3 zones: Top Title `y in [2.9, 3.4]`, Center Visual `y in [-2.2, 2.5]` (call `fit_to_stage(main_group, max_h=4.2, center_y=0.05)` so cards/shapes stay strictly below `y = 2.6`), Bottom Caption `y in [-3.4, -2.8]`. Draw text after filled shapes or call `.set_z_index(10)`, keep diagrams visible at the end, then call `render_scene_guarded` directly.
+   - Math, Unicode, raw strings & helper signatures (strict):
+     * Always pass Python raw strings `r"..."` to `make_math(r"...")` and `make_equation_box(r"...")` so LaTeX backslashes (`\\frac`, `\\sqrt`, `\\pi`, `\\Delta`, `\\ce{...}`) never become control characters.
+     * `make_math` is for pure math/chemistry expressions ONLY — never wrap multi-word English prose sentences inside `make_math`; keep prose in `Text(...)` or `make_card(...)`.
+     * In `Text(...)`, `make_title(...)`, `make_card(...)`, and captions, NEVER write raw LaTeX (`\\frac`, `$...$`, `^2`) or underscore subscripts (`P_1`, `E_a`); use clean Unicode (`²³₀₁₂₃₄₅₆₇₈₉⁺⁻πθΔαβγ→−×≈≤≥`, e.g., `P₁V₁ = P₂V₂`, `Ca²⁺`, `Eₐ`).
+     * Key `manim_layout` signatures (do not guess kwargs):
+       - `make_title(text, color=WHITE, font_size=28, max_width=10.2)`
+       - `make_card(title, body='', color=BLUE, width=3.6, min_height=1.35, fill_opacity=0.16)`
+       - `make_math(expression, color=WHITE, font_size=36, max_width=None)`
+       - `make_equation_box(equation, color=YELLOW, font_size=24, max_width=10.2, fill_opacity=0.14)`
+       - `CaptionManager(scene)` / `captions.show(text)` | `fit_to_stage(mob, max_w=11.8, max_h=4.35, center_y=0.05)` | `place_label_with_clearance(label, anchor, direction=UP, obstacles=None, buff=0.28)`
+4. Obey Reflexion: On any AST validation error, render traceback, PRISM layout violation (`prism_counts.total > 0`), `timing_sync` under-pacing error, or Visual QA failure (`vqa.passed == False`), follow every `[REFLEXION]` `do_not_repeat` rule and fix the root cause before re-rendering.
+5. Finalize cleanly: Once `render_scene_guarded` succeeds with `prism_counts.total == 0` (and `vqa.passed == True` whenever `enable_vqa=True`, which runs automatically after a 0-PRISM render; plus TTS when requested), call `finish_scene` with the verified sandbox `video_path` and a concise summary."""
 
 
 class LoopEvent(BaseModel):
@@ -144,6 +154,7 @@ class AgentLoopResult(BaseModel):
 @dataclass
 class AgentLoopState:
     frontier_calls_used: int = 0
+    frontier_fallback_attempts: int = 0
     skeleton_fetched: bool = False
     has_attempted_code: bool = False
     last_step_reflexion_kind: str | None = None
@@ -339,7 +350,7 @@ def _initial_open_work(
     if enable_tts:
         items.append("Synthesize narration audio and mux into scene MP4")
     if enable_vqa:
-        items.append("Verify steady keyframes with inspect_keyframes_vqa")
+        items.append("Verify steady keyframes via automatic Visual QA")
     items.append("Call finish_scene with verified sandbox video_path")
     return items
 
@@ -422,6 +433,32 @@ def _recover_overflow_payload(
     except Exception:  # noqa: BLE001
         return obs.payload
     return obs.payload
+
+
+def _build_vqa_reflexion_note(
+    vqa_payload: dict[str, Any],
+    fallback_summary: str,
+    step_index: int,
+) -> ReflexionNote | None:
+    if vqa_payload.get("passed") is not False:
+        return None
+    issues = vqa_payload.get("issues")
+    first_issue = (
+        str(issues[0]) if isinstance(issues, list) and issues else fallback_summary
+    )
+    suggested = str(vqa_payload.get("suggested_fix") or "").strip()
+    return ReflexionNote(
+        failure_kind="vqa_visual",
+        root_cause=_sanitize_episode_text(f"Visual QA failed: {first_issue}"),
+        do_not_repeat=_sanitize_episode_text(
+            f"Avoid visual defect: {first_issue}"
+        ),
+        next_action=_sanitize_episode_text(
+            suggested
+            or "Fix the visual clarity issue reported by VQA and re-render."
+        ),
+        step_index=step_index,
+    )
 
 
 def _build_reflexion_note(
@@ -564,28 +601,13 @@ def _build_reflexion_note(
                 ),
                 step_index=step_index,
             )
+        inline_vqa = obs.payload.get("vqa")
+        if isinstance(inline_vqa, dict):
+            return _build_vqa_reflexion_note(inline_vqa, obs.summary, step_index)
         return None
 
     if obs.tool_name == "inspect_keyframes_vqa" and obs.ok:
-        if obs.payload.get("passed") is False:
-            issues = obs.payload.get("issues")
-            first_issue = (
-                str(issues[0]) if isinstance(issues, list) and issues else obs.summary
-            )
-            suggested = str(obs.payload.get("suggested_fix") or "").strip()
-            return ReflexionNote(
-                failure_kind="vqa_visual",
-                root_cause=_sanitize_episode_text(f"Visual QA failed: {first_issue}"),
-                do_not_repeat=_sanitize_episode_text(
-                    f"Avoid visual defect: {first_issue}"
-                ),
-                next_action=_sanitize_episode_text(
-                    suggested
-                    or "Fix the visual clarity issue reported by VQA, validate, and re-render."
-                ),
-                step_index=step_index,
-            )
-        return None
+        return _build_vqa_reflexion_note(obs.payload, obs.summary, step_index)
 
     if not obs.ok:
         if obs.tool_name == "compile_axes_plot" and obs.error_code in (None, "tool_error"):
@@ -705,7 +727,10 @@ class AgentLoop:
         loop_state: AgentLoopState,
         step_index: int,
     ) -> bool:
-        if loop_state.frontier_calls_used >= self.max_frontier_calls_per_scene:
+        total_frontier_attempts = (
+            loop_state.frontier_calls_used + loop_state.frontier_fallback_attempts
+        )
+        if total_frontier_attempts >= self.max_frontier_calls_per_scene:
             return False
         if loop_state.last_step_reflexion_kind in SCHEMA_ERROR_KINDS:
             return False
@@ -714,7 +739,7 @@ class AgentLoop:
         archetype = goal.visual_archetype or "process_flow"
         if (
             archetype != "axes_plot"
-            and loop_state.frontier_calls_used == 0
+            and total_frontier_attempts == 0
             and not loop_state.has_attempted_code
             and (loop_state.skeleton_fetched or step_index >= 2)
         ):
@@ -941,6 +966,8 @@ class AgentLoop:
             if self._is_frontier_model(actual_model):
                 loop_state.frontier_calls_used += 1
                 escalated_steps += 1
+            elif use_frontier:
+                loop_state.frontier_fallback_attempts += 1
 
             usage = turn.usage
             if ledger.slot0_sha256 != initial_slot0_sha256 or (
@@ -1151,6 +1178,30 @@ class AgentLoop:
                         if total == 0 and _is_timing_ok(candidate):
                             _remove_open_work("Render scene via render_scene_guarded")
 
+                        inline_vqa = obs.payload.get("vqa")
+                        if isinstance(inline_vqa, dict):
+                            passed_val = inline_vqa.get("passed")
+                            latest_vqa_passed = (
+                                bool(passed_val) if isinstance(passed_val, bool) else None
+                            )
+                            issues_raw = inline_vqa.get("issues")
+                            latest_vqa_issues = (
+                                [str(item) for item in issues_raw]
+                                if isinstance(issues_raw, list)
+                                else []
+                            )
+                            sheet_art = next(
+                                (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
+                                None,
+                            )
+                            if sheet_art is not None:
+                                final_contact_sheet_artifact = sheet_art
+                            if latest_vqa_passed is True:
+                                _remove_open_work("Verify steady keyframes")
+                        else:
+                            latest_vqa_passed = None
+                            latest_vqa_issues = []
+
                 elif tc.name == "synthesize_audio" and obs.ok:
                     audio_art = next(
                         (a for a in obs.artifacts if a.kind == "audio_wav"),
@@ -1229,7 +1280,13 @@ class AgentLoop:
                 and not _is_timing_ok(best_render)
                 and state.step_count < active_budget.max_steps
             )
-            if premature_timing_finish:
+            premature_vqa_finish = (
+                finish_succeeded
+                and self.enable_vqa
+                and latest_vqa_passed is not True
+                and state.step_count < active_budget.max_steps
+            )
+            if premature_timing_finish or premature_vqa_finish:
                 finish_succeeded = False
                 final_video_artifact = None
                 final_duration_seconds = None
@@ -1284,6 +1341,39 @@ class AgentLoop:
                             "Use BeatClock(self, BEAT_DURATIONS) with one `with clock.beat(i, captions, caption_i):` "
                             "block per beat (or pass `beat_durations` to `compile_axes_plot`), re-render, then call `finish_scene`."
                         ),
+                        step_index=state.step_count,
+                    )
+                )
+
+            if (
+                premature_vqa_finish
+                and not any(n.failure_kind == "vqa_visual" for n in step_notes)
+            ):
+                if latest_vqa_passed is False:
+                    first_issue = (
+                        latest_vqa_issues[0]
+                        if latest_vqa_issues
+                        else "Visual QA reported layout defects"
+                    )
+                    vqa_root = f"Cannot finish scene while Visual QA failed: {first_issue}"
+                    vqa_dnr = f"Do not call finish_scene while Visual QA fails: {first_issue}"
+                    vqa_next = (
+                        "Fix the reported visual defect and re-render with render_scene_guarded "
+                        "until Visual QA passes (`vqa.passed == True`), then call `finish_scene`."
+                    )
+                else:
+                    vqa_root = "Cannot finish scene before Visual QA passes on the rendered video."
+                    vqa_dnr = "Do not call finish_scene before Visual QA passes (`vqa.passed == True`)."
+                    vqa_next = (
+                        "Re-render cleanly with 0 PRISM violations (or run `inspect_keyframes_vqa`) "
+                        "so Visual QA passes before calling `finish_scene`."
+                    )
+                step_notes.append(
+                    ReflexionNote(
+                        failure_kind="vqa_visual",
+                        root_cause=_sanitize_episode_text(vqa_root),
+                        do_not_repeat=_sanitize_episode_text(vqa_dnr),
+                        next_action=vqa_next,
                         step_index=state.step_count,
                     )
                 )
@@ -1438,6 +1528,7 @@ class AgentLoop:
             "models_used": models_used,
             "escalated_steps": escalated_steps,
             "frontier_calls_used": loop_state.frontier_calls_used,
+            "frontier_fallback_attempts": loop_state.frontier_fallback_attempts,
             "kv_cache_hit_ratio": kv_cache_hit_ratio,
             "slot0_sha256": ledger.slot0_sha256,
             "slot0_sha256_drift_count": slot0_sha256_drift_count,

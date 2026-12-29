@@ -680,3 +680,86 @@ def test_default_pacing_enabled_only_for_real_client_or_explicit_override(
             model_candidates=[model],
         )
         assert sleeps == [pytest.approx(expected_gap - 1.0, abs=1e-3)]
+
+
+def test_default_timeouts_match_workflow_repair_budget() -> None:
+    cfg = LLMConfig(
+        provider="gemini",
+        base_url="https://example.invalid/v1",
+        api_key="test-key",
+        model="gemini-3.5-flash-lite",
+        planner_model="gemini-helium",
+        planner_fallback_model="gemini-4-hydrogen",
+        planner_tertiary_model="gemini-3.8-flash",
+    )
+    fake_sdk, completions = _fake_client(create_handler=lambda _: _fake_completion(content="ok"))
+    llm = AgentLLMClient(cfg, client=fake_sdk)
+
+    assert llm.timeout_seconds == 90.0
+    assert llm.frontier_timeout_seconds == 180.0
+
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "fast"}],
+        model_candidates=["gemini-3.5-flash-lite"],
+    )
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "frontier"}],
+        model_candidates=["gemini-4-hydrogen"],
+    )
+    assert completions.create_calls[0]["timeout"] == 90.0
+    assert completions.create_calls[1]["timeout"] == 180.0
+
+
+def test_shared_exhausted_models_persists_rpd_across_clients() -> None:
+    shared_exhausted: set[str] = set()
+    calls_c1: list[str] = []
+    calls_c2: list[str] = []
+
+    def handler_c1(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls_c1.append(model)
+        if model == "gemini-4-hydrogen":
+            raise _http_error(
+                RateLimitError,
+                429,
+                "Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel.",
+            )
+        return _fake_completion(content=f"c1 ok from {model}")
+
+    def handler_c2(kwargs: dict[str, Any]) -> Any:
+        model = kwargs["model"]
+        calls_c2.append(model)
+        return _fake_completion(content=f"c2 ok from {model}")
+
+    sdk1, _ = _fake_client(create_handler=handler_c1)
+    sdk2, _ = _fake_client(create_handler=handler_c2)
+
+    client1 = AgentLLMClient(
+        _make_config(),
+        client=sdk1,
+        exhausted_models=shared_exhausted,
+    )
+    client2 = AgentLLMClient(
+        _make_config(),
+        client=sdk2,
+        exhausted_models=shared_exhausted,
+    )
+
+    r1 = client1.chat_with_tools(
+        messages=[{"role": "user", "content": "topic 1"}],
+        role_label="SceneWorker",
+        model_candidates=["gemini-4-hydrogen", "gemini-3.8-flash"],
+    )
+    assert r1.model_used == "gemini-3.8-flash"
+    assert calls_c1 == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert "gemini-4-hydrogen" in shared_exhausted
+    assert "gemini-4-hydrogen" in client2.exhausted_models
+
+    r2 = client2.chat_with_tools(
+        messages=[{"role": "user", "content": "topic 2"}],
+        role_label="SceneWorker",
+        model_candidates=["gemini-4-hydrogen", "gemini-3.8-flash"],
+    )
+    assert r2.model_used == "gemini-3.8-flash"
+    assert calls_c2 == ["gemini-3.8-flash"]
+

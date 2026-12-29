@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -598,7 +599,7 @@ def _summarize_agent_result(
     scene_durations = [
         round(float(scene.duration_seconds), 3)
         for scene in scenes
-        if scene.duration_seconds is not None
+        if scene.status == "completed" and scene.duration_seconds is not None
     ]
     video_duration_seconds = round(sum(scene_durations), 3)
     prism_counts = {
@@ -683,14 +684,26 @@ def _render_workflow_lesson_video(
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    enable_vqa: bool = True,
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
+    exhausted_models: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run Stage A + shared lesson_runner + PRISM/Visual QA + FFmpeg stitch for one multi-scene lesson."""
-    del template_ctx, use_rag, provider, planner_model, coder_model, max_concurrency, orchestrator_factory
+    del (
+        template_ctx,
+        use_rag,
+        enable_vqa,
+        provider,
+        planner_model,
+        coder_model,
+        max_concurrency,
+        orchestrator_factory,
+        exhausted_models,
+    )
     if planner is None or coder is None:
         raise ValueError("workflow engine requires planner and coder agents.")
     lesson_dir = out_dir / uid
@@ -758,11 +771,13 @@ def _render_agent_lesson_video(
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    enable_vqa: bool = True,
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
+    exhausted_models: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run the autonomous LessonOrchestrator for one multi-scene lesson."""
     del planner, coder, curriculum_ctx, template_ctx, max_attempts
@@ -773,17 +788,24 @@ def _render_agent_lesson_video(
 
     try:
         if orchestrator_factory is not None:
-            orchestrator = orchestrator_factory(
-                runs_base_dir=runs_base_dir,
-                videos_dir=out_dir,
-                enable_tts=enable_tts,
-                enable_vqa=False,
-                use_rag=use_rag,
-                provider=provider,
-                planner_model=planner_model,
-                coder_model=coder_model,
-                max_concurrency=max_concurrency,
-            )
+            factory_kwargs: dict[str, Any] = {
+                "runs_base_dir": runs_base_dir,
+                "videos_dir": out_dir,
+                "enable_tts": enable_tts,
+                "enable_vqa": enable_vqa,
+                "use_rag": use_rag,
+                "provider": provider,
+                "planner_model": planner_model,
+                "coder_model": coder_model,
+                "max_concurrency": max_concurrency,
+            }
+            if exhausted_models is not None:
+                params = inspect.signature(orchestrator_factory).parameters
+                if "exhausted_models" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    factory_kwargs["exhausted_models"] = exhausted_models
+            orchestrator = orchestrator_factory(**factory_kwargs)
         else:
             from kindus_agent.llm_client import AgentLLMClient
             from kindus_agent.memory.episodic import EpisodicMemory
@@ -795,7 +817,7 @@ def _render_agent_lesson_video(
                 planner_model=planner_model,
                 coder_model=coder_model,
             )
-            llm_client = AgentLLMClient(cfg)
+            llm_client = AgentLLMClient(cfg, exhausted_models=exhausted_models)
 
             if use_rag:
                 semantic_memory = SemanticMemory()
@@ -826,7 +848,7 @@ def _render_agent_lesson_video(
                 max_concurrency=max_concurrency,
                 max_wall_seconds=1800.0 if max_concurrency == 1 else 900.0,
                 enable_tts=enable_tts,
-                enable_vqa=False,
+                enable_vqa=enable_vqa,
             )
 
         try:
@@ -888,12 +910,14 @@ def _render_lesson_video(
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    enable_vqa: bool = True,
     engine: EngineMode = "workflow",
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
+    exhausted_models: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run one multi-scene lesson via the selected engine ('workflow' or 'agent')."""
     runner = _ENGINE_RUNNERS.get(engine)
@@ -912,11 +936,13 @@ def _render_lesson_video(
         use_rag=use_rag,
         max_attempts=max_attempts,
         enable_tts=enable_tts,
+        enable_vqa=enable_vqa,
         provider=provider,
         planner_model=planner_model,
         coder_model=coder_model,
         max_concurrency=max_concurrency,
         orchestrator_factory=orchestrator_factory,
+        exhausted_models=exhausted_models,
     )
 
 
@@ -1033,6 +1059,7 @@ def run_teb(
     use_rag: bool = True,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    enable_vqa: bool = True,
     engine: EngineMode = "workflow",
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
@@ -1052,6 +1079,7 @@ def run_teb(
     out_dir = OUTPUT_DIR / ("teb_agent" if engine == "agent" else "teb")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    shared_exhausted_models: set[str] = set()
     results: list[dict[str, Any]] = []
     for item in theorems:
         uid = _safe_slug(str(item.get("uid", item.get("theorem", "theorem"))))
@@ -1080,12 +1108,14 @@ def run_teb(
             use_rag=use_rag,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            enable_vqa=enable_vqa,
             engine=engine,
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
             max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
+            exhausted_models=shared_exhausted_models,
         )
 
         judge_failed = False
@@ -1293,12 +1323,14 @@ def _evaluate_ablation_arm(
     out_dir: Path,
     max_attempts: int,
     enable_tts: bool,
+    enable_vqa: bool = True,
     engine: EngineMode = "workflow",
     provider: str = "gemini",
     planner_model: str | None = None,
     coder_model: str | None = None,
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
+    exhausted_models: set[str] | None = None,
 ) -> dict[str, Any]:
     topic = str(topic_cfg["topic"])
     subject = str(topic_cfg["subject"])
@@ -1330,12 +1362,14 @@ def _evaluate_ablation_arm(
         use_rag=use_rag,
         max_attempts=max_attempts,
         enable_tts=enable_tts,
+        enable_vqa=enable_vqa,
         engine=engine,
         provider=provider,
         planner_model=planner_model,
         coder_model=coder_model,
         max_concurrency=max_concurrency,
         orchestrator_factory=orchestrator_factory,
+        exhausted_models=exhausted_models,
     )
 
     curr_judge_failed = False
@@ -1410,6 +1444,7 @@ def run_rag_ablation(
     limit: int = 3,
     max_attempts: int = 3,
     enable_tts: bool = True,
+    enable_vqa: bool = True,
     engine: EngineMode = "workflow",
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
@@ -1430,6 +1465,7 @@ def run_rag_ablation(
     out_dir = OUTPUT_DIR / ("ablation_agent" if engine == "agent" else "ablation")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    shared_exhausted_models: set[str] = set()
     pairs: list[dict[str, Any]] = []
     for item in selected:
         uid = _safe_slug(str(item["uid"]))
@@ -1451,12 +1487,14 @@ def run_rag_ablation(
             out_dir=out_dir,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            enable_vqa=enable_vqa,
             engine=engine,
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
             max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
+            exhausted_models=shared_exhausted_models,
         )
         rag_off = _evaluate_ablation_arm(
             uid=uid,
@@ -1468,12 +1506,14 @@ def run_rag_ablation(
             out_dir=out_dir,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            enable_vqa=enable_vqa,
             engine=engine,
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
             max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
+            exhausted_models=shared_exhausted_models,
         )
 
         delta = {
@@ -1653,6 +1693,7 @@ def run_paired_eval(
     coder_model: str | None = None,
     use_rag: bool = True,
     enable_tts: bool = True,
+    enable_vqa: bool = True,
     max_attempts: int = 3,
     max_concurrency: int = 1,
     orchestrator_factory: Callable[..., Any] | None = None,
@@ -1728,6 +1769,7 @@ def run_paired_eval(
             "results": results,
         }
 
+    shared_exhausted_models: set[str] = set()
     summary = _build_summary(in_progress=False)
     for idx, item in enumerate(selected_topics):
         slug = item["slug"]
@@ -1758,12 +1800,14 @@ def run_paired_eval(
             use_rag=use_rag,
             max_attempts=max_attempts,
             enable_tts=enable_tts,
+            enable_vqa=enable_vqa,
             engine=engine,
             provider=provider,
             planner_model=planner_model,
             coder_model=coder_model,
             max_concurrency=max_concurrency,
             orchestrator_factory=orchestrator_factory,
+            exhausted_models=shared_exhausted_models,
         )
 
         slug_mp4: Path | None = None
@@ -2106,6 +2150,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ablation-limit", type=int, default=3, help="Max RAG ablation topics.")
     parser.add_argument("--use-rag", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--tts", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--vqa", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-attempts", type=int, default=3)
     parser.add_argument(
         "--max-concurrency",
@@ -2144,6 +2189,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             coder_model=args.coder_model,
             use_rag=args.use_rag,
             enable_tts=args.tts,
+            enable_vqa=args.vqa,
             max_attempts=args.max_attempts,
             max_concurrency=args.max_concurrency,
         )
@@ -2176,6 +2222,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             use_rag=args.use_rag,
             max_attempts=args.max_attempts,
             enable_tts=args.tts,
+            enable_vqa=args.vqa,
             engine=args.engine,
             max_concurrency=args.max_concurrency,
         )
@@ -2198,6 +2245,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             limit=args.ablation_limit,
             max_attempts=args.max_attempts,
             enable_tts=args.tts,
+            enable_vqa=args.vqa,
             engine=args.engine,
             max_concurrency=args.max_concurrency,
         )

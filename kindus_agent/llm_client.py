@@ -223,11 +223,12 @@ class AgentLLMClient:
         client: Any | None = None,
         *,
         cooldown_seconds: float = DEFAULT_MODEL_COOLDOWN_SECONDS,
-        timeout_seconds: float = 45.0,
-        frontier_timeout_seconds: float = 90.0,
+        timeout_seconds: float = 90.0,
+        frontier_timeout_seconds: float = 180.0,
         final_fallback_retries: int = 3,
         model_min_interval_s: dict[str, float] | None = None,
         rpm_retries_per_model: int = 2,
+        exhausted_models: set[str] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -262,7 +263,9 @@ class AgentLLMClient:
         self._cooldown_until: dict[tuple[str, str], float] = {}
         self._failure_streak: dict[tuple[str, str], int] = {}
         self._last_request_at: dict[str, float] = {}
-        self._exhausted_models: set[str] = set()
+        self._exhausted_models: set[str] = (
+            exhausted_models if exhausted_models is not None else set()
+        )
 
     @property
     def exhausted_models(self) -> frozenset[str]:

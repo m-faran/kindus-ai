@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 import re
 import shutil
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
 import numpy as np
 from manim import (
@@ -92,7 +92,7 @@ def make_title(
 ) -> Text:
     """Build a bounded top title kept clear of the top-right scene badge."""
     mob = Text(
-        _normalize_inline_latex_to_unicode(text),
+        _normalize_inline_latex_to_unicode(_repair_double_escaped_latex(text)),
         font_size=font_size,
         color=resolve_color(color),
         font=font,
@@ -232,7 +232,7 @@ def make_card(
     col = resolve_color(color)
     inner_max_w = max(1.2, width - 0.65)
     title_mob = Text(
-        _normalize_inline_latex_to_unicode(title),
+        _normalize_inline_latex_to_unicode(_repair_double_escaped_latex(title)),
         font_size=22,
         color=col,
         font=font,
@@ -241,7 +241,7 @@ def make_card(
         title_mob.scale_to_fit_width(inner_max_w)
     title_mob.set_z_index(10)
 
-    unescaped_body = _unescape_card_newlines(body).strip()
+    unescaped_body = _unescape_card_newlines(_repair_double_escaped_latex(body)).strip()
     if unescaped_body:
         normalized_body = _normalize_inline_latex_to_unicode(unescaped_body)
         body_mob = Text(normalized_body, font_size=18, color=WHITE, font=font)
@@ -370,17 +370,30 @@ _UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
     ("α", r"\alpha "),
     ("β", r"\beta "),
     ("γ", r"\gamma "),
+    ("δ", r"\delta "),
+    ("ε", r"\epsilon "),
     ("λ", r"\lambda "),
     ("μ", r"\mu "),
+    ("ν", r"\nu "),
+    ("ρ", r"\rho "),
     ("σ", r"\sigma "),
     ("τ", r"\tau "),
     ("φ", r"\phi "),
+    ("Ω", r"\Omega "),
+    ("Σ", r"\Sigma "),
     ("→", r"\to "),
+    ("←", r"\leftarrow "),
+    ("↔", r"\leftrightarrow "),
+    ("⇒", r"\Rightarrow "),
+    ("⇐", r"\Leftarrow "),
+    ("⇔", r"\iff "),
+    ("↦", r"\mapsto "),
     ("−", "-"),
     ("×", r"\times "),
     ("÷", r"\div "),
     ("·", r"\cdot "),
     ("±", r"\pm "),
+    ("∓", r"\mp "),
     ("≤", r"\le "),
     ("≥", r"\ge "),
     ("≈", r"\approx "),
@@ -392,6 +405,7 @@ _UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
 )
 
 _TEX_COMMAND_RE = re.compile(r"\\([A-Za-z@]+)")
+_BACKSLASH_UNICODE_GREEK_RE = re.compile(r"\\+([\u0391-\u03A9\u03B1-\u03C9])")
 _SUPERSCRIPT_RUN_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
 _SUBSCRIPT_RUN_RE = re.compile(r"[" + "".join(_SUBSCRIPT_MAP) + r"]+")
 _SQRT_PAREN_RE = re.compile(r"√\(([^()]+)\)")
@@ -412,13 +426,15 @@ _TEX_TO_UNICODE_MAP: dict[str, str] = {
         for uni, tex in _UNICODE_TEX_MAP
         if tex.strip().startswith("\\")
     },
+    "implies": "⇒",
     "rightarrow": "→",
-    "leftarrow": "←",
+    "longrightarrow": "→",
+    "longleftarrow": "←",
+    "Leftrightarrow": "⇔",
     "rightleftharpoons": "⇌",
     "leq": "≤",
     "geq": "≥",
     "ne": "≠",
-    "nu": "ν",
     "nabla": "∇",
     "circ": "°",
 }
@@ -431,11 +447,16 @@ _GREEK_TEX_COMMANDS: frozenset[str] = frozenset(
         "alpha",
         "beta",
         "gamma",
+        "delta",
+        "epsilon",
         "lambda",
         "mu",
+        "rho",
         "sigma",
         "tau",
         "phi",
+        "Omega",
+        "Sigma",
     }
 )
 _INLINE_MATH_SPAN_RE = re.compile(
@@ -443,6 +464,10 @@ _INLINE_MATH_SPAN_RE = re.compile(
     re.DOTALL,
 )
 _LATEX_WRAPPER_RE = re.compile(r"\\(frac|sqrt|text|mathrm|ce)\b[ \t]*")
+_TEX_TEXT_MODE_WRAPPER_RE = re.compile(
+    r"\\(text|textrm|textbf|textit|mathrm|operatorname|ce)\b[ \t]*"
+)
+_FRAC_BINARY_CMD_RE = re.compile(r"\\(pm|mp|times|div|cdot)\b")
 _DEGREE_SUP_RE = re.compile(r"\^(?:\{\\circ\}|\\circ\b)")
 _SUP_BRACED_RE = re.compile(r"\^\{([^{}]+)\}")
 _SUP_SINGLE_RE = re.compile(r"\^([0-9+-])")
@@ -453,12 +478,27 @@ _GREEK_FOLLOW_RE = re.compile(r"[A-Za-z](?![a-z])")
 _CARD_LITERAL_NEWLINE_RE = re.compile(
     r"\\n(?!(?:eq|eg|ewline|earrow|e|u|abla|i|otin|less|gtr|leq|geq|mid|parallel|sim|cong|approx|subset|supset|subseteq|supseteq|oindent|ormalsize|atural|warrow|exists|vdash|leftarrow|rightarrow|leftrightarrow|prec|succ|triangleleft|triangleright)(?![a-zA-Z]))"
 )
-_CTRL_TAB_LATEX_RE = re.compile(r"\t(ext\{|imes\b|heta\b|au\b|o(?=\s|$))")
-_CTRL_FF_LATEX_RE = re.compile(r"\f(rac\{)")
+_CTRL_TAB_LATEX_RE = re.compile(r"\t(ext\{|imes\b|heta\b|au\b|an\b|riangle\b|o(?=\s|$))")
+_CTRL_FF_LATEX_RE = re.compile(r"\f(rac\{|orall\b)")
 _CTRL_CR_LATEX_RE = re.compile(r"\r(ho\b|ight(?:arrow\b|leftharpoons\b|\b|(?=[)\]}|.\\])))")
-_CTRL_BS_LATEX_RE = re.compile(r"\x08(eta\b|ar\{)")
-_DOUBLE_ESCAPED_LATEX_CMD_RE = re.compile(
-    r"(?<!\\)\\\\(text|mathrm|mathbf|mathit|cdot|times|frac|sqrt|Delta|delta|alpha|beta|gamma|theta|omega|pi|mu|sigma|lambda|rho|propto|approx|leq|geq|neq|pm|to|rightarrow|leftarrow|rightleftharpoons|ce|left|right|log|ln|sin|cos|tan|lim|sum|int|vec|hat|bar|dot|cancel)\b"
+_CTRL_BS_LATEX_RE = re.compile(r"\x08(eta\b|ar\{|inom\{|egin\{)")
+_DOUBLE_ESCAPED_LATEX_CMD_RE = re.compile(r"(?<!\\)\\\\([A-Za-z]{2,})\b")
+_MANGLED_TAB_RE = re.compile(r"\t(?:imes|ext|heta|au|an|riangle)\b|\to(?=\s|$)")
+_MANGLED_CTRL_ALPHA_RE = re.compile(r"[\f\r\x08][A-Za-z]+")
+_RAW_LATEX_IN_TEXT_RE = re.compile(r"\\[A-Za-z]{2,}")
+_BRACED_SCRIPT_IN_TEXT_RE = re.compile(r"[A-Za-z0-9)\]][\^_]\{[^{}]+\}")
+_CONTRACTION_RE = re.compile(r"\b[A-Za-z]{2,}'[a-z]+\b")
+_PROSE_COLON_RE = re.compile(r"\b([A-Za-z]{3,})\s*:")
+_CONSECUTIVE_WORDS_RE = re.compile(r"\b([A-Za-z]{2,})[ \t]+([A-Za-z]{2,})\b")
+_BRACED_SUB_WORD_RE = re.compile(r"_\{[A-Za-z0-9,\s+-]+\}")
+_BARE_COMPOUND_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?[ \t]+[A-Za-z]{1,3}/[A-Za-z]{1,3}(?:[\^²³⁻⁰¹⁴⁵⁶⁷⁸⁹+-]|\b)"
+)
+_BARE_SINGLE_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?[ \t]+"
+    r"(?:m|s|kg|g|mg|cm|mm|km|ms|ns|Hz|kHz|MHz|GHz|N|J|kJ|W|kW|V|mV|A|mA|C|K|"
+    r"Pa|kPa|atm|bar|mol|M|L|mL|rad|deg|eV|MeV|GeV|cal|kcal|lb|ft|in|mi|hr|min|Ω|°C|°F)"
+    r"(?![A-Za-z0-9_])"
 )
 
 
@@ -494,6 +534,57 @@ def _extract_braced_group(text: str, start: int) -> tuple[str, int] | None:
     return None
 
 
+def _is_wrapped_in_parens(text: str) -> bool:
+    if len(text) < 2 or text[0] != "(" or text[-1] != ")":
+        return False
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and idx < len(text) - 1:
+                return False
+    return depth == 0
+
+
+def _needs_frac_parens(expr: str) -> bool:
+    s = expr.strip()
+    if not s or _is_wrapped_in_parens(s):
+        return False
+    brace_depth = 0
+    paren_depth = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            if brace_depth == 0 and paren_depth == 0 and i > 0:
+                if _FRAC_BINARY_CMD_RE.match(s, i):
+                    return True
+            if i + 1 < n and s[i + 1].isalpha():
+                i += 2
+                while i < n and s[i].isalpha():
+                    i += 1
+            else:
+                i += 2
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif ch in "([":
+            paren_depth += 1
+        elif ch in ")]":
+            paren_depth = max(0, paren_depth - 1)
+        elif brace_depth == 0 and paren_depth == 0 and i > 0:
+            if ch in "+-−±∓/×÷·=":
+                if not (ch in "+-" and s[i - 1] in "^_("):
+                    return True
+        i += 1
+    return False
+
+
 def _expand_latex_wrappers(text: str) -> str:
     out: list[str] = []
     idx = 0
@@ -513,7 +604,11 @@ def _expand_latex_wrappers(text: str) -> str:
                         second = _extract_braced_group(text, after_num)
                         if second is not None:
                             den, after_den = second
-                            out.append(f"{_expand_latex_wrappers(num)}/{_expand_latex_wrappers(den)}")
+                            exp_num = _expand_latex_wrappers(num)
+                            exp_den = _expand_latex_wrappers(den)
+                            num_str = f"({exp_num})" if _needs_frac_parens(exp_num) else exp_num
+                            den_str = f"({exp_den})" if _needs_frac_parens(exp_den) else exp_den
+                            out.append(f"{num_str}/{den_str}")
                             idx = after_den
                             continue
                 else:
@@ -524,6 +619,25 @@ def _expand_latex_wrappers(text: str) -> str:
                         out.append(f"√({expanded})" if cmd == "sqrt" else expanded)
                         idx = after_inner
                         continue
+        out.append(text[idx])
+        idx += 1
+    return "".join(out)
+
+
+def _strip_tex_text_wrappers(text: str) -> str:
+    out: list[str] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        if text[idx] == "\\":
+            match = _TEX_TEXT_MODE_WRAPPER_RE.match(text, idx)
+            if match:
+                group = _extract_braced_group(text, match.end())
+                if group is not None:
+                    _, after_group = group
+                    out.append(" ")
+                    idx = after_group
+                    continue
         out.append(text[idx])
         idx += 1
     return "".join(out)
@@ -548,7 +662,8 @@ def _convert_braced_scripts(text: str) -> str:
 
 
 def _convert_latex_fragment(fragment: str, *, convert_scripts: bool) -> str:
-    converted = _expand_latex_wrappers(fragment)
+    converted = _BACKSLASH_UNICODE_GREEK_RE.sub(r"\1", fragment)
+    converted = _expand_latex_wrappers(converted)
     converted = _DEGREE_SUP_RE.sub("°", converted)
     converted = re.sub(r"\\(?:[,;: ]|quad\b|qquad\b)", " ", converted)
     converted = converted.replace(r"\!", "")
@@ -573,6 +688,19 @@ def _convert_latex_fragment(fragment: str, *, convert_scripts: bool) -> str:
     return re.sub(r"[ \t]{2,}", " ", converted)
 
 
+def _is_stem_bare_sub(base: str, sub: str) -> bool:
+    return sub.isdigit() or len(base) == 1 or any(ch.isupper() for ch in base)
+
+
+def _replace_bare_sub(match: re.Match[str]) -> str:
+    base, sub = match.group(1), match.group(2)
+    if all(c in _SUBSCRIPT_INV for c in sub):
+        return base + "".join(_SUBSCRIPT_INV[c] for c in sub)
+    if len(sub) == 1 and sub.isalpha() and _is_stem_bare_sub(base, sub):
+        return base + sub
+    return match.group(0)
+
+
 def _normalize_bare_math_scripts(text: str) -> str:
     if "^{" in text or "_{" in text:
         text = _convert_braced_scripts(text)
@@ -590,16 +718,12 @@ def _normalize_bare_math_scripts(text: str) -> str:
             else m.group(0),
             text,
         )
-        text = _BARE_SUB_RE.sub(
-            lambda m: m.group(1) + "".join(_SUBSCRIPT_INV[c] for c in m.group(2))
-            if all(c in _SUBSCRIPT_INV for c in m.group(2))
-            else m.group(0),
-            text,
-        )
+        text = _BARE_SUB_RE.sub(_replace_bare_sub, text)
     return text
 
 
 def _normalize_inline_latex_to_unicode(text: str) -> str:
+    text = _repair_double_escaped_latex(text)
     if "\n" in text and "$$" not in text:
         return "\n".join(
             _normalize_inline_latex_to_unicode(line) if line.strip() else ""
@@ -692,6 +816,7 @@ def _sanitize_latex_expression(expression: str) -> str:
         expr,
     )
     expr = _SQRT_PAREN_RE.sub(r"\\sqrt{\1}", expr)
+    expr = _BACKSLASH_UNICODE_GREEK_RE.sub(r"\1", expr)
     for src, dst in _UNICODE_TEX_MAP:
         if src in expr:
             expr = expr.replace(src, dst)
@@ -713,18 +838,101 @@ def _is_latex_available() -> bool:
     return shutil.which("latex") is not None and shutil.which("dvisvgm") is not None
 
 
+def _has_prose_or_units(text: str) -> bool:
+    stripped = _strip_tex_text_wrappers(text)
+    if _BARE_COMPOUND_UNIT_RE.search(stripped) or _BARE_SINGLE_UNIT_RE.search(stripped):
+        return True
+    outside_tex = _LATEX_CMD_RE.sub(" ", _BRACED_SUB_WORD_RE.sub(" ", stripped))
+    if _CONTRACTION_RE.search(outside_tex):
+        return True
+    for match in _PROSE_COLON_RE.finditer(outside_tex):
+        if match.group(1).lower() not in _MATH_FUNCTION_WORDS:
+            return True
+    if any(word.lower() not in _MATH_FUNCTION_WORDS for word in _LONG_WORD_RE.findall(outside_tex)):
+        return True
+    for w1, w2 in _CONSECUTIVE_WORDS_RE.findall(outside_tex):
+        if (
+            (len(w1) >= 3 or len(w2) >= 3)
+            and w1.lower() not in _MATH_FUNCTION_WORDS
+            and w2.lower() not in _MATH_FUNCTION_WORDS
+        ):
+            return True
+    return False
+
+
 def _should_render_equation_as_latex(equation: str) -> bool:
     stripped = _unescape_card_newlines(equation).strip()
     if not stripped or "\n" in stripped:
         return False
+    if len(_split_top_level_pipes(stripped)) > 1:
+        return False
+    if _has_prose_or_units(stripped):
+        return False
     if _LATEX_CMD_RE.search(stripped):
         return True
-    if " | " in stripped:
-        return False
-    if not _MATH_NOTATION_RE.search(stripped):
-        return False
-    words = _LONG_WORD_RE.findall(stripped)
-    return all(word.lower() in _MATH_FUNCTION_WORDS for word in words)
+    return bool(_MATH_NOTATION_RE.search(stripped))
+
+
+def detect_latex_string_issues(
+    value: str,
+    *,
+    mode: Literal["math", "equation_box", "text"],
+) -> list[str]:
+    """Detect pre-render LaTeX, control-char, prose-in-math, and raw-script issues."""
+    issues: list[str] = []
+    if not value:
+        return issues
+
+    if _MANGLED_TAB_RE.search(value) or _MANGLED_CTRL_ALPHA_RE.search(value):
+        issues.append(
+            'Control-character mangling from unescaped backslash in LaTeX command '
+            '(e.g. "\\frac" -> form-feed, "\\times" -> tab). Use r"..." raw strings.'
+        )
+
+    double_match = _DOUBLE_ESCAPED_LATEX_CMD_RE.search(value)
+    if double_match:
+        cmd = double_match.group(1)
+        issues.append(
+            f'Double-escaped LaTeX command "\\\\{cmd}" will leak literal tokens; '
+            f'use a single backslash r"\\{cmd}".'
+        )
+
+    greek_match = _BACKSLASH_UNICODE_GREEK_RE.search(value)
+    if greek_match:
+        sym = greek_match.group(1)
+        issues.append(
+            f'Invalid backslash before Unicode Greek "{greek_match.group(0)}"; '
+            f'use plain Unicode "{sym}" in Text or ASCII LaTeX (e.g. r"\\Delta") in make_math.'
+        )
+
+    if mode == "math":
+        if _has_prose_or_units(value) or len(_split_top_level_pipes(value)) > 1:
+            issues.append(
+                "Prose or bare units inside make_math(...) will strip spaces in MathTex; "
+                "use make_equation_box or Text for prose/units (or wrap text in \\text{...})."
+            )
+    elif mode == "text":
+        if _RAW_LATEX_IN_TEXT_RE.search(value):
+            issues.append(
+                "Raw LaTeX command in Text(...) renders literally; "
+                "use Unicode (e.g. v₀, x², Δ) or make_math/make_equation_box."
+            )
+        has_raw_script = bool(
+            _BARE_SUP_RE.search(value)
+            or _BARE_UPPER_SUB_RE.search(value)
+            or _BRACED_SCRIPT_IN_TEXT_RE.search(value)
+            or any(
+                _is_stem_bare_sub(m.group(1), m.group(2))
+                for m in _BARE_SUB_RE.finditer(value)
+            )
+        )
+        if has_raw_script:
+            issues.append(
+                'Raw math subscript/superscript in Text(...) renders literal "_" or "^"; '
+                "use Unicode (e.g. v₀, x²) or make_math/make_equation_box."
+            )
+
+    return issues
 
 
 def make_math(

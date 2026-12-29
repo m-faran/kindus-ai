@@ -8,10 +8,11 @@ from dataclasses import dataclass
 import difflib
 from functools import lru_cache
 import inspect
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from manim_layout import detect_latex_string_issues
 from repair_context import format_callable_signature
 
 ALLOWED_IMPORTS: frozenset[str] = frozenset(
@@ -128,6 +129,21 @@ _FLUENT_MOBJECT_METHODS: frozenset[str] = frozenset(
 _PRESERVE_ARG0_LAYOUT_HELPERS: frozenset[str] = frozenset(
     {"fit_to_stage", "place_label_with_clearance", "place_curve_label"}
 )
+
+_STRING_CHECK_SPECS: dict[
+    tuple[str, str],
+    tuple[tuple[int, str, Literal["math", "equation_box", "text"]], ...],
+] = {
+    ("manim_layout", "make_math"): ((0, "expression", "math"),),
+    ("manim_layout", "make_equation_box"): ((0, "equation", "equation_box"),),
+    ("manim_layout", "make_title"): ((0, "text", "equation_box"),),
+    ("manim_layout", "make_card"): (
+        (0, "title", "equation_box"),
+        (1, "body", "equation_box"),
+    ),
+    ("manim", "Text"): ((0, "text", "text"),),
+    ("manim_layout", "Text"): ((0, "text", "text"),),
+}
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins)) | {
     "__name__",
@@ -298,6 +314,22 @@ def _is_false_constant(node: ast.AST) -> bool:
 
 def _is_str_constant(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _extract_call_str_arg(node: ast.Call, pos: int, kw_name: str) -> str | None:
+    if pos < len(node.args):
+        arg_node = node.args[pos]
+        if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
+            return arg_node.value
+        return None
+    for kw in node.keywords:
+        if (
+            kw.arg == kw_name
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        ):
+            return kw.value.value
+    return None
 
 
 def _is_text_call_chain(node: ast.AST) -> bool:
@@ -596,6 +628,19 @@ class _LiveApiChecker:
                     "Pass vertex points and valid style kwargs or call `axes.get_area(...)`."
                 )
 
+    def _validate_latex_string_args(
+        self, node: ast.Call, root_mod: str, orig: str
+    ) -> None:
+        specs = _STRING_CHECK_SPECS.get((root_mod, orig))
+        if not specs:
+            return
+        for pos, kw_name, mode in specs:
+            val = _extract_call_str_arg(node, pos, kw_name)
+            if val is None:
+                continue
+            for issue in detect_latex_string_issues(val, mode=mode):
+                self.errors.append(f"Line {node.lineno}: `{orig}(...)`: {issue}")
+
     def _validate_call(
         self,
         node: ast.Call,
@@ -610,6 +655,7 @@ class _LiveApiChecker:
             if origin is None:
                 return
             root_mod, orig = origin
+            self._validate_latex_string_args(node, root_mod, orig)
             if root_mod == "manim_layout" and orig in self.cache.layout_callables:
                 self._validate_layout_kwargs(node, self.cache.layout_callables[orig])
             elif root_mod == "manim" and orig == "Polygon":
@@ -633,8 +679,10 @@ class _LiveApiChecker:
                     f"Line {node.lineno}: Undefined `manim.{attr}` in installed "
                     f"manim {self.cache.manim_version}.{detail}"
                 )
-            elif attr == "Polygon":
-                self._validate_polygon_kwargs(node)
+            else:
+                self._validate_latex_string_args(node, "manim", attr)
+                if attr == "Polygon":
+                    self._validate_polygon_kwargs(node)
             return
 
         if mod_name == "manim_layout":
@@ -643,8 +691,10 @@ class _LiveApiChecker:
                 self.errors.append(
                     f"Line {node.lineno}: Undefined `manim_layout.{attr}`.{hint}"
                 )
-            elif attr in self.cache.layout_callables:
-                self._validate_layout_kwargs(node, self.cache.layout_callables[attr])
+            else:
+                self._validate_latex_string_args(node, "manim_layout", attr)
+                if attr in self.cache.layout_callables:
+                    self._validate_layout_kwargs(node, self.cache.layout_callables[attr])
             return
 
         # Unwrap `.animate.<method>(...)` so animation builder calls check the target mobject class.

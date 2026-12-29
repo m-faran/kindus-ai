@@ -12,7 +12,12 @@ import pytest
 from manim_layout import (
     CaptionManager,
     STAGE_TOP,
+    _expand_latex_wrappers,
+    _normalize_inline_latex_to_unicode,
     _sample_curve_points,
+    _sanitize_latex_expression,
+    _should_render_equation_as_latex,
+    _split_equation_lines_tagged,
     layout_energy_stack,
     layout_flow_row,
     make_card,
@@ -460,4 +465,126 @@ def test_make_card_normalizes_literal_newlines_and_inline_latex() -> None:
 
     wave_card = make_card("Waves", r"c = \lambda \nu\n\nabla \cdot E = 0")
     assert wave_card[1][1].original_text == "c = λ ν\n∇ · E = 0"
+
+
+def test_double_escaped_latex_commands_repaired_while_preserving_line_breaks() -> None:
+    expr = r"f(x) = x^2 \\quad \\implies \\quad f'(1) = 2"
+    sanitized = _sanitize_latex_expression(expr)
+    assert sanitized == r"f(x) = x^2 \quad \implies \quad f'(1) = 2"
+    assert r"\\quad" not in sanitized
+    assert r"\\implies" not in sanitized
+
+    unicode_out = _normalize_inline_latex_to_unicode(expr)
+    assert unicode_out == "f(x) = x² ⇒ f'(1) = 2"
+    assert "quad" not in unicode_out
+    assert "implies" not in unicode_out
+    assert "\\" not in unicode_out
+
+    assert _sanitize_latex_expression(r"a \\ b") == r"a \\ b"
+    assert _sanitize_latex_expression(r"a \\\\") == r"a \\\\"
+    assert _sanitize_latex_expression("a \\\\\nb") == "a \\\\\nb"
+    assert _sanitize_latex_expression(r"a \\[4pt] b") == r"a \\[4pt] b"
+    assert _sanitize_latex_expression(r"a \\\\[4pt] b") == r"a \\\\[4pt] b"
+
+
+def test_tex_to_unicode_map_covers_arrows_and_operators() -> None:
+    cases = [
+        (r"a \implies b", "a ⇒ b"),
+        (r"a \Rightarrow b", "a ⇒ b"),
+        (r"a \Leftarrow b", "a ⇐ b"),
+        (r"a \iff b", "a ⇔ b"),
+        (r"a \longrightarrow b", "a → b"),
+        (r"a \longleftarrow b", "a ← b"),
+        (r"x \mapsto x^2", "x ↦ x²"),
+        (r"a \approx b", "a ≈ b"),
+        (r"a \propto b", "a ∝ b"),
+        (r"x \to \infty", "x → ∞"),
+        (r"a \pm b", "a ± b"),
+        (r"a \mp b", "a ∓ b"),
+        (r"a \cdot b", "a · b"),
+        (r"a \times b", "a × b"),
+        (r"a \div b", "a ÷ b"),
+    ]
+    for raw, expected in cases:
+        got = _normalize_inline_latex_to_unicode(raw)
+        assert got == expected, f"{raw!r} -> {got!r} != {expected!r}"
+        assert "\\" not in got
+
+
+def test_backslash_unicode_greek_sanitizes_and_normalizes_cleanly() -> None:
+    raw = r"\Δv / \Δt"
+    assert _normalize_inline_latex_to_unicode(raw) == "Δv / Δt"
+    sanitized = _sanitize_latex_expression(raw)
+    assert sanitized == r"\Delta v / \Delta t"
+    assert r"\\Delta" not in sanitized
+
+
+def test_expand_latex_wrappers_parenthesizes_compound_fractions() -> None:
+    assert _expand_latex_wrappers(r"\frac{x^2 - 1}{x - 1}") == "(x^2 - 1)/(x - 1)"
+    assert _normalize_inline_latex_to_unicode(r"\frac{x^2 - 1}{x - 1}") == "(x² - 1)/(x - 1)"
+    assert _expand_latex_wrappers(r"\frac{1}{2}") == "1/2"
+    assert _normalize_inline_latex_to_unicode(r"\frac{1}{2}") == "1/2"
+    assert _expand_latex_wrappers(r"\frac{a}{b}") == "a/b"
+    assert _normalize_inline_latex_to_unicode(r"\frac{a}{b}") == "a/b"
+    assert _expand_latex_wrappers(r"\frac{(x + 1)}{(x - 1)}") == "(x + 1)/(x - 1)"
+
+
+def test_equation_routing_keeps_prose_contractions_and_units_out_of_mathtex() -> None:
+    for prose_eq in (
+        "Ohm's Law: V = I R",
+        "v = 2 m/s, d = 24 m",
+        "slope = 0.25 A/V",
+        r"Negative logarithm: -\log_{10}[H_3O^+]",
+    ):
+        assert _should_render_equation_as_latex(prose_eq) is False, prose_eq
+        box = make_equation_box(prose_eq, max_width=8.0)
+        assert isinstance(box[1], Text), f"Expected Text for {prose_eq!r}, got {type(box[1])}"
+
+    assert make_equation_box("Ohm's Law: V = I R", max_width=8.0)[1].original_text == "Ohm's Law: V = I R"
+    assert make_equation_box("v = 2 m/s, d = 24 m", max_width=8.0)[1].original_text == "v = 2 m/s, d = 24 m"
+
+    mixed = r"pH = -\log_{10}[H_3O^+] (Negative logarithm base 10 of hydronium concentration)"
+    assert _should_render_equation_as_latex(mixed) is False
+    max_chars = int(max(18, round((4.7 - 0.85) * 7.5)))
+    tagged = _split_equation_lines_tagged(mixed, max_chars)
+    assert len(tagged) >= 2
+    assert tagged[0] == (r"pH = -\log_{10}[H_3O^+]", True)
+    assert all(is_tex is False for _, is_tex in tagged[1:])
+    assert " ".join(line for line, _ in tagged[1:]) == "(Negative logarithm base 10 of hydronium concentration)"
+
+    mixed_box = make_equation_box(mixed, max_width=4.7)
+    assert isinstance(mixed_box[1], VGroup)
+    assert isinstance(mixed_box[1].submobjects[0], MathTex)
+    assert all(isinstance(mob, Text) for mob in mixed_box[1].submobjects[1:])
+    prose_joined = " ".join(mob.original_text for mob in mixed_box[1].submobjects[1:])
+    assert "Negative logarithm base 10" in prose_joined
+    assert "of hydronium concentration" in prose_joined
+
+
+def test_non_unicode_subscripts_drop_underscore_without_corrupting_snake_case() -> None:
+    title_text = "Basic Solutions and the Ion Product Constant K_w"
+    assert _normalize_inline_latex_to_unicode(title_text) == (
+        "Basic Solutions and the Ion Product Constant Kw"
+    )
+    mixed = "K_b, F_g, v_y with scene_01 and my_var_name"
+    assert _normalize_inline_latex_to_unicode(mixed) == "Kb, Fg, vy with scene_01 and my_var_name"
+
+
+def test_make_title_and_make_card_repair_double_escaped_latex() -> None:
+    title = make_title(r"Derivative: f(x) = x^2 \\quad \\implies \\quad f'(1) = 2")
+    assert isinstance(title, Text)
+    assert title.original_text == "Derivative: f(x) = x² ⇒ f'(1) = 2"
+    assert "quad" not in title.original_text
+    assert "implies" not in title.original_text
+
+    card = make_card(
+        r"Free Energy \\Delta G",
+        r"x^2 \\quad \\implies \\quad 2x\n\\frac{a}{b}",
+    )
+    assert isinstance(card, VGroup)
+    assert len(card.submobjects) == 2
+    assert card[1][0].original_text == "Free Energy ΔG"
+    assert card[1][1].original_text == "x² ⇒ 2x\na/b"
+    assert "quad" not in card[1][1].original_text
+    assert "implies" not in card[1][1].original_text
 

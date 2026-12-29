@@ -143,6 +143,77 @@ def _handle_extract_contact_sheet(
     )
 
 
+def run_keyframe_vqa(
+    video: Path,
+    sandbox: RunSandbox,
+    *,
+    topic: str,
+    vqa_client: Any | None = None,
+    contact_sheet_path: Path | None = None,
+    scene_durations: list[float] | None = None,
+    single_scene: bool = True,
+    hold_intervals: list[tuple[float, float]] | None = None,
+    model: str | None = None,
+) -> tuple[dict[str, Any], list[ArtifactRef], str]:
+    artifacts: list[ArtifactRef] = []
+    rel_sheet: str | None = None
+    try:
+        result = visual_qa.inspect_video_keyframes(
+            video,
+            topic=topic,
+            model=model,
+            client=vqa_client,
+            contact_sheet_path=contact_sheet_path,
+            scene_durations=scene_durations,
+            single_scene=single_scene,
+            hold_intervals=hold_intervals,
+        )
+    except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+        if contact_sheet_path is not None and contact_sheet_path.exists():
+            sheet_ref = sandbox.register_existing_artifact(
+                "contact_sheet_png",
+                contact_sheet_path,
+                summary=f"Visual QA contact sheet for {video.name}",
+            )
+            artifacts.append(sheet_ref)
+            rel_sheet = sheet_ref.path
+        payload = {
+            "passed": None,
+            "error": str(exc),
+            "issues": [],
+            "suggested_fix": "",
+            "contact_sheet_path": rel_sheet,
+            "skipped_reason": f"Visual QA error: {exc}",
+        }
+        summary = f"Visual QA skipped for '{video.name}': {exc}"
+        return payload, artifacts, summary
+
+    if contact_sheet_path is not None and contact_sheet_path.exists():
+        sheet_ref = sandbox.register_existing_artifact(
+            "contact_sheet_png",
+            contact_sheet_path,
+            summary=f"Visual QA contact sheet for {video.name}",
+        )
+        artifacts.append(sheet_ref)
+        rel_sheet = sheet_ref.path
+
+    payload = {
+        "passed": result.passed,
+        "issues": list(result.issues)[:10],
+        "suggested_fix": result.suggested_fix,
+        "contact_sheet_path": rel_sheet,
+        "skipped_reason": result.skipped_reason,
+    }
+    if result.passed is True:
+        summary = f"Visual QA passed for '{video.name}'."
+    elif result.passed is False:
+        first_issue = result.issues[0] if result.issues else "layout defect detected"
+        summary = f"Visual QA failed for '{video.name}': {first_issue}"
+    else:
+        summary = f"Visual QA skipped for '{video.name}': {result.skipped_reason or 'unavailable'}"
+    return payload, artifacts, summary
+
+
 def _make_inspect_keyframes_handler(vqa_client: Any | None):
     def _handle_inspect_keyframes_vqa(
         args: InspectKeyframesVqaArgs,
@@ -163,42 +234,17 @@ def _make_inspect_keyframes_handler(vqa_client: Any | None):
             sheet_path = sandbox.resolve_path(args.contact_sheet_path)
 
         holds = _to_hold_tuples(args.hold_intervals)
-        result = visual_qa.inspect_video_keyframes(
+        payload, artifacts, summary = run_keyframe_vqa(
             video,
+            sandbox,
             topic=args.topic,
-            model=args.model,
-            client=vqa_client,
+            vqa_client=vqa_client,
             contact_sheet_path=sheet_path,
             scene_durations=args.scene_durations,
             single_scene=args.single_scene,
             hold_intervals=holds,
+            model=args.model,
         )
-
-        artifacts: list[ArtifactRef] = []
-        rel_sheet: str | None = None
-        if sheet_path is not None and sheet_path.exists():
-            sheet_ref = sandbox.register_existing_artifact(
-                "contact_sheet_png",
-                sheet_path,
-                summary=f"Visual QA contact sheet for {video.name}",
-            )
-            artifacts.append(sheet_ref)
-            rel_sheet = sheet_ref.path
-
-        payload = {
-            "passed": result.passed,
-            "issues": list(result.issues)[:10],
-            "suggested_fix": result.suggested_fix,
-            "contact_sheet_path": rel_sheet,
-            "skipped_reason": result.skipped_reason,
-        }
-        if result.passed is True:
-            summary = f"Visual QA passed for '{video.name}'."
-        elif result.passed is False:
-            first_issue = result.issues[0] if result.issues else "layout defect detected"
-            summary = f"Visual QA failed for '{video.name}': {first_issue}"
-        else:
-            summary = f"Visual QA skipped for '{video.name}': {result.skipped_reason or 'unavailable'}"
 
         return ToolObservation(
             call_id="",
@@ -386,4 +432,5 @@ __all__ = [
     "StitchLessonArgs",
     "SynthesizeAudioArgs",
     "register_media_tools",
+    "run_keyframe_vqa",
 ]

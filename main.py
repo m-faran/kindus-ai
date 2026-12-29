@@ -63,7 +63,7 @@ class AgentLessonRequest(BaseModel):
     provider: Literal["groq", "gemini"] | None = None
     model: str | None = None
     enable_tts: bool | None = None
-    enable_vqa: bool = False
+    enable_vqa: bool = True
     voice: str | None = None
     max_concurrency: int = Field(default=2, ge=1, le=2)
 

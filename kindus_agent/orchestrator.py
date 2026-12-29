@@ -55,8 +55,8 @@ ORCHESTRATOR_SYSTEM_PROMPT = """You are the Kindus Lead Orchestrator agent. Your
 
 Follow this workflow strictly:
 1. Ground first: On your first turn, call `search_curriculum` (using the topic, subject, and grade) and `recall_episodes` to anchor authoritative OpenStax facts and avoid known scene pitfalls. If `matched_tier` is `"abstained"` or `"subject_only"`, or if the topic spans multiple concepts, issue targeted follow-up `search_curriculum` sub-queries before planning.
-2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Lock ONE concrete worked example and keep its exact equations, symbols, numerical values, and color roles unchanged across all scenes (reinforcing the handoff in each scene's `transition_note`) so scenes never introduce competing examples or contradictory numbers. Every `SceneSpec` MUST include `beats`: 3 to 4 `SceneBeat` objects, each with 1 spoken sentence (`narration`, 12 to 22 words), a concise `caption` (<= 65 characters), and a specific `visual_action` describing what animates during that spoken sentence, alongside `narration_script` as the joined narration (<= 450 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
-3. Stitch and finish: Once scenes complete, call `stitch_lesson` with the ordered list of completed scene `video_path` values (`has_audio` matching `enable_tts`), then call `finish_lesson` with the stitched `video_path` and a concise summary of the finished lesson."""
+2. Plan and delegate: Design a coherent 3-scene (or 3-4 scene) `LessonPlan` with a consistent `StyleGuide` and `SharedContinuity` (canonical equations, key values, axes ranges, and entity roles). Lock ONE concrete worked example and keep its exact equations, symbols, numerical values, and color roles unchanged across all scenes (reinforcing the handoff in each scene's `transition_note`) so scenes never introduce competing examples or contradictory numbers. Keep every `scene_title` short and clean plain English/Unicode (<= 48 chars, no `Scene N:` prefix, no raw LaTeX backslashes, `$`, or underscores like `P_1`); keep captions and narration free of raw LaTeX or underscore notation (natural spoken words in `narration`, clean Unicode like `P₁V₁ = P₂V₂` in `caption`). Every `SceneSpec` MUST include `beats`: 3 to 4 `SceneBeat` objects, each with 1 spoken sentence (`narration`, 12 to 22 words), a concise `caption` (<= 65 characters), and a specific `visual_action` describing what animates during that spoken sentence, alongside `narration_script` as the joined narration (<= 450 characters) and a concise `caption_summary`. On initial delegation pass `lesson_plan` to `delegate_scene_worker` (bounded concurrency 2). If any scene fails, call `delegate_scene_worker` with `retry_scenes=[...]` containing ONLY the failed scene(s) (`lesson_plan=null`) so completed scenes are reused without re-rendering.
+3. Stitch and finish: Once all scenes complete, ALWAYS call `stitch_lesson` with the ordered list of completed scene `video_path` values (`has_audio` matching `enable_tts`), and then ALWAYS call `finish_lesson` with the stitched `video_path` and a concise summary of the finished lesson (never stop after delegation or stitching without calling `finish_lesson`)."""
 
 _ORCHESTRATOR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"```.*?```", re.DOTALL), "[redacted]"),
@@ -234,7 +234,7 @@ class LessonOrchestrator:
         worker_runner: WorkerRunner | None = None,
         vqa_client: Any | None = None,
         enable_tts: bool = True,
-        enable_vqa: bool = False,
+        enable_vqa: bool = True,
         voice: str | None = None,
         model_candidates: list[str] | None = None,
         status_callback: StatusCallback | None = None,
@@ -291,7 +291,18 @@ class LessonOrchestrator:
         with self._scene_badges_lock:
             scene_badge = self._scene_badges.get(scene_goal.run_id)
         worker_registry = ToolRegistry(worker_sandbox)
-        register_manim_tools(worker_registry, include_validate_tool=False)
+        vqa_topic = (
+            f"{scene_goal.topic} — {scene_goal.scene_title}"
+            if scene_goal.scene_title and scene_goal.scene_title != scene_goal.topic
+            else scene_goal.topic
+        )
+        register_manim_tools(
+            worker_registry,
+            include_validate_tool=False,
+            enable_vqa=self.enable_vqa,
+            vqa_client=self.vqa_client,
+            vqa_topic=vqa_topic,
+        )
         register_media_tools(worker_registry, vqa_client=self.vqa_client)
         worker_loop = AgentLoop(
             llm_client=self.llm_client,
@@ -556,6 +567,7 @@ class LessonOrchestrator:
                         "steps": 0,
                         "compactions": 0,
                         "rag_queries_count": 0,
+                        "tool_calls_total": 0,
                         "prism_counts": {},
                         "kv_cache_hit_ratio": 0.0,
                         "wall_seconds": 0.0,
@@ -716,6 +728,9 @@ class LessonOrchestrator:
                     "rag_queries_count": int(
                         worker_trace.get("rag_queries_count", loop_result.state.rag_queries_count)
                     ),
+                    "tool_calls_total": int(
+                        worker_trace.get("tool_calls_total", loop_result.state.tool_calls_total)
+                    ),
                     "prism_counts": dict(updated_summary.prism_counts),
                     "kv_cache_hit_ratio": float(worker_trace.get("kv_cache_hit_ratio", 0.0)),
                     "wall_seconds": float(
@@ -806,6 +821,7 @@ class LessonOrchestrator:
                             "steps": prev_summary.steps_used,
                             "compactions": prev_summary.compactions_used,
                             "rag_queries_count": 0,
+                            "tool_calls_total": 0,
                             "prism_counts": dict(prev_summary.prism_counts),
                             "kv_cache_hit_ratio": 0.0,
                             "wall_seconds": 0.0,
@@ -1240,8 +1256,9 @@ class LessonOrchestrator:
         ):
             if not candidate_rel:
                 ordered_paths = [
-                    str(s.video_artifact)
+                    s.video_artifact.path
                     for s in sorted(ctx.scenes, key=lambda item: item.scene_number)
+                    if s.video_artifact is not None
                 ]
                 all_muxed = bool(ctx.muxed_scene_paths) and all(
                     path in ctx.muxed_scene_paths for path in ordered_paths
@@ -1279,6 +1296,24 @@ class LessonOrchestrator:
         elif status == "completed" and not candidate_rel:
             status = "failed"
             error_msg = "Lesson completed without a stitched video artifact."
+
+        if status == "completed":
+            completed_nums = {
+                s.scene_number
+                for s in ctx.scenes
+                if s.status == "completed" and s.video_artifact is not None
+            }
+            expected_nums = sorted(
+                set(ctx.planned_scene_numbers) | {s.scene_number for s in ctx.scenes}
+            )
+            incomplete_nums = [num for num in expected_nums if num not in completed_nums]
+            if incomplete_nums:
+                status = "partial_success" if completed_nums else "failed"
+                missing_str = ", ".join(str(n) for n in incomplete_nums)
+                error_msg = (
+                    f"Incomplete lesson: {len(completed_nums)}/{len(expected_nums)} "
+                    f"planned scene(s) completed; incomplete/missing scene(s): {missing_str}."
+                )
 
         subsequent_usage = usage_log[1:]
         subsequent_prompt = sum(u.prompt_tokens for u in subsequent_usage)

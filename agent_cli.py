@@ -59,11 +59,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--voice", default=None, help="Optional Kokoro voice ID.")
-    parser.add_argument(
+
+    vqa_group = parser.add_mutually_exclusive_group()
+    vqa_group.add_argument(
         "--enable-vqa",
+        dest="enable_vqa",
         action="store_true",
-        default=False,
-        help="Enable multimodal Visual QA inside Scene Workers.",
+        default=True,
+        help="Enable multimodal Visual QA inside Scene Workers (default).",
+    )
+    vqa_group.add_argument(
+        "--no-vqa",
+        dest="enable_vqa",
+        action="store_false",
+        help="Disable multimodal Visual QA inside Scene Workers.",
     )
     parser.add_argument(
         "--max-concurrency",

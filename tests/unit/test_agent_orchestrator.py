@@ -1365,7 +1365,10 @@ def test_orchestrator_auto_stitches_when_wall_budget_expires_after_all_scenes_co
             wall_clock[0] = 950.0
         return res
 
+    captured_scene_paths: list[list[str]] = []
+
     def _fake_stitch(args, sandbox):
+        captured_scene_paths.append(list(args.scene_paths))
         out = sandbox.resolve_path("artifacts/lesson.mp4")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"stitched-all-3")
@@ -1396,6 +1399,9 @@ def test_orchestrator_auto_stitches_when_wall_budget_expires_after_all_scenes_co
     assert result.response.error is None
     assert result.video_path is not None
     assert Path(result.video_path).read_bytes() == b"stitched-all-3"
+    assert captured_scene_paths == [
+        ["artifacts/scene_01.mp4", "artifacts/scene_02.mp4", "artifacts/scene_03.mp4"]
+    ]
 
 
 def test_orchestrator_forwards_continuity_ledger_and_prior_scenes_across_initial_and_retry(
@@ -1540,5 +1546,228 @@ def test_orchestrator_forwards_continuity_ledger_and_prior_scenes_across_initial
 
     assert "worked example" in ORCHESTRATOR_SYSTEM_PROMPT.lower()
     assert "transition_note" in ORCHESTRATOR_SYSTEM_PROMPT
+
+
+def test_orchestrator_defaults_enable_vqa_true_and_forwards_to_tools_and_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import main as main_mod
+    import kindus_agent.orchestrator as orch_mod
+
+    sentinel_vqa_client = object()
+    llm_client = AgentLLMClient(_make_llm_config(), client=_ScriptedOpenAIClient([]))
+    orchestrator = LessonOrchestrator(
+        llm_client=llm_client,
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        vqa_client=sentinel_vqa_client,
+    )
+    assert orchestrator.enable_vqa is True
+
+    manim_calls: list[dict[str, Any]] = []
+    loop_calls: list[dict[str, Any]] = []
+
+    real_register_manim = orch_mod.register_manim_tools
+
+    def _spy_register_manim(registry: Any, **kwargs: Any) -> None:
+        manim_calls.append(dict(kwargs))
+        real_register_manim(registry, **kwargs)
+
+    class _SpyAgentLoop:
+        def __init__(self, **kwargs: Any) -> None:
+            loop_calls.append(dict(kwargs))
+            self._sandbox = kwargs["registry"].sandbox
+
+        def run(self, goal: AgentGoal, budget: AgentBudget | None = None) -> AgentLoopResult:
+            _ = budget
+            return _make_worker_result(goal, self._sandbox)
+
+    monkeypatch.setattr(orch_mod, "register_manim_tools", _spy_register_manim)
+    monkeypatch.setattr(orch_mod, "AgentLoop", _SpyAgentLoop)
+
+    worker_sb = RunSandbox("worker_vqa_check", base_dir=tmp_path / "workers")
+    goal = AgentGoal(
+        run_id="r_vqa_fwd",
+        topic="Boyle's Law",
+        subject="chemistry",
+        scene_number=1,
+        scene_title="Inverse Pressure-Volume",
+        visual_archetype="axes_plot",
+    )
+    orchestrator._run_default_worker(goal, worker_sb)
+
+    assert len(manim_calls) == 1
+    assert manim_calls[0]["enable_vqa"] is True
+    assert manim_calls[0]["vqa_client"] is sentinel_vqa_client
+    assert len(loop_calls) == 1
+    assert loop_calls[0]["enable_vqa"] is True
+
+    assert "finish_lesson" in ORCHESTRATOR_SYSTEM_PROMPT
+    assert "underscore" in ORCHESTRATOR_SYSTEM_PROMPT.lower()
+
+    req_default = main_mod.AgentLessonRequest(topic="Boyle's Law")
+    assert req_default.enable_vqa is True
+    req_opt_out = main_mod.AgentLessonRequest(topic="Boyle's Law", enable_vqa=False)
+    assert req_opt_out.enable_vqa is False
+
+    cli_parser = agent_cli.build_parser()
+    assert cli_parser.parse_args(["--topic", "Boyle's Law"]).enable_vqa is True
+    assert cli_parser.parse_args(["--topic", "Boyle's Law", "--enable-vqa"]).enable_vqa is True
+    assert cli_parser.parse_args(["--topic", "Boyle's Law", "--no-vqa"]).enable_vqa is False
+
+
+@pytest.mark.parametrize("scene3_status", ["budget_exceeded", "failed"])
+def test_finish_lesson_marks_partial_success_when_planned_scene_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scene3_status: str,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("c1", "search_curriculum", {"query": "Boyle's Law", "subject": "chemistry"})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": ["artifacts/scene_01.mp4", "artifacts/scene_02.mp4"],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Stitched 2 of 3 scenes after scene 3 dropped.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+
+    def _drop_scene_3_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        if goal.scene_number == 3:
+            return _make_worker_result(
+                goal,
+                sb,
+                status=scene3_status,
+                error=f"Scene 3 ended with {scene3_status}",
+            )
+        return _make_worker_result(goal, sb)
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=False,
+        worker_runner=_drop_scene_3_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        run_id=f"run_partial_{scene3_status}",
+    )
+
+    assert result.response.status == "partial_success"
+    assert result.response.error is not None
+    assert "3" in result.response.error
+    assert result.video_path is not None
+    assert Path(result.video_path).exists()
+
+
+def test_worker_traces_include_tool_calls_total(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("c1", "search_curriculum", {"query": "Boyle's Law", "subject": "chemistry"})
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("c2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "c4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "All 3 done."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    def _counting_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        res = _make_worker_result(goal, sb)
+        expected_calls = (goal.scene_number or 1) + 3
+        return res.model_copy(
+            update={"state": res.state.model_copy(update={"tool_calls_total": expected_calls})}
+        )
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=False,
+        worker_runner=_counting_worker,
+    )
+    result = orchestrator.run("Boyle's Law", subject="chemistry", grade="10", run_id="run_tools01")
+
+    assert result.response.status == "completed"
+    assert [wt["tool_calls_total"] for wt in result.trace["worker_traces"]] == [4, 5, 6]
+
+
 
 
