@@ -15,6 +15,7 @@ from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
 
 from agent import LLMConfig
 from db import CurriculumChunk
+from kindus_agent.context_engine import ContextLedger, estimate_tokens
 from kindus_agent.llm_client import AgentLLMClient
 from kindus_agent.loop import (
     AgentLoop,
@@ -22,6 +23,7 @@ from kindus_agent.loop import (
     LoopEvent,
     SCENE_WORKER_SYSTEM_PROMPT,
     SCHEMA_ERROR_KINDS,
+    _build_bootstrap_message,
     advance_phase,
 )
 from kindus_agent.tools.manim_tools import (
@@ -2167,6 +2169,277 @@ def test_tier2_checkpoint_preserves_all_worker_goal_fields(tmp_path: Path) -> No
     assert gac["recommended_primitives"] == ["make_title", "CaptionManager", "BeatClock"]
     assert gac["prior_scenes"] == goal.prior_scenes
     assert gac["total_scenes"] == 3
+
+
+def _make_heavy_four_beat_goal(*, include_facts: bool = True) -> AgentGoal:
+    beats = [
+        SceneBeat(
+            beat_id=idx,
+            narration=(
+                f"Beat {idx} explains how isothermal compression changes pressure and volume "
+                f"while temperature stays fixed at 300 K inside the sealed piston chamber "
+                f"and wall collision frequency increases inversely with volume."
+            ),
+            caption=f"Step {idx}: P{idx}V{idx} = 4.0 atm·L at constant T = 300 K",
+            visual_action=(
+                f"Animate piston moving to position {idx}, update pressure gauge needle, "
+                f"highlight state dot ({idx} L, {4.0 / idx:.2f} atm) on the P-V isotherm, "
+                f"and trace dashed projection lines to both axes cleanly."
+            ),
+            audio_duration_seconds=dur,
+        )
+        for idx, dur in enumerate((4.2, 4.5, 4.1, 3.8), start=1)
+    ]
+    facts_lines = [
+        "CURRICULUM FACTS:",
+        *[
+            (
+                f"- [OpenStax Chemistry 2e Ch. 9.{i}] At constant temperature and moles of gas, "
+                f"pressure is inversely proportional to volume (P1*V1 = P2*V2 = nRT); "
+                f"reducing volume from 4.0 L to 2.0 L doubles molecular collision rate against "
+                f"container walls and raises pressure from 1.0 atm to 2.0 atm."
+            )
+            for i in range(1, 16)
+        ],
+    ]
+    curriculum_facts = "\n".join(facts_lines) if include_facts else ""
+    if include_facts:
+        assert len(curriculum_facts) >= 3_500
+
+    return AgentGoal(
+        run_id="fix03_bootstrap_split",
+        topic="Boyle's Law and Isothermal Pressure-Volume Hyperbola",
+        subject="chemistry",
+        grade="11",
+        scene_number=2,
+        scene_title="Isothermal P-V Curve and Molecular Collisions",
+        visual_archetype="axes_plot",
+        visual_instructions=(
+            "Construct a clear pressure-versus-volume isotherm with four synchronized beats, "
+            "showing exact numerical readouts at V = 4 L, 2 L, 1.33 L, and 1 L. "
+            + (
+                "Keep title, curve labels, equation box, and caption well separated across "
+                "all three layout zones while preserving exact color roles from Scene 1. "
+                * 14
+            )
+        ),
+        caption_summary=(
+            "Four-beat derivation linking microscopic wall collisions to the macroscopic "
+            "hyperbolic P = k / V curve at constant temperature T = 300 K."
+        ),
+        narration_script=" ".join(b.narration for b in beats) + (" " + "Explain each state transition with exact numerical readouts and units. " * 12),
+        beats=beats,
+        target_duration_seconds=16.6,
+        style_guide=StyleGuide(
+            primary_color="BLUE",
+            accent_color="ORANGE",
+            secondary_color="TEAL",
+            entity_colors={
+                "gas_particles": "BLUE",
+                "piston_wall": "GRAY_B",
+                "pressure_curve": "ORANGE",
+                "state_markers": "YELLOW",
+            },
+            notation_conventions=[
+                "Use Unicode subscripts P₁, V₁, P₂, V₂ in captions and Text labels.",
+                "Reserve make_math exclusively for equations P_1 V_1 = P_2 V_2 and P = 4.0 / V.",
+                "Maintain generous whitespace between axes, equation box, and bottom caption bar.",
+            ],
+        ),
+        shared_continuity=SharedContinuity(
+            canonical_equations=["P_1 V_1 = P_2 V_2", "P V = n R T", "P = 4.0 / V"],
+            key_values={
+                "P1": "1.0 atm",
+                "V1": "4.0 L",
+                "P2": "2.0 atm",
+                "V2": "2.0 L",
+                "T": "300 K",
+                "nR_T": "4.0 atm*L",
+            },
+            axes_range="V in [0.5, 5.0] L, P in [0.0, 5.0] atm",
+            entity_roles={
+                "gas_particles": "BLUE",
+                "piston_wall": "GREY",
+                "pressure_curve": "ORANGE",
+                "state_markers": "YELLOW",
+            },
+        ),
+        transition_note=(
+            "Continue directly from Scene 1's sealed piston cylinder where V1 = 4.0 L and P1 = 1.0 atm "
+            "were established, mapping each compression snapshot onto the hyperbolic isotherm."
+        ),
+        recommended_primitives=[
+            "Axes",
+            "Dot",
+            "DashedLine",
+            "make_title",
+            "make_equation_box",
+            "CaptionManager",
+            "BeatClock",
+        ],
+        prior_scenes=[
+            (
+                "Scene 1 (Sealed Piston Setup): Introduced a 4.0 L cylinder at 1.0 atm and 300 K "
+                "with blue gas particles colliding against a movable grey piston wall. "
+                + ("Verified continuity markers and axis units. " * 6)
+            ),
+            (
+                "Scene 1b (Collision Frequency Recap): Showed qualitatively that halving chamber "
+                "volume doubles wall impacts per second while average kinetic energy stays fixed. "
+                + ("Preserved canonical symbol table across transitions. " * 6)
+            ),
+        ],
+        total_scenes=3,
+        curriculum_facts=curriculum_facts,
+    )
+
+
+def test_bootstrap_splits_budget_for_heavy_scene_task_and_curriculum_facts(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix03_bootstrap_split", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 0, "total": 0},
+                "duration_seconds": 16.6,
+            }
+        ],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "b1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_02"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "b2",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_02.mp4",
+                            "summary": "Rendered 4-beat Boyle's law scene with grounded facts.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        persist_episode=False,
+    )
+    goal = _make_heavy_four_beat_goal(include_facts=True)
+    result = loop.run(
+        goal,
+        budget=AgentBudget(max_steps=4, working_context_tokens=16_000),
+    )
+    assert result.state.phase == "COMPLETED"
+
+    messages = scripted.recorded_requests[0]["messages"]
+    slot1 = messages[1]["content"]
+    assert isinstance(slot1, str)
+    assert estimate_tokens(slot1) <= 2_000
+    assert "\n...[truncated to bootstrap budget]" not in slot1
+
+    parts = slot1.split("\n\n", 2)
+    assert len(parts) == 3
+    assert parts[0] == "[SCENE_TASK]"
+    parsed_task = json.loads(parts[1])
+    assert len(parsed_task["beats"]) == 4
+    assert [b["beat_id"] for b in parsed_task["beats"]] == [1, 2, 3, 4]
+    assert [b["audio_duration_seconds"] for b in parsed_task["beats"]] == [4.2, 4.5, 4.1, 3.8]
+
+    preserved_facts = parts[2]
+    assert len(preserved_facts) >= 400
+    assert "OpenStax" in preserved_facts
+
+
+def test_build_bootstrap_message_direct_ledger_and_empty_facts_contract() -> None:
+    goal_with_facts = _make_heavy_four_beat_goal(include_facts=True)
+    ledger = ContextLedger(
+        system_prompt=SCENE_WORKER_SYSTEM_PROMPT,
+        bootstrap_max_tokens=2_000,
+    )
+    ledger.set_bootstrap(
+        _build_bootstrap_message(
+            goal_with_facts,
+            scene_label="scene_02",
+            enable_tts=True,
+            enable_vqa=True,
+            bootstrap_max_tokens=2_000,
+        )
+    )
+    messages = ledger.build_messages()
+    slot1 = messages[1]["content"]
+    assert estimate_tokens(slot1) <= 2_000
+    assert "\n...[truncated to bootstrap budget]" not in slot1
+    header, task_json, preserved_facts = slot1.split("\n\n", 2)
+    assert header == "[SCENE_TASK]"
+    parsed = json.loads(task_json)
+    assert len(parsed["beats"]) == 4
+    assert len(preserved_facts) >= 400
+    assert preserved_facts.endswith(".")
+
+    single_para_facts = " ".join(
+        f"OpenStax sentence {i} explains that isothermal compression keeps P*V constant at 4.0 atm*L."
+        for i in range(1, 55)
+    )
+    assert len(single_para_facts) >= 3_500
+    goal_para = goal_with_facts.model_copy(update={"curriculum_facts": single_para_facts})
+    para_ledger = ContextLedger(
+        system_prompt=SCENE_WORKER_SYSTEM_PROMPT,
+        bootstrap_max_tokens=2_000,
+    )
+    para_ledger.set_bootstrap(
+        _build_bootstrap_message(
+            goal_para,
+            scene_label="scene_02",
+            enable_tts=True,
+            enable_vqa=True,
+            bootstrap_max_tokens=2_000,
+        )
+    )
+    para_slot1 = para_ledger.build_messages()[1]["content"]
+    assert estimate_tokens(para_slot1) <= 2_000
+    assert "\n...[truncated to bootstrap budget]" not in para_slot1
+    _, para_json, para_facts = para_slot1.split("\n\n", 2)
+    assert len(json.loads(para_json)["beats"]) == 4
+    assert len(para_facts) >= 400
+    assert para_facts.endswith(".")
+
+    goal_no_facts = _make_heavy_four_beat_goal(include_facts=False)
+    tight_ledger = ContextLedger(
+        system_prompt=SCENE_WORKER_SYSTEM_PROMPT,
+        bootstrap_max_tokens=1_000,
+    )
+    tight_ledger.set_bootstrap(
+        _build_bootstrap_message(
+            goal_no_facts,
+            scene_label="scene_02",
+            enable_tts=False,
+            enable_vqa=False,
+            bootstrap_max_tokens=1_000,
+        )
+    )
+    no_facts_slot1 = tight_ledger.build_messages()[1]["content"]
+    assert estimate_tokens(no_facts_slot1) <= 1_000
+    assert "\n...[truncated to bootstrap budget]" not in no_facts_slot1
+    assert no_facts_slot1.startswith("[SCENE_TASK]\n\n")
+    no_facts_payload = json.loads(no_facts_slot1.split("\n\n", 1)[1])
+    assert len(no_facts_payload["beats"]) == 4
+
+
 
 
 

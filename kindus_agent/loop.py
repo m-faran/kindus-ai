@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -11,7 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from kindus_agent.context_engine import ContextLedger
+from kindus_agent.context_engine import ContextLedger, estimate_tokens
 from kindus_agent.llm_client import AgentLLMClient
 from kindus_agent.memory.episodic import (
     EpisodeRecord,
@@ -355,12 +356,181 @@ def _initial_open_work(
     return items
 
 
+_BOOTSTRAP_CHARS_PER_TOKEN = 3.5
+
+
+def _trim_str(value: str, max_chars: int) -> str:
+    if len(value) <= max_chars:
+        return value
+    if max_chars <= 3:
+        return value[: max(0, max_chars)]
+    return value[: max_chars - 3].rstrip() + "..."
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _join_bootstrap(task_json: str, facts: str) -> str:
+    if facts:
+        return f"[SCENE_TASK]\n\n{task_json}\n\n{facts}"
+    return f"[SCENE_TASK]\n\n{task_json}"
+
+
+def _trim_facts_at_boundary(text: str, max_tokens: int) -> str:
+    if max_tokens <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= max_tokens:
+        return text
+
+    max_chars = max(0, int(max_tokens * _BOOTSTRAP_CHARS_PER_TOKEN))
+    window = text[:max_chars]
+    min_keep = max_chars // 2
+
+    candidate = ""
+    nl_pos = window.rfind("\n")
+    if nl_pos >= min_keep:
+        candidate = window[:nl_pos].rstrip()
+    else:
+        sentence_ends = [m.end() for m in re.finditer(r"[.!?](?:\s|$)", window)]
+        if sentence_ends and sentence_ends[-1] >= min_keep:
+            candidate = window[: sentence_ends[-1]].rstrip()
+        else:
+            ws_pos = window.rfind(" ")
+            if ws_pos >= min_keep:
+                candidate = window[:ws_pos].rstrip()
+            else:
+                candidate = window.rstrip()
+
+    while candidate and estimate_tokens(candidate) > max_tokens:
+        candidate = candidate[:-8].rstrip()
+    return candidate
+
+
+def _trim_nested_strings(obj: Any, max_chars: int) -> None:
+    if isinstance(obj, dict):
+        for key, value in list(obj.items()):
+            if isinstance(value, str) and len(value) > max_chars:
+                obj[key] = _trim_str(value, max_chars)
+            elif isinstance(value, (dict, list)):
+                _trim_nested_strings(value, max_chars)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            if isinstance(item, str) and len(item) > max_chars:
+                obj[idx] = _trim_str(item, max_chars)
+            elif isinstance(item, (dict, list)):
+                _trim_nested_strings(item, max_chars)
+
+
+def _fit_bootstrap_task_payload(
+    payload: dict[str, Any],
+    facts: str,
+    max_tokens: int,
+) -> str:
+    fitted = copy.deepcopy(payload)
+
+    def _serialize() -> str:
+        return _compact_json(fitted)
+
+    def _fits(serialized: str) -> bool:
+        return estimate_tokens(_join_bootstrap(serialized, facts)) <= max_tokens
+
+    serialized = _serialize()
+    if _fits(serialized):
+        return serialized
+
+    for cap in (600, 320, 160, 80):
+        for key in ("narration_script", "visual_instructions", "caption_summary", "transition_note"):
+            val = fitted.get(key)
+            if isinstance(val, str) and len(val) > cap:
+                fitted[key] = _trim_str(val, cap)
+                serialized = _serialize()
+                if _fits(serialized):
+                    return serialized
+        prior_scenes = fitted.get("prior_scenes")
+        if isinstance(prior_scenes, list) and prior_scenes:
+            changed = False
+            for idx, item in enumerate(prior_scenes):
+                if isinstance(item, str) and len(item) > cap:
+                    prior_scenes[idx] = _trim_str(item, cap)
+                    changed = True
+            if changed:
+                serialized = _serialize()
+                if _fits(serialized):
+                    return serialized
+
+    beats = fitted.get("beats")
+    if isinstance(beats, list) and beats:
+        for cap in (200, 120, 72, 40):
+            changed = False
+            for beat in beats:
+                if not isinstance(beat, dict):
+                    continue
+                for field_name in ("narration", "visual_action", "caption"):
+                    val = beat.get(field_name)
+                    if isinstance(val, str) and len(val) > cap:
+                        beat[field_name] = _trim_str(val, cap)
+                        changed = True
+            if changed:
+                serialized = _serialize()
+                if _fits(serialized):
+                    return serialized
+
+    for cap in (180, 90, 48):
+        for section_key in ("shared_continuity", "style_guide"):
+            section = fitted.get(section_key)
+            if isinstance(section, dict):
+                _trim_nested_strings(section, cap)
+                serialized = _serialize()
+                if _fits(serialized):
+                    return serialized
+
+    prior_scenes = fitted.get("prior_scenes")
+    if isinstance(prior_scenes, list):
+        while prior_scenes:
+            prior_scenes.pop(0)
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+
+    optional_drop_order = (
+        "narration_script",
+        "prior_scenes",
+        "recommended_primitives",
+        "transition_note",
+        "caption_summary",
+        "style_guide",
+    )
+    for key in optional_drop_order:
+        if key == "narration_script" and not fitted.get("beats"):
+            continue
+        if key in fitted:
+            del fitted[key]
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+
+    for key in ("visual_instructions", "narration_script"):
+        val = fitted.get(key)
+        if isinstance(val, str) and len(val) > 32:
+            fitted[key] = _trim_str(val, 32)
+    if isinstance(beats, list):
+        for beat in beats:
+            if isinstance(beat, dict):
+                for field_name in ("narration", "visual_action", "caption"):
+                    val = beat.get(field_name)
+                    if isinstance(val, str) and len(val) > 20:
+                        beat[field_name] = _trim_str(val, 20)
+    return _serialize()
+
+
 def _build_bootstrap_message(
     goal: AgentGoal,
     *,
     scene_label: str,
     enable_tts: bool,
     enable_vqa: bool,
+    bootstrap_max_tokens: int | None = None,
 ) -> str:
     scene_number = goal.scene_number if goal.scene_number is not None else 1
     payload: dict[str, Any] = {
@@ -395,13 +565,40 @@ def _build_bootstrap_message(
     if goal.total_scenes is not None:
         payload["total_scenes"] = goal.total_scenes
 
-    sections = [
-        "[SCENE_TASK]",
-        json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2),
-    ]
-    if goal.curriculum_facts.strip():
-        sections.append(goal.curriculum_facts.strip())
-    return "\n\n".join(sections)
+    facts = goal.curriculum_facts.strip()
+    pretty_json = json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2)
+    pretty_msg = _join_bootstrap(pretty_json, facts)
+    if bootstrap_max_tokens is None or estimate_tokens(pretty_msg) <= bootstrap_max_tokens:
+        return pretty_msg
+
+    compact_json = _compact_json(payload)
+    compact_msg = _join_bootstrap(compact_json, facts)
+    if estimate_tokens(compact_msg) <= bootstrap_max_tokens:
+        return compact_msg
+
+    trimmed_facts = ""
+    if facts:
+        desired_facts_budget = min(700, max(200, int(bootstrap_max_tokens * 0.30)))
+        max_facts_share = max(1, int(bootstrap_max_tokens * 0.45))
+        reserved_facts = min(desired_facts_budget, max_facts_share)
+        leftover_after_compact = (
+            bootstrap_max_tokens - estimate_tokens(_join_bootstrap(compact_json, "")) - 2
+        )
+        facts_budget = min(
+            estimate_tokens(facts),
+            max(reserved_facts, leftover_after_compact),
+        )
+        trimmed_facts = _trim_facts_at_boundary(facts, facts_budget)
+
+    fitted_task_json = _fit_bootstrap_task_payload(payload, trimmed_facts, bootstrap_max_tokens)
+    result = _join_bootstrap(fitted_task_json, trimmed_facts)
+    if trimmed_facts and estimate_tokens(result) > bootstrap_max_tokens:
+        remaining_tokens = (
+            bootstrap_max_tokens - estimate_tokens(_join_bootstrap(fitted_task_json, "")) - 2
+        )
+        trimmed_facts = _trim_facts_at_boundary(trimmed_facts, max(0, remaining_tokens))
+        result = _join_bootstrap(fitted_task_json, trimmed_facts)
+    return result
 
 
 def _extract_prism_total(prism_counts: dict[str, Any]) -> tuple[dict[str, int], int]:
@@ -861,6 +1058,7 @@ class AgentLoop:
                 scene_label=scene_label,
                 enable_tts=self.enable_tts,
                 enable_vqa=self.enable_vqa,
+                bootstrap_max_tokens=bootstrap_cap,
             )
         )
 
