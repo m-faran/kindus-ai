@@ -25,6 +25,18 @@ _TRUNCATION_SUFFIX = "\n...[truncated to bootstrap budget]"
 _BUDGET_WARNING_THRESHOLD = 0.75
 _MAX_EXTERNALIZED_SUMMARY_CHARS = 240
 _BULKY_TOOL_CONTENT_CHARS = 320
+_PROTECTED_GOAL_KEYS = frozenset(
+    {
+        "topic",
+        "subject",
+        "scene_label",
+        "lesson_topic",
+        "target_duration_seconds",
+        "beats",
+        "completed_scenes",
+        "planned_scene_numbers",
+    }
+)
 
 
 def _canonical_json(obj: Any) -> str:
@@ -117,6 +129,183 @@ def _truncate_to_token_budget(text: str, max_tokens: int) -> str:
         keep_chars = max(0, keep_chars - 8)
         candidate = text[:keep_chars].rstrip() + _TRUNCATION_SUFFIX
     return candidate
+
+
+def _trim_str(value: str, max_chars: int) -> str:
+    if len(value) <= max_chars:
+        return value
+    if max_chars <= 3:
+        return value[: max(0, max_chars)]
+    return value[: max_chars - 3].rstrip() + "..."
+
+
+def _payload_fits(payload: dict[str, Any], max_tokens: int) -> bool:
+    return estimate_tokens(_canonical_json(payload)) <= max_tokens
+
+
+def _shrink_list_from_front(
+    items: list[Any],
+    payload: dict[str, Any],
+    max_tokens: int,
+) -> bool:
+    if _payload_fits(payload, max_tokens):
+        return True
+    if not items:
+        return False
+    saved = items.copy()
+    items.clear()
+    if not _payload_fits(payload, max_tokens):
+        return False
+    lo, hi = 0, len(saved)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        items[:] = saved[-mid:] if mid > 0 else []
+        if _payload_fits(payload, max_tokens):
+            lo = mid
+        else:
+            hi = mid - 1
+    items[:] = saved[-lo:] if lo > 0 else []
+    return True
+
+
+def _trim_top_level_strings(mapping: dict[str, Any], max_chars: int) -> None:
+    for key, value in list(mapping.items()):
+        if isinstance(value, str) and len(value) > max_chars:
+            mapping[key] = _trim_str(value, max_chars)
+
+
+def _trim_nested_strings(obj: Any, max_chars: int) -> None:
+    if isinstance(obj, dict):
+        for key, value in list(obj.items()):
+            if isinstance(value, str):
+                if len(value) > max_chars:
+                    obj[key] = _trim_str(value, max_chars)
+            elif isinstance(value, (dict, list)):
+                _trim_nested_strings(value, max_chars)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            if isinstance(item, str):
+                if len(item) > max_chars:
+                    obj[idx] = _trim_str(item, max_chars)
+            elif isinstance(item, (dict, list)):
+                _trim_nested_strings(item, max_chars)
+
+
+def _fit_checkpoint_payload(payload: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+    fitted = copy.deepcopy(payload)
+    if _payload_fits(fitted, max_tokens):
+        return fitted
+
+    facts = fitted.get("curriculum_facts")
+    if isinstance(facts, list) and facts:
+        for cap in (240, 120):
+            for idx, item in enumerate(facts):
+                if isinstance(item, str):
+                    facts[idx] = _trim_str(item, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+        if _shrink_list_from_front(facts, fitted, max_tokens):
+            return fitted
+
+    artifacts = fitted.get("verified_artifacts")
+    if isinstance(artifacts, list) and artifacts:
+        for cap in (120, 60):
+            for item in artifacts:
+                if isinstance(item, dict) and isinstance(item.get("summary"), str):
+                    item["summary"] = _trim_str(item["summary"], cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+        if _shrink_list_from_front(artifacts, fitted, max_tokens):
+            return fitted
+
+    reflexions = fitted.get("active_reflexions")
+    if isinstance(reflexions, list) and reflexions:
+        for cap in (160, 80):
+            for item in reflexions:
+                if isinstance(item, dict):
+                    for field in ("root_cause", "do_not_repeat", "next_action"):
+                        if isinstance(item.get(field), str):
+                            item[field] = _trim_str(item[field], cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+        if _shrink_list_from_front(reflexions, fitted, max_tokens):
+            return fitted
+
+    goal = fitted.get("goal_and_constraints")
+    continuity = fitted.get("shared_continuity")
+    for cap in (400, 200, 120):
+        if isinstance(goal, dict):
+            _trim_top_level_strings(goal, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+        if isinstance(continuity, dict):
+            _trim_top_level_strings(continuity, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+
+    for cap in (240, 120, 60, 32):
+        if isinstance(goal, dict):
+            _trim_nested_strings(goal, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+        if isinstance(continuity, dict):
+            _trim_nested_strings(continuity, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+
+    open_work = fitted.get("open_work")
+    if isinstance(open_work, list) and open_work:
+        for idx, item in enumerate(open_work):
+            if isinstance(item, str):
+                open_work[idx] = _trim_str(item, 100)
+        if _payload_fits(fitted, max_tokens):
+            return fitted
+        if _shrink_list_from_front(open_work, fitted, max_tokens):
+            return fitted
+
+    if isinstance(continuity, dict):
+        by_size = sorted(
+            continuity.keys(),
+            key=lambda k: len(_canonical_json(continuity[k])),
+            reverse=True,
+        )
+        for key in by_size:
+            value = continuity[key]
+            if isinstance(value, list) and _shrink_list_from_front(value, fitted, max_tokens):
+                return fitted
+        for key in by_size:
+            del continuity[key]
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+
+    if isinstance(goal, dict):
+        non_protected = sorted(
+            (k for k in goal.keys() if k not in _PROTECTED_GOAL_KEYS),
+            key=lambda k: len(_canonical_json(goal[k])),
+            reverse=True,
+        )
+        for key in non_protected:
+            value = goal[key]
+            if isinstance(value, list) and _shrink_list_from_front(value, fitted, max_tokens):
+                return fitted
+            del goal[key]
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+
+        protected_present = sorted(
+            (k for k in goal.keys() if k in _PROTECTED_GOAL_KEYS),
+            key=lambda k: len(_canonical_json(goal[k])),
+            reverse=True,
+        )
+        for key in protected_present:
+            value = goal[key]
+            if isinstance(value, list) and _shrink_list_from_front(value, fitted, max_tokens):
+                return fitted
+            del goal[key]
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+
+    return fitted
 
 
 def _group_turns(entries: list[_HistoryEntry]) -> list[list[_HistoryEntry]]:
@@ -486,12 +675,17 @@ class ContextLedger:
         )
         checkpoint_payload = checkpoint_model.model_dump(mode="json")
 
+        header = f"[COMPACTION_CHECKPOINT epoch={self._epoch}]\n"
+        slot1_budget = min(self.bootstrap_max_tokens, max(256, low_water // 2))
+        raw_slot1 = header + _canonical_json(checkpoint_payload)
+        if estimate_tokens(raw_slot1) > slot1_budget:
+            payload_budget = max(1, slot1_budget - estimate_tokens(header))
+            checkpoint_payload = _fit_checkpoint_payload(checkpoint_payload, payload_budget)
+            raw_slot1 = header + _canonical_json(checkpoint_payload)
+
         self._slot1_message = {
             "role": "user",
-            "content": (
-                f"[COMPACTION_CHECKPOINT epoch={self._epoch}]\n"
-                + _canonical_json(checkpoint_payload)
-            ),
+            "content": raw_slot1,
         }
         self._history = kept_entries
         self._budget_warning_emitted = False

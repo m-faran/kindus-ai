@@ -497,3 +497,146 @@ def test_ephemeral_images_retire_cleanly_without_breaking_prefix_hash() -> None:
     assert any(fake_data_url in json.dumps(m) for m in ledger.build_messages())
     ledger.compact(_sample_checkpoint(), force_epoch=True)
     assert not any(fake_data_url in json.dumps(m) for m in ledger.build_messages())
+
+
+def test_tier2_caps_oversized_checkpoint_slot1_within_low_water() -> None:
+    working_context = 16_000
+    low_water = int(working_context * 0.35)
+    bootstrap_max = 2_000
+    slot1_budget = min(bootstrap_max, max(256, low_water // 2))
+
+    ledger = ContextLedger(
+        "Static system prompt.",
+        _sample_tools_order_a(),
+        working_context_tokens=working_context,
+        high_water_ratio=0.70,
+        low_water_ratio=0.35,
+        keep_recent_turns=2,
+        bootstrap_max_tokens=bootstrap_max,
+    )
+    ledger.set_bootstrap("Initial bootstrap.")
+
+    for turn in range(1, 5):
+        call_id = f"c_{turn}"
+        ledger.append_assistant_message(
+            f"Step {turn}",
+            tool_calls=[
+                ToolCallRequest(
+                    call_id=call_id,
+                    name="search_curriculum",
+                    arguments_json=json.dumps({"query": f"q{turn}"}),
+                )
+            ],
+        )
+        ledger.append_tool_observation(
+            ToolObservation(
+                call_id=call_id,
+                tool_name="search_curriculum",
+                ok=True,
+                summary=f"Retrieved {turn}",
+            )
+        )
+
+    beats = [
+        {
+            "beat_index": idx,
+            "duration_seconds": dur,
+            "narration_segment": f"Beat {idx} narration explaining Hooke's law spring force. " * 12,
+            "visual_action": f"Beat {idx} animates spring compression and force vector. " * 12,
+        }
+        for idx, dur in enumerate([6.0, 6.5, 5.5, 6.5], start=1)
+    ]
+
+    oversized_checkpoint = CompactionCheckpoint(
+        goal_and_constraints={
+            "topic": "Hooke's Law",
+            "subject": "physics",
+            "target_duration_seconds": 24.5,
+            "beats": beats,
+            "visual_instructions": ("Draw a spring-mass oscillator with labeled restoring force. " * 60),
+            "narration_script": ("When a spring is stretched by displacement x, F equals -kx. " * 60),
+            "caption_summary": ("Hooke's law linear restoring force summary. " * 40),
+        },
+        shared_continuity={
+            "canonical_equations": ["F = -k x", "U = 1/2 k x^2"],
+            "axes_range": "x in [-4, 4]",
+            "color_notes": ("Keep spring BLUE and force vector RED across all scenes. " * 40),
+        },
+        verified_artifacts=[
+            ArtifactRef(
+                artifact_id=f"art_{i:02d}",
+                kind="manim_source",
+                path=f"output/agent_runs/run_1/artifacts/art_{i:02d}.py",
+                sha256="b" * 64,
+                summary=f"Artifact {i} detailed build report: " + ("layout verified cleanly " * 25),
+                byte_size=14_000 + i,
+            )
+            for i in range(12)
+        ],
+        open_work=[f"Verify beat {i} timing and PRISM bounding boxes" for i in range(1, 5)],
+        active_reflexions=[
+            ReflexionNote(
+                failure_kind=f"prism_overlap_{i}",
+                root_cause=f"Attempt {i} label collided with spring coil. " * 10,
+                do_not_repeat=f"Do not place label at y=-1.{i} near tick marks. " * 10,
+                next_action=f"Shift label above mass block with buff=0.35 on try {i}. " * 10,
+                step_index=i,
+            )
+            for i in range(10)
+        ],
+        curriculum_facts=[
+            f"OpenStax Ch.16 Fact {i}: " + ("The restoring force of an ideal spring is F = -kx. " * 25)
+            for i in range(12)
+        ],
+        epoch=1,
+        compacted_turn_count=4,
+    )
+
+    res = ledger.compact(oversized_checkpoint, force_epoch=True)
+
+    assert res.tier_used == "tier2"
+    assert res.dropped_pinned_fields == []
+    assert res.tokens_after <= low_water
+    assert ledger.needs_compaction() is False
+    assert res.elapsed_ms < 50.0
+
+    messages = ledger.build_messages()
+    header, json_body = messages[1]["content"].split("\n", 1)
+    assert header == "[COMPACTION_CHECKPOINT epoch=1]"
+    assert estimate_tokens(messages[1]["content"]) <= slot1_budget
+
+    parsed = json.loads(json_body)
+    for pinned_field in COMPACTION_PINNED_FIELDS:
+        assert pinned_field in parsed
+    assert parsed["goal_and_constraints"]["target_duration_seconds"] == 24.5
+    assert [b["duration_seconds"] for b in parsed["goal_and_constraints"]["beats"]] == [
+        6.0,
+        6.5,
+        5.5,
+        6.5,
+    ]
+
+
+def test_fit_checkpoint_payload_respects_priority_and_tight_budget() -> None:
+    from kindus_agent.context_engine import _canonical_json, _fit_checkpoint_payload
+
+    cp = _sample_checkpoint(epoch=1).model_dump(mode="json")
+    cp["curriculum_facts"] = [f"Fact {i}: " + ("restoring force " * 80) for i in range(6)]
+    snapshot = json.dumps(cp, sort_keys=True)
+
+    fitted = _fit_checkpoint_payload(cp, max_tokens=400)
+    assert json.dumps(cp, sort_keys=True) == snapshot
+    assert estimate_tokens(_canonical_json(fitted)) <= 400
+    for pinned_field in COMPACTION_PINNED_FIELDS:
+        assert pinned_field in fitted
+    assert fitted["verified_artifacts"] == cp["verified_artifacts"]
+    assert fitted["active_reflexions"] == cp["active_reflexions"]
+    assert fitted["goal_and_constraints"] == cp["goal_and_constraints"]
+
+    tight_cp = _sample_checkpoint(epoch=2).model_dump(mode="json")
+    tight_cp["goal_and_constraints"]["extra_notes"] = "Z" * 10_000
+    tight_cp["shared_continuity"]["verbose_log"] = "Y" * 10_000
+    tight_fitted = _fit_checkpoint_payload(tight_cp, max_tokens=256)
+    assert estimate_tokens(_canonical_json(tight_fitted)) <= 256
+    for pinned_field in COMPACTION_PINNED_FIELDS:
+        assert pinned_field in tight_fitted
