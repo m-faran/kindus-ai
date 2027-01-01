@@ -967,9 +967,45 @@ class LessonOrchestrator:
         step_count: int,
         total_tokens: int,
     ) -> CompactionCheckpoint:
+        planned_specs = [
+            {
+                "scene_number": spec.scene_number,
+                "title": _sanitize_for_orchestrator(spec.scene_title, max_chars=100) or "",
+                "visual_archetype": spec.visual_archetype,
+                "caption_summary": (
+                    _sanitize_for_orchestrator(spec.caption_summary, max_chars=160) or ""
+                ),
+            }
+            for _, spec in sorted(ctx.planned_specs.items())
+        ]
+        scenes_by_num: dict[int, SceneArtifactSummary] = {
+            num: entry[0] for num, entry in ctx.completed_scene_results.items()
+        }
+        for scene in ctx.scenes:
+            scenes_by_num[scene.scene_number] = scene
+        completed_scenes = []
+        for scene_num in sorted(scenes_by_num):
+            scene = scenes_by_num[scene_num]
+            if scene.status == "completed":
+                raw_summary: str | None = (
+                    ctx.completed_scene_summaries.get(scene_num) or scene.scene_title
+                )
+            else:
+                raw_summary = scene.error or scene.scene_title
+            completed_scenes.append(
+                {
+                    "scene_number": scene.scene_number,
+                    "status": scene.status,
+                    "video_path": (
+                        scene.video_artifact.path if scene.video_artifact is not None else None
+                    ),
+                    "summary": _sanitize_for_orchestrator(raw_summary, max_chars=180) or "",
+                }
+            )
         goal_and_constraints: dict[str, Any] = {
             "run_id": ctx.run_id,
             "topic": ctx.topic,
+            "lesson_topic": ctx.lesson_topic or ctx.topic,
             "subject": ctx.subject,
             "grade": ctx.grade,
             "enable_tts": ctx.tts_active,
@@ -977,6 +1013,12 @@ class LessonOrchestrator:
             "max_concurrency": ctx.effective_concurrency,
             "remaining_steps": max(0, self.max_steps - step_count),
             "remaining_tokens": max(0, self.max_tokens - total_tokens),
+            "rag_queries_count": ctx.rag_queries_count,
+            "rag_filter_tiers": list(ctx.rag_filter_tiers),
+            "planned_scene_numbers": list(ctx.planned_scene_numbers),
+            "planned_specs": planned_specs,
+            "completed_scenes": completed_scenes,
+            "latest_stitched_path": ctx.latest_stitched_path,
         }
         shared_continuity: dict[str, Any] = (
             ctx.shared_continuity.model_dump(mode="json")

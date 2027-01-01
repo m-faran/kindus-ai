@@ -37,6 +37,7 @@ from kindus_agent.types import (
     AgentGoal,
     AgentRunResponse,
     AgentRunState,
+    COMPACTION_PINNED_FIELDS,
     SceneArtifactSummary,
     ToolObservation,
 )
@@ -1767,6 +1768,225 @@ def test_worker_traces_include_tool_calls_total(
 
     assert result.response.status == "completed"
     assert [wt["tool_calls_total"] for wt in result.trace["worker_traces"]] == [4, 5, 6]
+
+
+def test_tier2_checkpoint_preserves_orchestrator_plan_and_scene_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scene_attempts: dict[int, int] = {}
+
+    def _flaky_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        scene_num = goal.scene_number or 1
+        scene_attempts[scene_num] = scene_attempts.get(scene_num, 0) + 1
+        if scene_num == 2 and scene_attempts[scene_num] == 1:
+            return _make_worker_result(
+                goal,
+                sb,
+                status="failed",
+                error=(
+                    "Traceback (most recent call last):\n"
+                    '  File "scene_02.py", line 44, in construct\n'
+                    "from manim import *; class GeneratedScene(Scene): pass\n"
+                    "RuntimeError: layout failed"
+                ),
+            )
+        res = _make_worker_result(goal, sb)
+        if scene_num == 1:
+            return res.model_copy(
+                update={
+                    "state": res.state.model_copy(
+                        update={
+                            "final_summary": (
+                                "Rendered Boyle scene 1 cleanly. "
+                                "from manim import *; class GeneratedScene(Scene): pass"
+                            )
+                        }
+                    )
+                }
+            )
+        return res
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                content="Step 1: Ground Boyle's law facts. " + ("g " * 3_600),
+                tool_calls=[
+                    _tool_call(
+                        "o1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry"},
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 2: Recall episodes. " + ("r " * 2_000),
+                tool_calls=[
+                    _tool_call(
+                        "o2",
+                        "recall_episodes",
+                        {"query": "Boyle's Law", "subject": "chemistry"},
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 3: Delegate initial 3-scene lesson plan.",
+                tool_calls=[_tool_call("o3", "delegate_scene_worker", {"lesson_plan": plan})],
+            ),
+            _fake_completion(
+                content="Step 4: Retry only failed scene 2.",
+                tool_calls=[
+                    _tool_call(
+                        "o4",
+                        "delegate_scene_worker",
+                        {"retry_scenes": [plan["scenes"][1]]},
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 5: Stitch all completed scenes. " + ("s " * 3_400),
+                tool_calls=[
+                    _tool_call(
+                        "o5",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 6: Finish lesson.",
+                tool_calls=[
+                    _tool_call(
+                        "o6",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Finished Boyle's law lesson after compaction.",
+                        },
+                    )
+                ],
+            ),
+        ]
+    )
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=False,
+        working_context_tokens=10_000,
+        max_compactions=3,
+        worker_runner=_flaky_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        run_id="fix02_orch_compact",
+    )
+
+    assert result.response.status == "completed"
+    assert result.trace["slot0_sha256_drift_count"] == 0
+
+    tier2_events = [
+        ev for ev in result.trace["compaction_events"] if ev["tier_used"] == "tier2"
+    ]
+    assert len(tier2_events) >= 2, (
+        f"Expected at least 2 Tier-2 compactions (post-delegate & post-stitch), "
+        f"got: {result.trace['compaction_events']}"
+    )
+    for ev in tier2_events:
+        assert ev["dropped_pinned_fields"] == []
+
+    checkpoints_by_turn: list[tuple[int, dict[str, Any]]] = []
+    seen_epochs: set[int] = set()
+    for turn_idx, req in enumerate(scripted.recorded_requests, start=1):
+        slot1 = req["messages"][1]["content"]
+        if isinstance(slot1, str) and slot1.startswith("[COMPACTION_CHECKPOINT epoch="):
+            _, json_blob = slot1.split("\n", 1)
+            cp = json.loads(json_blob)
+            if cp["epoch"] not in seen_epochs:
+                seen_epochs.add(cp["epoch"])
+                checkpoints_by_turn.append((turn_idx, cp))
+
+    assert len(checkpoints_by_turn) >= 2
+    for (prev_turn, _), (next_turn, _) in zip(checkpoints_by_turn, checkpoints_by_turn[1:]):
+        assert next_turn - prev_turn > 1, (
+            f"Back-to-back compactions detected across turns {[t for t, _ in checkpoints_by_turn]}"
+        )
+
+    first_cp = checkpoints_by_turn[0][1]
+    for pinned in COMPACTION_PINNED_FIELDS:
+        assert pinned in first_cp
+    first_gac = first_cp["goal_and_constraints"]
+    assert first_gac["lesson_topic"] == "Boyle's Law P1V1 = P2V2"
+    assert first_gac["rag_queries_count"] == 1
+    assert first_gac["rag_filter_tiers"] == ["subject_grade"]
+    assert first_gac["planned_scene_numbers"] == [1, 2, 3]
+    assert first_gac["planned_specs"] == [
+        {
+            "scene_number": 1,
+            "title": "Boyle Scene 1",
+            "visual_archetype": "two_panel_comparison",
+            "caption_summary": "Scene 1: P1 V1 equals P2 V2.",
+        },
+        {
+            "scene_number": 2,
+            "title": "Boyle Scene 2",
+            "visual_archetype": "axes_plot",
+            "caption_summary": "Scene 2: P1 V1 equals P2 V2.",
+        },
+        {
+            "scene_number": 3,
+            "title": "Boyle Scene 3",
+            "visual_archetype": "particle_motion",
+            "caption_summary": "Scene 3: P1 V1 equals P2 V2.",
+        },
+    ]
+    assert len(first_gac["completed_scenes"]) == 3
+    by_scene_first = {item["scene_number"]: item for item in first_gac["completed_scenes"]}
+    assert by_scene_first[1]["status"] == "completed"
+    assert by_scene_first[1]["video_path"] == "artifacts/scene_01.mp4"
+    assert "Rendered Boyle scene 1 cleanly" in by_scene_first[1]["summary"]
+    assert by_scene_first[2]["status"] == "failed"
+    assert by_scene_first[2]["video_path"] is None
+    assert by_scene_first[3]["status"] == "completed"
+    assert by_scene_first[3]["video_path"] == "artifacts/scene_03.mp4"
+    assert first_gac["latest_stitched_path"] is None
+
+    final_cp = checkpoints_by_turn[-1][1]
+    final_gac = final_cp["goal_and_constraints"]
+    assert final_gac["latest_stitched_path"] == "artifacts/lesson.mp4"
+    by_scene_final = {item["scene_number"]: item for item in final_gac["completed_scenes"]}
+    assert [by_scene_final[i]["status"] for i in (1, 2, 3)] == [
+        "completed",
+        "completed",
+        "completed",
+    ]
+    assert [by_scene_final[i]["video_path"] for i in (1, 2, 3)] == [
+        "artifacts/scene_01.mp4",
+        "artifacts/scene_02.mp4",
+        "artifacts/scene_03.mp4",
+    ]
+
+    serialized_checkpoints = json.dumps([cp for _, cp in checkpoints_by_turn], ensure_ascii=False)
+    assert "class GeneratedScene" not in serialized_checkpoints
+    assert "from manim import" not in serialized_checkpoints
+    assert "Traceback (most recent call last)" not in serialized_checkpoints
 
 
 

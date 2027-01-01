@@ -44,6 +44,8 @@ from kindus_agent.types import (
     AgentBudget,
     AgentGoal,
     AgentRunState,
+    COMPACTION_PINNED_FIELDS,
+    SceneBeat,
     SharedContinuity,
     StyleGuide,
     ToolObservation,
@@ -1977,6 +1979,194 @@ def test_frontier_timeout_fallback_to_cheap_model_counts_toward_frontier_cap(
         "gemini-3.5-flash-lite",
         "gemini-3.5-flash-lite",
     ]
+
+
+def test_tier2_checkpoint_preserves_all_worker_goal_fields(tmp_path: Path) -> None:
+    sandbox = RunSandbox("fix02_worker_compact", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Axis label collided with legend"],
+            },
+            {
+                "ok": True,
+                "prism_counts": {"overlap": 0, "total": 0},
+                "violations": [],
+            },
+        ],
+    )
+    semantic = _make_fake_semantic_memory(
+        facts_text=(
+            "OpenStax Physics: Hooke's law states F = -kx for ideal elastic springs. "
+            + ("detail " * 80)
+        )
+    )
+    episodic = _InMemoryEpisodicMemory()
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                content="Step 1: Search OpenStax curriculum. " + ("x " * 2_800),
+                tool_calls=[
+                    _tool_call(
+                        "f1",
+                        "search_curriculum",
+                        {"query": "Hooke's law restoring force", "subject": "physics"},
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 2: Compile axes plot. " + ("y " * 1_200),
+                tool_calls=[_tool_call("f2", "compile_axes_plot", _axes_spec_args())],
+            ),
+            _fake_completion(
+                content="Step 3: First render attempt with overlap.",
+                tool_calls=[
+                    _tool_call(
+                        "f3",
+                        "render_scene_guarded",
+                        {
+                            "artifact_path": "artifacts/scene_01_compiled.py",
+                            "scene_label": "scene_02",
+                        },
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 4: Re-render cleanly after compaction.",
+                tool_calls=[
+                    _tool_call(
+                        "f4",
+                        "render_scene_guarded",
+                        {
+                            "artifact_path": "artifacts/scene_01_compiled.py",
+                            "scene_label": "scene_02",
+                        },
+                    )
+                ],
+            ),
+            _fake_completion(
+                content="Step 5: Finish scene.",
+                tool_calls=[
+                    _tool_call(
+                        "f5",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_02.mp4",
+                            "summary": "Completed scene 2 cleanly after Tier-2 compaction.",
+                        },
+                    )
+                ],
+            ),
+        ]
+    )
+    llm = AgentLLMClient(_make_llm_config(), client=scripted)
+    loop = AgentLoop(
+        llm_client=llm,
+        registry=registry,
+        semantic_memory=semantic,
+        episodic_memory=episodic,  # type: ignore[arg-type]
+        keep_recent_turns=1,
+    )
+
+    beats = [
+        SceneBeat(
+            beat_id=1,
+            narration="Plot the linear restoring force F equals minus k x.",
+            caption="F = -kx (k = 10 N/m)",
+            visual_action="Draw straight line through origin from x=-2 to x=2.",
+            audio_duration_seconds=3.2,
+        ),
+        SceneBeat(
+            beat_id=2,
+            narration="Shade the triangular area to show elastic potential energy.",
+            caption="U = 0.5 k x^2",
+            visual_action="Shade right triangle under force curve between 0 and 2.",
+            audio_duration_seconds=3.8,
+        ),
+    ]
+    goal = AgentGoal(
+        run_id="fix02_worker_compact",
+        topic="Hooke's law restoring force F = -kx",
+        subject="physics",
+        grade="12",
+        scene_number=2,
+        scene_title="Hooke's Law Force Plot",
+        visual_archetype="axes_plot",
+        visual_instructions="Plot F = -kx with k = 10 N/m and shade the work triangle.",
+        caption_summary="Linear Hooke's law force vs displacement.",
+        narration_script=(
+            "Plot the linear restoring force F equals minus k x. "
+            "Shade the triangular area to show elastic potential energy."
+        ),
+        beats=beats,
+        target_duration_seconds=7.0,
+        transition_note="Continue directly from Scene 1 spring setup using k = 10 N/m.",
+        recommended_primitives=["make_title", "CaptionManager", "BeatClock"],
+        prior_scenes=["Scene 1 (Spring Setup): Introduced k = 10 N/m and equilibrium x = 0."],
+        total_scenes=3,
+        style_guide=StyleGuide(primary_color="BLUE", accent_color="ORANGE"),
+        shared_continuity=SharedContinuity(
+            canonical_equations=["F = -kx"],
+            key_values={"k": "10 N/m"},
+            axes_range="x in [-2, 2], F in [-20, 20]",
+            entity_roles={"spring": "BLUE", "force_arrow": "ORANGE"},
+        ),
+    )
+
+    result = loop.run(
+        goal,
+        budget=AgentBudget(
+            max_steps=10,
+            max_compactions=3,
+            working_context_tokens=12_000,
+        ),
+    )
+
+    assert result.state.phase == "COMPLETED"
+    assert result.trace["slot0_sha256_drift_count"] == 0
+
+    tier2_events = [
+        ev for ev in result.trace["compaction_events"] if ev["tier_used"] == "tier2"
+    ]
+    assert tier2_events, f"Expected Tier 2 epoch compaction, got: {result.trace['compaction_events']}"
+    assert tier2_events[0]["dropped_pinned_fields"] == []
+
+    compact_steps = [
+        entry["step_index"]
+        for entry in result.trace["phase_history"]
+        if entry["to_phase"] == "COMPACTING"
+    ]
+    for prev_step, next_step in zip(compact_steps, compact_steps[1:]):
+        assert next_step - prev_step > 1, f"Back-to-back compactions on steps {compact_steps}"
+
+    post_compaction_checkpoint: dict[str, Any] | None = None
+    for req in reversed(scripted.recorded_requests):
+        slot1 = req["messages"][1]["content"]
+        if isinstance(slot1, str) and slot1.startswith("[COMPACTION_CHECKPOINT epoch="):
+            _, json_blob = slot1.split("\n", 1)
+            post_compaction_checkpoint = json.loads(json_blob)
+            break
+
+    assert post_compaction_checkpoint is not None
+    for pinned in COMPACTION_PINNED_FIELDS:
+        assert pinned in post_compaction_checkpoint
+
+    gac = post_compaction_checkpoint["goal_and_constraints"]
+    assert gac["scene_label"] == "scene_02"
+    assert gac["visual_instructions"] == goal.visual_instructions
+    assert gac["caption_summary"] == goal.caption_summary
+    assert gac["narration_script"] == goal.narration_script
+    assert gac["beats"] == [b.model_dump(mode="json") for b in beats]
+    assert gac["target_duration_seconds"] == 7.0
+    assert gac["transition_note"] == goal.transition_note
+    assert gac["recommended_primitives"] == ["make_title", "CaptionManager", "BeatClock"]
+    assert gac["prior_scenes"] == goal.prior_scenes
+    assert gac["total_scenes"] == 3
 
 
 

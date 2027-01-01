@@ -637,22 +637,42 @@ def _build_checkpoint(
     epoch: int,
     enable_tts: bool,
     enable_vqa: bool,
+    scene_label: str | None = None,
 ) -> CompactionCheckpoint:
     goal = state.goal
+    scene_number = goal.scene_number if goal.scene_number is not None else 1
+    resolved_scene_label = scene_label or f"scene_{scene_number:02d}"
     total_tokens = state.total_prompt_tokens + state.total_completion_tokens
     goal_and_constraints: dict[str, Any] = {
         "run_id": state.run_id,
         "topic": goal.topic,
         "subject": goal.subject,
         "grade": goal.grade,
-        "scene_number": goal.scene_number if goal.scene_number is not None else 1,
+        "scene_number": scene_number,
         "scene_title": goal.scene_title or goal.topic,
+        "scene_label": resolved_scene_label,
         "visual_archetype": goal.visual_archetype or "process_flow",
+        "visual_instructions": goal.visual_instructions,
+        "caption_summary": goal.caption_summary,
         "enable_tts": enable_tts,
         "enable_vqa": enable_vqa,
         "remaining_steps": max(0, state.budget.max_steps - state.step_count),
         "remaining_tokens": max(0, state.budget.max_tokens - total_tokens),
     }
+    if goal.narration_script:
+        goal_and_constraints["narration_script"] = goal.narration_script
+    if goal.beats:
+        goal_and_constraints["beats"] = [b.model_dump(mode="json") for b in goal.beats]
+    if goal.target_duration_seconds is not None:
+        goal_and_constraints["target_duration_seconds"] = goal.target_duration_seconds
+    if goal.transition_note:
+        goal_and_constraints["transition_note"] = goal.transition_note
+    if goal.recommended_primitives:
+        goal_and_constraints["recommended_primitives"] = list(goal.recommended_primitives)
+    if goal.prior_scenes:
+        goal_and_constraints["prior_scenes"] = list(goal.prior_scenes)
+    if goal.total_scenes is not None:
+        goal_and_constraints["total_scenes"] = goal.total_scenes
     shared_continuity: dict[str, Any] = (
         goal.shared_continuity.model_dump(mode="json")
         if goal.shared_continuity is not None
@@ -1422,6 +1442,7 @@ class AgentLoop:
                     epoch=ledger.epoch + 1,
                     enable_tts=self.enable_tts,
                     enable_vqa=self.enable_vqa,
+                    scene_label=scene_label,
                 )
                 comp_result = ledger.compact(checkpoint)
                 if comp_result.tier_used != "none":
