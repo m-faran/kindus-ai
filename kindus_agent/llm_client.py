@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 RateLimitKind = Literal["rpm", "rpd", "unknown"]
+ToolStripMode = Literal["strict", "strict_and_additional_properties"]
 
 DEFAULT_MODEL_MIN_INTERVAL_S: dict[str, float] = {
     "gemini-helium": 13.0,
@@ -263,6 +264,7 @@ class AgentLLMClient:
         self._cooldown_until: dict[tuple[str, str], float] = {}
         self._failure_streak: dict[tuple[str, str], int] = {}
         self._last_request_at: dict[str, float] = {}
+        self._model_tool_strip_mode: dict[str, ToolStripMode] = {}
         self._exhausted_models: set[str] = (
             exhausted_models if exhausted_models is not None else set()
         )
@@ -278,6 +280,7 @@ class AgentLLMClient:
             self._failure_streak.clear()
             self._exhausted_models.clear()
             self._last_request_at.clear()
+            self._model_tool_strip_mode.clear()
 
     def _min_interval_for(self, candidate: str) -> float:
         if not self._model_min_interval_s:
@@ -524,21 +527,43 @@ class AgentLLMClient:
                 "temperature": temperature,
                 "timeout": self._resolve_timeout(candidate),
             }
+            applied_mode: ToolStripMode | None = None
             if tools:
-                kwargs["tools"] = tools
-                kwargs["tool_choice"] = tool_choice
+                with self._lock:
+                    applied_mode = self._model_tool_strip_mode.get(candidate)
 
-            try:
-                return self.client.chat.completions.create(**kwargs)
-            except BadRequestError as exc:
-                err_lower = str(exc).lower()
-                if tools and ("strict" in err_lower or "additionalproperties" in err_lower):
-                    kwargs["tools"] = _strip_strict_fields(
-                        tools,
-                        strip_additional_properties="additionalproperties" in err_lower,
-                    )
+            while True:
+                if tools:
+                    if applied_mode is None:
+                        kwargs["tools"] = tools
+                    else:
+                        kwargs["tools"] = _strip_strict_fields(
+                            tools,
+                            strip_additional_properties=(
+                                applied_mode == "strict_and_additional_properties"
+                            ),
+                        )
+                    kwargs["tool_choice"] = tool_choice
+
+                try:
                     return self.client.chat.completions.create(**kwargs)
-                raise
+                except BadRequestError as exc:
+                    if not tools or applied_mode == "strict_and_additional_properties":
+                        raise
+                    err_lower = str(exc).lower()
+                    if "additionalproperties" in err_lower:
+                        next_mode: ToolStripMode = "strict_and_additional_properties"
+                    elif "strict" in err_lower and applied_mode is None:
+                        next_mode = "strict"
+                    else:
+                        raise
+                    with self._lock:
+                        existing = self._model_tool_strip_mode.get(candidate)
+                        if existing == "strict_and_additional_properties":
+                            applied_mode = existing
+                        else:
+                            self._model_tool_strip_mode[candidate] = next_mode
+                            applied_mode = next_mode
 
         response, model_used, latency_ms = self._run_with_fallback(
             role_label=role_label,
@@ -642,5 +667,6 @@ __all__ = [
     "DEFAULT_MODEL_MIN_INTERVAL_S",
     "LLMToolTurnResult",
     "RateLimitKind",
+    "ToolStripMode",
     "classify_rate_limit",
 ]

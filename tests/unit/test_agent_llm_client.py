@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -762,4 +764,204 @@ def test_shared_exhausted_models_persists_rpd_across_clients() -> None:
     )
     assert r2.model_used == "gemini-3.8-flash"
     assert calls_c2 == ["gemini-3.8-flash"]
+
+
+def _strict_tools_payload() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "validate_scene_code",
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"code": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+
+def test_chat_with_tools_caches_strict_strip_mode_across_turns() -> None:
+    bad_requests = 0
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        nonlocal bad_requests
+        tool_fn = kwargs["tools"][0]["function"]
+        if "strict" in tool_fn:
+            bad_requests += 1
+            raise _http_error(BadRequestError, 400, "Invalid schema: strict is not supported")
+        return _fake_completion(content="ok")
+
+    fake_sdk, completions = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    for turn in range(5):
+        res = llm.chat_with_tools(
+            messages=[{"role": "user", "content": f"turn {turn}"}],
+            tools=_strict_tools_payload(),
+            role_label="Worker",
+            model_candidates=["worker-primary"],
+            slot0_sha256="slot0hash",
+        )
+        assert res.content == "ok"
+        assert res.usage.slot0_sha256 == "slot0hash"
+
+    assert bad_requests == 1
+    assert len(completions.create_calls) == 6
+    assert "strict" in completions.create_calls[0]["tools"][0]["function"]
+    for call in completions.create_calls[1:]:
+        assert "strict" not in call["tools"][0]["function"]
+
+
+def test_chat_with_tools_upgrades_cached_strip_mode_and_avoids_infinite_retry() -> None:
+    reject_additional_properties = False
+    always_reject_even_stripped = False
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        tool_fn = kwargs["tools"][0]["function"]
+        if always_reject_even_stripped:
+            raise _http_error(
+                BadRequestError,
+                400,
+                "Invalid schema: additionalProperties still rejected",
+            )
+        if "strict" in tool_fn:
+            raise _http_error(BadRequestError, 400, "Invalid schema: strict is not supported")
+        if reject_additional_properties and "additionalProperties" in tool_fn["parameters"]:
+            raise _http_error(
+                BadRequestError,
+                400,
+                "Invalid schema: additionalProperties is not supported",
+            )
+        return _fake_completion(content="ok")
+
+    fake_sdk, completions = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "turn 1"}],
+        tools=_strict_tools_payload(),
+        model_candidates=["worker-primary"],
+    )
+    assert len(completions.create_calls) == 2
+    assert "strict" not in completions.create_calls[1]["tools"][0]["function"]
+    assert "additionalProperties" in completions.create_calls[1]["tools"][0]["function"]["parameters"]
+
+    reject_additional_properties = True
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "turn 2"}],
+        tools=_strict_tools_payload(),
+        model_candidates=["worker-primary"],
+    )
+    assert len(completions.create_calls) == 4
+    assert "strict" not in completions.create_calls[2]["tools"][0]["function"]
+    assert "additionalProperties" in completions.create_calls[2]["tools"][0]["function"]["parameters"]
+    assert "strict" not in completions.create_calls[3]["tools"][0]["function"]
+    assert "additionalProperties" not in completions.create_calls[3]["tools"][0]["function"]["parameters"]
+
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "turn 3"}],
+        tools=_strict_tools_payload(),
+        model_candidates=["worker-primary"],
+    )
+    assert len(completions.create_calls) == 5
+    assert "additionalProperties" not in completions.create_calls[4]["tools"][0]["function"]["parameters"]
+
+    always_reject_even_stripped = True
+    with pytest.raises(BadRequestError):
+        llm.chat_with_tools(
+            messages=[{"role": "user", "content": "turn 4"}],
+            tools=_strict_tools_payload(),
+            model_candidates=["worker-primary"],
+        )
+    assert len(completions.create_calls) == 6
+
+
+def test_chat_with_tools_shares_cached_strip_mode_across_threads() -> None:
+    counter_lock = threading.Lock()
+    bad_requests = 0
+
+    def handler(kwargs: dict[str, Any]) -> Any:
+        nonlocal bad_requests
+        tool_fn = kwargs["tools"][0]["function"]
+        if "strict" in tool_fn or "additionalProperties" in tool_fn["parameters"]:
+            with counter_lock:
+                bad_requests += 1
+            raise _http_error(
+                BadRequestError,
+                400,
+                "Invalid schema: strict and additionalProperties are not supported",
+            )
+        return _fake_completion(content="ok")
+
+    fake_sdk, completions = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    wave1_barrier = threading.Barrier(6)
+
+    def run_wave1(idx: int) -> str:
+        wave1_barrier.wait()
+        return llm.chat_with_tools(
+            messages=[{"role": "user", "content": f"w1-{idx}"}],
+            tools=_strict_tools_payload(),
+            model_candidates=["worker-primary"],
+        ).content
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert list(pool.map(run_wave1, range(6))) == ["ok"] * 6
+
+    bad_after_wave1 = bad_requests
+    calls_after_wave1 = len(completions.create_calls)
+    assert bad_after_wave1 >= 1
+
+    wave2_barrier = threading.Barrier(6)
+
+    def run_wave2(idx: int) -> str:
+        wave2_barrier.wait()
+        return llm.chat_with_tools(
+            messages=[{"role": "user", "content": f"w2-{idx}"}],
+            tools=_strict_tools_payload(),
+            model_candidates=["worker-primary"],
+        ).content
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert list(pool.map(run_wave2, range(6))) == ["ok"] * 6
+
+    assert bad_requests == bad_after_wave1
+    assert len(completions.create_calls) == calls_after_wave1 + 6
+
+
+def test_reset_cooldowns_clears_cached_tool_strip_mode() -> None:
+    def handler(kwargs: dict[str, Any]) -> Any:
+        tool_fn = kwargs["tools"][0]["function"]
+        if "strict" in tool_fn:
+            raise _http_error(BadRequestError, 400, "Invalid schema: strict is not supported")
+        return _fake_completion(content="ok")
+
+    fake_sdk, completions = _fake_client(create_handler=handler)
+    llm = AgentLLMClient(_make_config(), client=fake_sdk)
+
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "1"}],
+        tools=_strict_tools_payload(),
+        model_candidates=["worker-primary"],
+    )
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "2"}],
+        tools=_strict_tools_payload(),
+        model_candidates=["worker-primary"],
+    )
+    assert len(completions.create_calls) == 3
+
+    llm.reset_cooldowns()
+    llm.chat_with_tools(
+        messages=[{"role": "user", "content": "3"}],
+        tools=_strict_tools_payload(),
+        model_candidates=["worker-primary"],
+    )
+    assert len(completions.create_calls) == 5
+    assert "strict" in completions.create_calls[3]["tools"][0]["function"]
+    assert "strict" not in completions.create_calls[4]["tools"][0]["function"]
 
