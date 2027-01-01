@@ -1632,5 +1632,70 @@ def test_benchmark_batches_share_exhausted_models_across_topics(
     assert "gemini-4-hydrogen" in ablation_seen[1]
 
 
+def test_worker_kv_cache_hit_ratio_telemetry_extraction_and_aggregation(
+    tmp_path: Path,
+) -> None:
+    from benchmark import (
+        _aggregate_agent_telemetry,
+        _empty_agent_telemetry,
+        _extract_agent_telemetry,
+    )
+
+    empty = _empty_agent_telemetry()
+    assert empty["kv_cache_hit_ratio"] == 0.0
+    assert empty["worker_kv_cache_hit_ratio"] == 0.0
+
+    direct_result = _make_fake_orchestrator_result(
+        tmp_path / "direct.mp4",
+        run_id="fix06_direct",
+        kv_ratio=0.72,
+    )
+    direct_result.response.telemetry["worker_kv_cache_hit_ratio"] = 0.6125
+    direct_result.trace["worker_kv_cache_hit_ratio"] = 0.6125
+
+    direct_extracted = _extract_agent_telemetry(direct_result)
+    assert direct_extracted["kv_cache_hit_ratio"] == 0.72
+    assert direct_extracted["worker_kv_cache_hit_ratio"] == 0.6125
+
+    fallback_result = _make_fake_orchestrator_result(
+        tmp_path / "fallback.mp4",
+        run_id="fix06_fallback",
+        kv_ratio=0.48,
+    )
+    fallback_result.response.telemetry.pop("worker_kv_cache_hit_ratio", None)
+    fallback_result.trace.pop("worker_kv_cache_hit_ratio", None)
+    fallback_result.trace["worker_traces"] = [
+        {
+            "scene_number": 1,
+            "tool_calls_total": 4,
+            "kv_cache_hit_ratio": 0.5,
+            "subsequent_prompt_tokens": 10_000,
+            "subsequent_cached_tokens": 5_000,
+            "models_used": ["gemini-3.5-flash-lite"],
+        },
+        {
+            "scene_number": 2,
+            "tool_calls_total": 3,
+            "kv_cache_hit_ratio": 0.0,
+            "subsequent_prompt_tokens": 1_000,
+            "subsequent_cached_tokens": 0,
+            "models_used": ["gemini-3.5-flash-lite"],
+        },
+    ]
+
+    fallback_extracted = _extract_agent_telemetry(fallback_result)
+    assert fallback_extracted["kv_cache_hit_ratio"] == 0.48
+    assert fallback_extracted["worker_kv_cache_hit_ratio"] == 0.4545
+
+    empty_agg = _aggregate_agent_telemetry([])
+    assert empty_agg["mean_kv_cache_hit_ratio"] == 0.0
+    assert empty_agg["mean_worker_kv_cache_hit_ratio"] == 0.0
+
+    agg = _aggregate_agent_telemetry([direct_extracted, fallback_extracted])
+    assert agg["mean_kv_cache_hit_ratio"] == round((0.72 + 0.48) / 2, 4)
+    assert agg["mean_worker_kv_cache_hit_ratio"] == round((0.6125 + 0.4545) / 2, 4)
+
+
+
 
 

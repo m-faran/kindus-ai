@@ -10,7 +10,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -124,6 +124,29 @@ def _prism_total(prism_counts: dict[str, int]) -> int:
     if "total" in prism_counts:
         return max(0, int(prism_counts["total"]))
     return sum(max(0, int(v)) for k, v in prism_counts.items() if k != "total")
+
+
+def _compute_worker_kv_cache_hit_ratio(worker_traces: Sequence[dict[str, Any]]) -> float:
+    total_prompt = sum(
+        int(wt.get("subsequent_prompt_tokens", 0) or 0)
+        for wt in worker_traces
+        if isinstance(wt, dict)
+    )
+    total_cached = sum(
+        int(wt.get("subsequent_cached_tokens", 0) or 0)
+        for wt in worker_traces
+        if isinstance(wt, dict)
+    )
+    if total_prompt > 0:
+        return round(total_cached / total_prompt, 4)
+    non_zero_ratios = [
+        float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0)
+        for wt in worker_traces
+        if isinstance(wt, dict) and float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0) > 0.0
+    ]
+    if non_zero_ratios:
+        return round(sum(non_zero_ratios) / len(non_zero_ratios), 4)
+    return 0.0
 
 
 def _recover_overflow_payload(
@@ -570,6 +593,8 @@ class LessonOrchestrator:
                         "tool_calls_total": 0,
                         "prism_counts": {},
                         "kv_cache_hit_ratio": 0.0,
+                        "subsequent_prompt_tokens": 0,
+                        "subsequent_cached_tokens": 0,
                         "wall_seconds": 0.0,
                         "episode_id": None,
                         "models_used": [],
@@ -733,6 +758,12 @@ class LessonOrchestrator:
                     ),
                     "prism_counts": dict(updated_summary.prism_counts),
                     "kv_cache_hit_ratio": float(worker_trace.get("kv_cache_hit_ratio", 0.0)),
+                    "subsequent_prompt_tokens": int(
+                        worker_trace.get("subsequent_prompt_tokens", 0) or 0
+                    ),
+                    "subsequent_cached_tokens": int(
+                        worker_trace.get("subsequent_cached_tokens", 0) or 0
+                    ),
                     "wall_seconds": float(
                         worker_trace.get("wall_seconds", round(loop_result.state.elapsed_seconds, 3))
                     ),
@@ -824,6 +855,8 @@ class LessonOrchestrator:
                             "tool_calls_total": 0,
                             "prism_counts": dict(prev_summary.prism_counts),
                             "kv_cache_hit_ratio": 0.0,
+                            "subsequent_prompt_tokens": 0,
+                            "subsequent_cached_tokens": 0,
                             "wall_seconds": 0.0,
                             "episode_id": None,
                             "models_used": [],
@@ -1365,6 +1398,7 @@ class LessonOrchestrator:
             if subsequent_prompt > 0
             else 0.0
         )
+        worker_kv_cache_hit_ratio = _compute_worker_kv_cache_hit_ratio(ctx.worker_traces)
         prism_total = sum(_prism_total(scene.prism_counts) for scene in ctx.scenes)
         wall_seconds = round(time.monotonic() - t_start, 3)
         models_used = list(dict.fromkeys(s["model"] for s in step_records if s.get("model")))
@@ -1377,6 +1411,7 @@ class LessonOrchestrator:
             "max_orchestrator_prompt_tokens": max_orchestrator_prompt_tokens,
             "orchestrator_compactions": orchestrator_compactions,
             "kv_cache_hit_ratio": kv_cache_hit_ratio,
+            "worker_kv_cache_hit_ratio": worker_kv_cache_hit_ratio,
             "prism_total": prism_total,
             "tool_calls_total": tool_calls_total,
             "wall_seconds": wall_seconds,
@@ -1398,6 +1433,7 @@ class LessonOrchestrator:
             "max_orchestrator_prompt_tokens": max_orchestrator_prompt_tokens,
             "orchestrator_compactions": orchestrator_compactions,
             "kv_cache_hit_ratio": kv_cache_hit_ratio,
+            "worker_kv_cache_hit_ratio": worker_kv_cache_hit_ratio,
             "slot0_sha256": ledger.slot0_sha256,
             "slot0_sha256_drift_count": slot0_sha256_drift_count,
             "tool_calls_total": tool_calls_total,

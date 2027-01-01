@@ -2995,6 +2995,86 @@ def test_fresh_render_without_vqa_key_resets_prior_vqa_skipped_reason(
     assert any(r.failure_kind == "vqa_visual" for r in result.state.active_reflexions)
 
 
+def test_trace_records_subsequent_prompt_and_cached_token_counters(tmp_path: Path) -> None:
+    sandbox = RunSandbox("fix06_loop_kv_counters", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_stub_scene_tools(
+        registry,
+        render_outcomes=[{"ok": True, "prism_counts": {"overlap": 0, "total": 0}}],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[_tool_call("t1", "compile_axes_plot", _axes_spec_args())],
+                prompt_tokens=1_000,
+                cached_tokens=200,
+                completion_tokens=60,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "t2",
+                        "render_scene_guarded",
+                        {
+                            "artifact_path": "artifacts/scene_01_compiled.py",
+                            "scene_label": "scene_01",
+                        },
+                    )
+                ],
+                prompt_tokens=2_500,
+                cached_tokens=1_500,
+                completion_tokens=50,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "t3",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Completed scene for KV counter verification.",
+                        },
+                    )
+                ],
+                prompt_tokens=3_500,
+                cached_tokens=2_700,
+                completion_tokens=40,
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix06_loop_kv_counters",
+        topic="Quadratic vertex form",
+        subject="math",
+        grade="10",
+        scene_number=1,
+        visual_archetype="axes_plot",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    expected_prompt = sum(u.prompt_tokens for u in result.state.usage_log[1:])
+    expected_cached = sum(u.cached_tokens for u in result.state.usage_log[1:])
+    assert expected_prompt == 6_000
+    assert expected_cached == 4_200
+    assert result.trace["subsequent_prompt_tokens"] == expected_prompt
+    assert result.trace["subsequent_cached_tokens"] == expected_cached
+    assert result.trace["kv_cache_hit_ratio"] == round(expected_cached / expected_prompt, 4)
+
+    assert result.trace_artifact is not None
+    persisted = json.loads(
+        sandbox.resolve_path(result.trace_artifact.path).read_text(encoding="utf-8")
+    )
+    assert persisted["subsequent_prompt_tokens"] == expected_prompt
+    assert persisted["subsequent_cached_tokens"] == expected_cached
+
+
+
 
 
 

@@ -1779,6 +1779,8 @@ class AgentLoop:
             "frontier_calls_used": loop_state.frontier_calls_used,
             "frontier_fallback_attempts": loop_state.frontier_fallback_attempts,
             "kv_cache_hit_ratio": kv_cache_hit_ratio,
+            "subsequent_prompt_tokens": subsequent_prompt,
+            "subsequent_cached_tokens": subsequent_cached,
             "slot0_sha256": ledger.slot0_sha256,
             "slot0_sha256_drift_count": slot0_sha256_drift_count,
             "compaction_events": compaction_events,

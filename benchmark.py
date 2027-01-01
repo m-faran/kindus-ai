@@ -511,6 +511,7 @@ def _empty_prism_counts() -> dict[str, int]:
 def _empty_agent_telemetry() -> dict[str, Any]:
     return {
         "kv_cache_hit_ratio": 0.0,
+        "worker_kv_cache_hit_ratio": 0.0,
         "compaction_count": 0,
         "rag_queries_count": 0,
         "rag_filter_tiers": [],
@@ -520,6 +521,29 @@ def _empty_agent_telemetry() -> dict[str, Any]:
         "models_used": [],
         "beat_sync_max_freeze_s": None,
     }
+
+
+def _compute_worker_kv_cache_hit_ratio(worker_traces: Sequence[Any]) -> float:
+    total_prompt = sum(
+        int(wt.get("subsequent_prompt_tokens", 0) or 0)
+        for wt in worker_traces
+        if isinstance(wt, dict)
+    )
+    total_cached = sum(
+        int(wt.get("subsequent_cached_tokens", 0) or 0)
+        for wt in worker_traces
+        if isinstance(wt, dict)
+    )
+    if total_prompt > 0:
+        return round(total_cached / total_prompt, 4)
+    non_zero_ratios = [
+        float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0)
+        for wt in worker_traces
+        if isinstance(wt, dict) and float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0) > 0.0
+    ]
+    if non_zero_ratios:
+        return round(sum(non_zero_ratios) / len(non_zero_ratios), 4)
+    return 0.0
 
 
 def _extract_agent_telemetry(orch_result: OrchestratorResult) -> dict[str, Any]:
@@ -550,6 +574,13 @@ def _extract_agent_telemetry(orch_result: OrchestratorResult) -> dict[str, Any]:
         telemetry.get("tool_calls_total", trace.get("tool_calls_total", 0)) or 0
     )
     worker_traces = trace.get("worker_traces") or []
+    raw_worker_kv = telemetry.get("worker_kv_cache_hit_ratio")
+    if raw_worker_kv is None:
+        raw_worker_kv = trace.get("worker_kv_cache_hit_ratio")
+    if raw_worker_kv is not None:
+        worker_kv_cache_hit_ratio = float(raw_worker_kv)
+    else:
+        worker_kv_cache_hit_ratio = _compute_worker_kv_cache_hit_ratio(worker_traces)
     worker_tool_calls = sum(
         int(wt.get("tool_calls_total", 0) or 0)
         for wt in worker_traces
@@ -575,6 +606,7 @@ def _extract_agent_telemetry(orch_result: OrchestratorResult) -> dict[str, Any]:
 
     return {
         "kv_cache_hit_ratio": round(kv_cache_hit_ratio, 4),
+        "worker_kv_cache_hit_ratio": round(worker_kv_cache_hit_ratio, 4),
         "compaction_count": orch_compactions + scene_compactions,
         "rag_queries_count": rag_queries_count,
         "rag_filter_tiers": rag_filter_tiers,
@@ -635,6 +667,7 @@ def _aggregate_agent_telemetry(items: Sequence[dict[str, Any]]) -> dict[str, Any
     if not valid:
         return {
             "mean_kv_cache_hit_ratio": 0.0,
+            "mean_worker_kv_cache_hit_ratio": 0.0,
             "total_compactions": 0,
             "total_rag_queries": 0,
             "rag_filter_tiers": [],
@@ -658,6 +691,11 @@ def _aggregate_agent_telemetry(items: Sequence[dict[str, Any]]) -> dict[str, Any
     return {
         "mean_kv_cache_hit_ratio": round(
             sum(float(item.get("kv_cache_hit_ratio", 0.0) or 0.0) for item in valid) / len(valid),
+            4,
+        ),
+        "mean_worker_kv_cache_hit_ratio": round(
+            sum(float(item.get("worker_kv_cache_hit_ratio", 0.0) or 0.0) for item in valid)
+            / len(valid),
             4,
         ),
         "total_compactions": sum(int(item.get("compaction_count", 0) or 0) for item in valid),

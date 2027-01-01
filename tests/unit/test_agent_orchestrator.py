@@ -1989,5 +1989,208 @@ def test_tier2_checkpoint_preserves_orchestrator_plan_and_scene_progress(
     assert "Traceback (most recent call last)" not in serialized_checkpoints
 
 
+def test_orchestrator_computes_token_weighted_worker_kv_cache_hit_ratio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    two_scenes = plan["scenes"][:2]
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "w1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry", "grade": "10"},
+                    )
+                ],
+                prompt_tokens=1_000,
+                cached_tokens=0,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call("w2", "delegate_scene_worker", {"retry_scenes": two_scenes})
+                ],
+                prompt_tokens=2_000,
+                cached_tokens=1_600,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "w3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_02.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ],
+                prompt_tokens=2_000,
+                cached_tokens=1_600,
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "w4",
+                        "finish_lesson",
+                        {
+                            "video_path": "artifacts/lesson.mp4",
+                            "summary": "Completed 2-scene lesson.",
+                        },
+                    )
+                ],
+                prompt_tokens=2_000,
+                cached_tokens=1_600,
+            ),
+        ]
+    )
+
+    def _weighted_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        res = _make_worker_result(goal, sb)
+        if goal.scene_number == 1:
+            updated_trace = {
+                **res.trace,
+                "kv_cache_hit_ratio": 0.5,
+                "subsequent_prompt_tokens": 10_000,
+                "subsequent_cached_tokens": 5_000,
+            }
+        else:
+            updated_trace = {
+                **res.trace,
+                "kv_cache_hit_ratio": 0.0,
+                "subsequent_prompt_tokens": 1_000,
+                "subsequent_cached_tokens": 0,
+            }
+        return res.model_copy(update={"trace": updated_trace})
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        max_concurrency=2,
+        enable_tts=False,
+        worker_runner=_weighted_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        run_id="fix06_weighted_kv",
+    )
+
+    assert result.response.status == "completed"
+    worker_traces = result.trace["worker_traces"]
+    assert len(worker_traces) == 2
+    assert worker_traces[0]["subsequent_prompt_tokens"] == 10_000
+    assert worker_traces[0]["subsequent_cached_tokens"] == 5_000
+    assert worker_traces[1]["subsequent_prompt_tokens"] == 1_000
+    assert worker_traces[1]["subsequent_cached_tokens"] == 0
+
+    expected_weighted = round(5_000 / 11_000, 4)
+    assert expected_weighted == 0.4545
+    assert result.response.telemetry["worker_kv_cache_hit_ratio"] == expected_weighted
+    assert result.trace["worker_kv_cache_hit_ratio"] == expected_weighted
+    assert result.response.telemetry["kv_cache_hit_ratio"] == 0.8
+    assert result.trace["kv_cache_hit_ratio"] == 0.8
+
+
+def test_orchestrator_worker_kv_defaults_zero_on_error_and_falls_back_when_counters_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_stitcher, "stitch_videos", _fake_stitch_videos)
+    monkeypatch.setattr(video_stitcher, "probe_media_streams", _fake_probe_media_streams)
+    monkeypatch.setattr(tts, "is_tts_available", lambda: False)
+
+    plan = _sample_lesson_plan(num_scenes=3)
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "e1",
+                        "search_curriculum",
+                        {"query": "Boyle's Law", "subject": "chemistry", "grade": "10"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[_tool_call("e2", "delegate_scene_worker", {"lesson_plan": plan})]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "e3",
+                        "stitch_lesson",
+                        {
+                            "scene_paths": [
+                                "artifacts/scene_01.mp4",
+                                "artifacts/scene_03.mp4",
+                            ],
+                            "has_audio": False,
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "e4",
+                        "finish_lesson",
+                        {"video_path": "artifacts/lesson.mp4", "summary": "Partial lesson."},
+                    )
+                ]
+            ),
+        ]
+    )
+
+    def _legacy_and_error_worker(goal: AgentGoal, sb: RunSandbox) -> AgentLoopResult:
+        if goal.scene_number == 2:
+            raise RuntimeError("worker crashed")
+        res = _make_worker_result(goal, sb)
+        trace_without_counters = {
+            k: v
+            for k, v in res.trace.items()
+            if k not in ("subsequent_prompt_tokens", "subsequent_cached_tokens")
+        }
+        trace_without_counters["kv_cache_hit_ratio"] = 0.65 if goal.scene_number == 1 else 0.85
+        return res.model_copy(update={"trace": trace_without_counters})
+
+    orchestrator = LessonOrchestrator(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        semantic_memory=_make_fake_semantic_memory(),
+        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        runs_base_dir=tmp_path / "runs",
+        videos_dir=tmp_path / "videos",
+        enable_tts=False,
+        worker_runner=_legacy_and_error_worker,
+    )
+    result = orchestrator.run(
+        "Boyle's Law",
+        subject="chemistry",
+        grade="10",
+        run_id="fix06_fallback_kv",
+    )
+
+    worker_traces = result.trace["worker_traces"]
+    assert len(worker_traces) == 3
+    for wt in worker_traces:
+        assert wt["subsequent_prompt_tokens"] == 0
+        assert wt["subsequent_cached_tokens"] == 0
+    assert result.response.telemetry["worker_kv_cache_hit_ratio"] == 0.75
+    assert result.trace["worker_kv_cache_hit_ratio"] == 0.75
+
+
+
 
 
