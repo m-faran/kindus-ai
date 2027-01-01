@@ -126,26 +126,42 @@ def _prism_total(prism_counts: dict[str, int]) -> int:
     return sum(max(0, int(v)) for k, v in prism_counts.items() if k != "total")
 
 
-def _compute_worker_kv_cache_hit_ratio(worker_traces: Sequence[dict[str, Any]]) -> float:
+def _trace_step_count(wt: dict[str, Any]) -> int:
+    raw_steps = wt.get("steps")
+    if isinstance(raw_steps, list):
+        return len(raw_steps)
+    if isinstance(raw_steps, (int, float)):
+        return int(raw_steps)
+    return int(wt.get("steps_used", 0) or 0)
+
+
+def compute_worker_kv_cache_hit_ratio(worker_traces: Sequence[Any]) -> float:
+    dict_traces = [wt for wt in worker_traces if isinstance(wt, dict)]
     total_prompt = sum(
         int(wt.get("subsequent_prompt_tokens", 0) or 0)
-        for wt in worker_traces
-        if isinstance(wt, dict)
+        for wt in dict_traces
     )
     total_cached = sum(
         int(wt.get("subsequent_cached_tokens", 0) or 0)
-        for wt in worker_traces
-        if isinstance(wt, dict)
+        for wt in dict_traces
     )
     if total_prompt > 0:
         return round(total_cached / total_prompt, 4)
-    non_zero_ratios = [
+    multi_step_ratios = [
         float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0)
-        for wt in worker_traces
-        if isinstance(wt, dict) and float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0) > 0.0
+        for wt in dict_traces
+        if _trace_step_count(wt) > 1
     ]
-    if non_zero_ratios:
-        return round(sum(non_zero_ratios) / len(non_zero_ratios), 4)
+    if multi_step_ratios:
+        return round(sum(multi_step_ratios) / len(multi_step_ratios), 4)
+    active_ratios = [
+        float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0)
+        for wt in dict_traces
+        if _trace_step_count(wt) > 0
+        or float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0) > 0.0
+    ]
+    if active_ratios:
+        return round(sum(active_ratios) / len(active_ratios), 4)
     return 0.0
 
 
@@ -1398,7 +1414,7 @@ class LessonOrchestrator:
             if subsequent_prompt > 0
             else 0.0
         )
-        worker_kv_cache_hit_ratio = _compute_worker_kv_cache_hit_ratio(ctx.worker_traces)
+        worker_kv_cache_hit_ratio = compute_worker_kv_cache_hit_ratio(ctx.worker_traces)
         prism_total = sum(_prism_total(scene.prism_counts) for scene in ctx.scenes)
         wall_seconds = round(time.monotonic() - t_start, 3)
         models_used = list(dict.fromkeys(s["model"] for s in step_records if s.get("model")))
@@ -1493,4 +1509,5 @@ __all__ = [
     "LessonOrchestrator",
     "ORCHESTRATOR_SYSTEM_PROMPT",
     "OrchestratorResult",
+    "compute_worker_kv_cache_hit_ratio",
 ]

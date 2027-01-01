@@ -1884,7 +1884,7 @@ def test_tier2_checkpoint_preserves_orchestrator_plan_and_scene_progress(
     orchestrator = LessonOrchestrator(
         llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
         semantic_memory=_make_fake_semantic_memory(),
-        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        episodic_memory=_FakeEpisodicMemory(),
         runs_base_dir=tmp_path / "runs",
         videos_dir=tmp_path / "videos",
         enable_tts=False,
@@ -2074,7 +2074,7 @@ def test_orchestrator_computes_token_weighted_worker_kv_cache_hit_ratio(
     orchestrator = LessonOrchestrator(
         llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
         semantic_memory=_make_fake_semantic_memory(),
-        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        episodic_memory=_FakeEpisodicMemory(),
         runs_base_dir=tmp_path / "runs",
         videos_dir=tmp_path / "videos",
         max_concurrency=2,
@@ -2169,7 +2169,7 @@ def test_orchestrator_worker_kv_defaults_zero_on_error_and_falls_back_when_count
     orchestrator = LessonOrchestrator(
         llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
         semantic_memory=_make_fake_semantic_memory(),
-        episodic_memory=_FakeEpisodicMemory(),  # type: ignore[arg-type]
+        episodic_memory=_FakeEpisodicMemory(),
         runs_base_dir=tmp_path / "runs",
         videos_dir=tmp_path / "videos",
         enable_tts=False,
@@ -2189,6 +2189,20 @@ def test_orchestrator_worker_kv_defaults_zero_on_error_and_falls_back_when_count
         assert wt["subsequent_cached_tokens"] == 0
     assert result.response.telemetry["worker_kv_cache_hit_ratio"] == 0.75
     assert result.trace["worker_kv_cache_hit_ratio"] == 0.75
+
+
+def test_compute_worker_kv_cache_hit_ratio_includes_zero_cache_multi_step_workers_and_excludes_crashed() -> None:
+    from kindus_agent.orchestrator import compute_worker_kv_cache_hit_ratio
+
+    legacy_traces = [
+        {"scene_number": 1, "status": "completed", "steps": 5, "kv_cache_hit_ratio": 0.80},
+        {"scene_number": 2, "status": "completed", "steps": 5, "kv_cache_hit_ratio": 0.0},
+        {"scene_number": 3, "status": "completed", "steps": 5, "kv_cache_hit_ratio": 0.0},
+        {"scene_number": 4, "status": "failed", "steps": 0, "kv_cache_hit_ratio": 0.0},
+    ]
+
+    assert compute_worker_kv_cache_hit_ratio(legacy_traces) == 0.2667
+
 
 
 

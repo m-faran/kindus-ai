@@ -1695,6 +1695,23 @@ def test_worker_kv_cache_hit_ratio_telemetry_extraction_and_aggregation(
     assert agg["mean_kv_cache_hit_ratio"] == round((0.72 + 0.48) / 2, 4)
     assert agg["mean_worker_kv_cache_hit_ratio"] == round((0.6125 + 0.4545) / 2, 4)
 
+    legacy_zero_result = _make_fake_orchestrator_result(
+        tmp_path / "legacy_zero.mp4",
+        run_id="fix06_legacy_zero",
+        kv_ratio=0.5,
+    )
+    legacy_zero_result.response.telemetry.pop("worker_kv_cache_hit_ratio", None)
+    legacy_zero_result.trace.pop("worker_kv_cache_hit_ratio", None)
+    legacy_zero_result.trace["worker_traces"] = [
+        {"scene_number": 1, "status": "completed", "steps": 5, "kv_cache_hit_ratio": 0.80},
+        {"scene_number": 2, "status": "completed", "steps": 5, "kv_cache_hit_ratio": 0.0},
+        {"scene_number": 3, "status": "completed", "steps": 5, "kv_cache_hit_ratio": 0.0},
+        {"scene_number": 4, "status": "failed", "steps": 0, "kv_cache_hit_ratio": 0.0},
+    ]
+    legacy_extracted = _extract_agent_telemetry(legacy_zero_result)
+    assert legacy_extracted["worker_kv_cache_hit_ratio"] == 0.2667
+
+
 
 
 

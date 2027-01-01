@@ -43,6 +43,8 @@ from lesson_runner import execute_lesson_scenes
 from renderer import render_with_self_healing
 from templates.layout_skeletons import format_skeleton_context
 
+from kindus_agent.orchestrator import compute_worker_kv_cache_hit_ratio
+
 if TYPE_CHECKING:
     from kindus_agent.orchestrator import OrchestratorResult
 
@@ -523,29 +525,6 @@ def _empty_agent_telemetry() -> dict[str, Any]:
     }
 
 
-def _compute_worker_kv_cache_hit_ratio(worker_traces: Sequence[Any]) -> float:
-    total_prompt = sum(
-        int(wt.get("subsequent_prompt_tokens", 0) or 0)
-        for wt in worker_traces
-        if isinstance(wt, dict)
-    )
-    total_cached = sum(
-        int(wt.get("subsequent_cached_tokens", 0) or 0)
-        for wt in worker_traces
-        if isinstance(wt, dict)
-    )
-    if total_prompt > 0:
-        return round(total_cached / total_prompt, 4)
-    non_zero_ratios = [
-        float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0)
-        for wt in worker_traces
-        if isinstance(wt, dict) and float(wt.get("kv_cache_hit_ratio", 0.0) or 0.0) > 0.0
-    ]
-    if non_zero_ratios:
-        return round(sum(non_zero_ratios) / len(non_zero_ratios), 4)
-    return 0.0
-
-
 def _extract_agent_telemetry(orch_result: OrchestratorResult) -> dict[str, Any]:
     """Extract normalized agent telemetry from an OrchestratorResult."""
     response = orch_result.response
@@ -580,7 +559,7 @@ def _extract_agent_telemetry(orch_result: OrchestratorResult) -> dict[str, Any]:
     if raw_worker_kv is not None:
         worker_kv_cache_hit_ratio = float(raw_worker_kv)
     else:
-        worker_kv_cache_hit_ratio = _compute_worker_kv_cache_hit_ratio(worker_traces)
+        worker_kv_cache_hit_ratio = compute_worker_kv_cache_hit_ratio(worker_traces)
     worker_tool_calls = sum(
         int(wt.get("tool_calls_total", 0) or 0)
         for wt in worker_traces

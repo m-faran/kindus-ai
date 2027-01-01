@@ -2072,7 +2072,7 @@ def test_tier2_checkpoint_preserves_all_worker_goal_fields(tmp_path: Path) -> No
         llm_client=llm,
         registry=registry,
         semantic_memory=semantic,
-        episodic_memory=episodic,  # type: ignore[arg-type]
+        episodic_memory=episodic,
         keep_recent_turns=1,
     )
 
@@ -3072,6 +3072,354 @@ def test_trace_records_subsequent_prompt_and_cached_token_counters(tmp_path: Pat
     )
     assert persisted["subsequent_prompt_tokens"] == expected_prompt
     assert persisted["subsequent_cached_tokens"] == expected_cached
+
+
+def test_vqa_outage_does_not_overwrite_prior_vqa_failure_on_same_video(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix04_path_a_same_video", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_vqa_stub_render(
+        registry,
+        [
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": False,
+                    "issues": ["Label overlaps curve"],
+                    "suggested_fix": "Move label above curve",
+                },
+            },
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": True,
+                    "issues": [],
+                    "suggested_fix": "",
+                },
+            },
+        ],
+    )
+
+    def _stub_vqa_503(
+        args: InspectKeyframesVqaArgs,
+        sb: RunSandbox,
+    ) -> ToolObservation:
+        _ = (args, sb)
+        return ToolObservation(
+            call_id="",
+            tool_name="inspect_keyframes_vqa",
+            ok=True,
+            summary="Visual QA skipped: 503",
+            payload={
+                "passed": None,
+                "issues": [],
+                "suggested_fix": "",
+                "contact_sheet_path": None,
+                "skipped_reason": "Visual QA transport error: 503 Service Unavailable",
+            },
+        )
+
+    registry.register(
+        name="inspect_keyframes_vqa",
+        description="Inspect keyframes VQA.",
+        args_model=InspectKeyframesVqaArgs,
+        handler=_stub_vqa_503,
+    )
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pa1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pa2",
+                        "inspect_keyframes_vqa",
+                        {"video_path": "artifacts/scene_01.mp4", "topic": "Hooke's law"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pa3",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Attempted finish after 503 on already-failed video.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pa4",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pa5",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Completed after fixing defect and passing VQA.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix04_path_a_same_video",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.state.step_count == 5
+    assert result.scene_summary.vqa_passed is True
+    assert result.trace["vqa_skipped_reason"] is None
+    assert any(
+        r.failure_kind == "vqa_visual" and "Label overlaps curve" in r.root_cause
+        for r in result.state.active_reflexions
+    )
+
+
+def test_vqa_outage_on_prism_nonzero_render_cannot_combine_with_earlier_zero_prism_render(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix04_path_b_cross_render", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_vqa_stub_render(
+        registry,
+        [
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": False,
+                    "issues": ["Formula clipped on right edge"],
+                    "suggested_fix": "Reduce font size",
+                },
+            },
+            {
+                "prism_counts": {"overlap": 2, "total": 2},
+                "violations": ["Text overlap", "Shape overlap"],
+            },
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": True,
+                    "issues": [],
+                    "suggested_fix": "",
+                },
+            },
+        ],
+    )
+
+    def _stub_vqa_503(
+        args: InspectKeyframesVqaArgs,
+        sb: RunSandbox,
+    ) -> ToolObservation:
+        _ = (args, sb)
+        return ToolObservation(
+            call_id="",
+            tool_name="inspect_keyframes_vqa",
+            ok=True,
+            summary="Visual QA skipped: 503",
+            payload={
+                "passed": None,
+                "issues": [],
+                "suggested_fix": "",
+                "contact_sheet_path": None,
+                "skipped_reason": "Visual QA transport error: 503 Service Unavailable",
+            },
+        )
+
+    registry.register(
+        name="inspect_keyframes_vqa",
+        description="Inspect keyframes VQA.",
+        args_model=InspectKeyframesVqaArgs,
+        handler=_stub_vqa_503,
+    )
+
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb2",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01_v2"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb3",
+                        "inspect_keyframes_vqa",
+                        {"video_path": "artifacts/scene_01_v2.mp4", "topic": "Hooke's law"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb4",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01_v2.mp4",
+                            "summary": "Attempted finish on PRISM=2 video after 503.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb5",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Attempted finish on failed VQA video using Render 2 outage.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb6",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01_v3"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "pb7",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01_v3.mp4",
+                            "summary": "Completed after clean render passed VQA.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix04_path_b_cross_render",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=10))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.state.step_count == 7
+    assert result.scene_summary.vqa_passed is True
+    assert result.scene_summary.video_artifact is not None
+    assert result.scene_summary.video_artifact.path == "artifacts/scene_01_v3.mp4"
+
+
+def test_bootstrap_budget_strict_guarantee_for_long_topic_and_tight_256_token_cap() -> None:
+    long_topic = "Isothermal compression of an ideal gas in a piston cylinder " * 68
+    assert len(long_topic) >= 3_800
+    long_topic_goal = AgentGoal(
+        run_id="fix03_long_topic",
+        topic=long_topic,
+        subject="chemistry",
+        grade="11",
+        scene_number=1,
+        scene_title=None,
+        visual_archetype="process_flow",
+        visual_instructions="Show piston compression cleanly.",
+    )
+    long_ledger = ContextLedger(
+        system_prompt=SCENE_WORKER_SYSTEM_PROMPT,
+        bootstrap_max_tokens=2_000,
+    )
+    long_ledger.set_bootstrap(
+        _build_bootstrap_message(
+            long_topic_goal,
+            scene_label="scene_01",
+            enable_tts=True,
+            enable_vqa=True,
+            bootstrap_max_tokens=2_000,
+        )
+    )
+    long_slot1 = long_ledger.build_messages()[1]["content"]
+    assert estimate_tokens(long_slot1) <= 2_000
+    assert "\n...[truncated to bootstrap budget]" not in long_slot1
+    long_header, long_json = long_slot1.split("\n\n", 1)
+    assert long_header == "[SCENE_TASK]"
+    parsed_long = json.loads(long_json)
+    assert isinstance(parsed_long["topic"], str)
+    assert len(parsed_long["scene_title"]) <= 400
+
+    for include_facts in (False, True):
+        tight_goal = _make_heavy_four_beat_goal(include_facts=include_facts)
+        tight_ledger = ContextLedger(
+            system_prompt=SCENE_WORKER_SYSTEM_PROMPT,
+            bootstrap_max_tokens=256,
+        )
+        tight_ledger.set_bootstrap(
+            _build_bootstrap_message(
+                tight_goal,
+                scene_label="scene_02",
+                enable_tts=True,
+                enable_vqa=True,
+                bootstrap_max_tokens=256,
+            )
+        )
+        tight_slot1 = tight_ledger.build_messages()[1]["content"]
+        assert estimate_tokens(tight_slot1) <= 256
+        assert "\n...[truncated to bootstrap budget]" not in tight_slot1
+        parts = tight_slot1.split("\n\n", 2)
+        assert parts[0] == "[SCENE_TASK]"
+        parsed_tight = json.loads(parts[1])
+        assert isinstance(parsed_tight, dict)
+
 
 
 

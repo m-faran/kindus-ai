@@ -640,3 +640,85 @@ def test_fit_checkpoint_payload_respects_priority_and_tight_budget() -> None:
     assert estimate_tokens(_canonical_json(tight_fitted)) <= 256
     for pinned_field in COMPACTION_PINNED_FIELDS:
         assert pinned_field in tight_fitted
+
+
+def test_tier2_preserves_long_paths_and_ids_while_pruning_non_protected_and_continuity_first() -> None:
+    long_video_1 = "artifacts/workers/scene_01/artifacts/scene_01_isothermal_muxed_final.mp4"
+    long_video_2 = "artifacts/workers/scene_02/artifacts/scene_02_hyperbola_muxed_final.mp4"
+    long_stitched = "artifacts/lessons/run_2027_boyles_law/lesson_stitched_h264_final.mp4"
+    long_run_id = "run_2027_boyles_law_experiment_0123456789"
+    long_scene_label = "scene_02_isothermal_pressure_volume_curve"
+    assert len(long_video_1) > 32
+    assert len(long_video_2) > 32
+    assert len(long_stitched) > 32
+    assert len(long_run_id) > 32
+    assert len(long_scene_label) > 32
+
+    ledger = ContextLedger(
+        "Static system prompt.",
+        _sample_tools_order_a(),
+        working_context_tokens=1_600,
+        high_water_ratio=0.70,
+        low_water_ratio=0.35,
+        keep_recent_turns=1,
+        bootstrap_max_tokens=300,
+    )
+    ledger.set_bootstrap("Initial bootstrap.")
+
+    checkpoint = CompactionCheckpoint(
+        goal_and_constraints={
+            "run_id": long_run_id,
+            "topic": "Boyle's Law",
+            "subject": "chemistry",
+            "scene_label": long_scene_label,
+            "planned_scene_numbers": [1, 2],
+            "latest_stitched_path": long_stitched,
+            "completed_scenes": [
+                {
+                    "scene_number": 1,
+                    "status": "completed",
+                    "video_path": long_video_1,
+                    "summary": "Rendered gas cylinder compression with zero PRISM issues.",
+                },
+                {
+                    "scene_number": 2,
+                    "status": "completed",
+                    "video_path": long_video_2,
+                    "summary": "Rendered isothermal hyperbola with synchronized beat narration.",
+                },
+            ],
+            "planned_specs": [
+                {"scene_number": i, "notes": "Verbose non-protected spec detail. " * 20}
+                for i in range(1, 5)
+            ],
+            "extra_scratchpad": "N" * 4_000,
+        },
+        shared_continuity={
+            "canonical_equations": ["P_1 V_1 = P_2 V_2"],
+            "verbose_continuity_notes": "C" * 4_000,
+        },
+        verified_artifacts=[],
+        open_work=["Call finish_lesson with stitched video_path"],
+        active_reflexions=[],
+        curriculum_facts=[],
+        epoch=1,
+        compacted_turn_count=3,
+    )
+
+    res = ledger.compact(checkpoint, force_epoch=True)
+    assert res.tier_used == "tier2"
+    assert res.dropped_pinned_fields == []
+
+    slot1 = ledger.build_messages()[1]["content"]
+    _, json_body = slot1.split("\n", 1)
+    parsed = json.loads(json_body)
+    gac = parsed["goal_and_constraints"]
+
+    assert gac["run_id"] == long_run_id
+    assert gac["scene_label"] == long_scene_label
+    assert gac["latest_stitched_path"] == long_stitched
+    assert [s["video_path"] for s in gac["completed_scenes"]] == [long_video_1, long_video_2]
+    assert "extra_scratchpad" not in gac
+    assert "planned_specs" not in gac
+    assert "verbose_continuity_notes" not in parsed["shared_continuity"]
+

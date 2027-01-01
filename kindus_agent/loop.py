@@ -30,6 +30,7 @@ from kindus_agent.types import (
     CompactionCheckpoint,
     ReflexionNote,
     SceneArtifactSummary,
+    ToolCallRequest,
     ToolObservation,
     VisualArchetype,
 )
@@ -521,6 +522,101 @@ def _fit_bootstrap_task_payload(
                     val = beat.get(field_name)
                     if isinstance(val, str) and len(val) > 20:
                         beat[field_name] = _trim_str(val, 20)
+    serialized = _serialize()
+    if _fits(serialized):
+        return serialized
+
+    shared_continuity = fitted.get("shared_continuity")
+    if isinstance(shared_continuity, dict):
+        by_size = sorted(
+            shared_continuity.keys(),
+            key=lambda k: len(_compact_json(shared_continuity[k])),
+            reverse=True,
+        )
+        for key in by_size:
+            del shared_continuity[key]
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+        if "shared_continuity" in fitted:
+            del fitted["shared_continuity"]
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+
+    for cap in (400, 200, 100, 48):
+        for key in ("scene_title", "topic"):
+            val = fitted.get(key)
+            if isinstance(val, str) and len(val) > cap:
+                fitted[key] = _trim_str(val, cap)
+                serialized = _serialize()
+                if _fits(serialized):
+                    return serialized
+
+    if isinstance(beats, list) and beats:
+        for field_name in ("narration", "visual_action", "caption"):
+            changed = False
+            for beat in beats:
+                if isinstance(beat, dict) and field_name in beat:
+                    del beat[field_name]
+                    changed = True
+            if changed:
+                serialized = _serialize()
+                if _fits(serialized):
+                    return serialized
+
+    fallback_drop_order = (
+        "visual_instructions",
+        "narration_script",
+        "caption_summary",
+        "scene_title",
+        "grade",
+        "total_scenes",
+        "enable_tts",
+        "enable_vqa",
+        "scene_label",
+        "visual_archetype",
+        "subject",
+        "scene_number",
+        "target_duration_seconds",
+    )
+    for key in fallback_drop_order:
+        if key in fitted:
+            del fitted[key]
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+
+    if isinstance(beats, list):
+        while beats:
+            beats.pop()
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+        if "beats" in fitted:
+            del fitted["beats"]
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+
+    for cap in (24, 12, 0):
+        val = fitted.get("topic")
+        if isinstance(val, str) and len(val) > cap:
+            fitted["topic"] = _trim_str(val, cap)
+            serialized = _serialize()
+            if _fits(serialized):
+                return serialized
+
+    for key in sorted(
+        list(fitted.keys()),
+        key=lambda k: len(_compact_json(fitted[k])),
+        reverse=True,
+    ):
+        del fitted[key]
+        serialized = _serialize()
+        if _fits(serialized):
+            return serialized
+
     return _serialize()
 
 
@@ -1071,6 +1167,10 @@ class AgentLoop:
         compaction_events: list[dict[str, Any]] = []
 
         best_render: _RenderCandidate | None = None
+        latest_render: _RenderCandidate | None = None
+        renders_by_path: dict[str, _RenderCandidate] = {}
+        vqa_by_path: dict[str, tuple[bool | None, str | None]] = {}
+        mux_source_by_path: dict[str, str] = {}
         final_video_artifact: ArtifactRef | None = None
         final_audio_artifact: ArtifactRef | None = None
         final_contact_sheet_artifact: ArtifactRef | None = None
@@ -1096,6 +1196,27 @@ class AgentLoop:
                 return True
             return render.duration_seconds >= expected_audio_s * 0.72
 
+        def _normalize_video_path(raw: str | None) -> str | None:
+            if not isinstance(raw, str):
+                return None
+            cleaned = raw.strip()
+            if not cleaned:
+                return None
+            try:
+                resolved = self.registry.sandbox.resolve_path(cleaned)
+                return resolved.relative_to(self.registry.sandbox.root).as_posix()
+            except (ValueError, OSError):
+                return cleaned
+
+        def _extract_tc_video_path(tc: ToolCallRequest) -> str | None:
+            try:
+                parsed = json.loads(tc.arguments_json)
+            except (json.JSONDecodeError, TypeError):
+                return None
+            if isinstance(parsed, dict) and isinstance(parsed.get("video_path"), str):
+                return parsed["video_path"]
+            return None
+
         def _extract_skipped_reason(
             vqa_payload: dict[str, Any],
             passed: bool | None,
@@ -1106,13 +1227,48 @@ class AgentLoop:
             cleaned = raw.strip() if isinstance(raw, str) else ""
             return cleaned or None
 
-        def _is_vqa_outage_bypass() -> bool:
-            return (
-                best_render is not None
-                and best_render.prism_total == 0
-                and latest_vqa_passed is None
-                and bool(latest_vqa_skipped_reason)
-            )
+        def _record_vqa_result(
+            target_video_path: str | None,
+            passed: bool | None,
+            issues: list[str],
+            skipped_reason: str | None,
+        ) -> None:
+            nonlocal latest_vqa_passed, latest_vqa_issues, latest_vqa_skipped_reason
+            norm_path = _normalize_video_path(target_video_path)
+            if norm_path is None and latest_render is not None:
+                norm_path = _normalize_video_path(latest_render.video_path)
+            if norm_path is not None:
+                norm_path = mux_source_by_path.get(norm_path, norm_path)
+            existing = vqa_by_path.get(norm_path) if norm_path is not None else None
+            if passed is None and existing is not None and existing[0] is False:
+                latest_vqa_passed = False
+                latest_vqa_skipped_reason = None
+                return
+            latest_vqa_passed = passed
+            latest_vqa_issues = issues
+            latest_vqa_skipped_reason = skipped_reason
+            if norm_path is not None:
+                vqa_by_path[norm_path] = (passed, skipped_reason)
+
+        def _is_vqa_outage_bypass(target_video_path: str | None = None) -> bool:
+            norm_target = _normalize_video_path(target_video_path)
+            if norm_target is not None:
+                canonical = mux_source_by_path.get(norm_target, norm_target)
+                target_render = renders_by_path.get(canonical)
+            else:
+                target_render = latest_render
+                canonical = (
+                    _normalize_video_path(target_render.video_path)
+                    if target_render is not None
+                    else None
+                )
+            if target_render is None or target_render.prism_total != 0 or not canonical:
+                return False
+            vqa_record = vqa_by_path.get(canonical)
+            if vqa_record is None:
+                return False
+            vqa_passed, skipped_reason = vqa_record
+            return vqa_passed is None and bool(skipped_reason)
 
         def _transition(cur_state: AgentRunState, event: LoopEvent) -> AgentRunState:
             prev = cur_state.phase
@@ -1313,6 +1469,7 @@ class AgentLoop:
             step_observations: list[ToolObservation] = []
             finish_succeeded = False
             finish_summary = ""
+            finish_video_path: str | None = None
 
             for tc in turn.tool_calls:
                 obs = self.registry.dispatch(tc)
@@ -1414,6 +1571,11 @@ class AgentLoop:
                             hold_intervals=holds,
                             beat_timings=beat_timings,
                         )
+                        latest_render = candidate
+                        norm_render_path = _normalize_video_path(candidate.video_path)
+                        if norm_render_path is not None:
+                            renders_by_path[norm_render_path] = candidate
+                            vqa_by_path.pop(norm_render_path, None)
                         if best_render is None or candidate.prism_total <= best_render.prism_total:
                             best_render = candidate
                         if total == 0 and _is_timing_ok(candidate):
@@ -1422,17 +1584,23 @@ class AgentLoop:
                         inline_vqa = obs.payload.get("vqa")
                         if isinstance(inline_vqa, dict):
                             passed_val = inline_vqa.get("passed")
-                            latest_vqa_passed = (
+                            parsed_passed = (
                                 bool(passed_val) if isinstance(passed_val, bool) else None
                             )
                             issues_raw = inline_vqa.get("issues")
-                            latest_vqa_issues = (
+                            parsed_issues = (
                                 [str(item) for item in issues_raw]
                                 if isinstance(issues_raw, list)
                                 else []
                             )
-                            latest_vqa_skipped_reason = _extract_skipped_reason(
-                                inline_vqa, latest_vqa_passed
+                            parsed_skipped = _extract_skipped_reason(
+                                inline_vqa, parsed_passed
+                            )
+                            _record_vqa_result(
+                                candidate.video_path,
+                                parsed_passed,
+                                parsed_issues,
+                                parsed_skipped,
                             )
                             sheet_art = next(
                                 (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
@@ -1440,7 +1608,7 @@ class AgentLoop:
                             )
                             if sheet_art is not None:
                                 final_contact_sheet_artifact = sheet_art
-                            if latest_vqa_passed is True or _is_vqa_outage_bypass():
+                            if latest_vqa_passed is True or _is_vqa_outage_bypass(candidate.video_path):
                                 _remove_open_work("Verify steady keyframes")
                         else:
                             latest_vqa_passed = None
@@ -1462,6 +1630,13 @@ class AgentLoop:
                     )
                     if mux_art is not None:
                         latest_muxed_artifact = mux_art
+                        norm_mux_path = _normalize_video_path(mux_art.path)
+                        src_path = _normalize_video_path(
+                            _extract_tc_video_path(tc)
+                            or (latest_render.video_path if latest_render is not None else None)
+                        )
+                        if norm_mux_path is not None and src_path is not None:
+                            mux_source_by_path[norm_mux_path] = src_path
                     _remove_open_work("Synthesize narration audio")
 
                 elif tc.name == "extract_contact_sheet" and obs.ok:
@@ -1474,17 +1649,30 @@ class AgentLoop:
 
                 elif tc.name == "inspect_keyframes_vqa" and obs.ok:
                     passed_val = obs.payload.get("passed")
-                    latest_vqa_passed = (
+                    parsed_passed = (
                         bool(passed_val) if isinstance(passed_val, bool) else None
                     )
                     issues_raw = obs.payload.get("issues")
-                    latest_vqa_issues = (
+                    parsed_issues = (
                         [str(item) for item in issues_raw]
                         if isinstance(issues_raw, list)
                         else []
                     )
-                    latest_vqa_skipped_reason = _extract_skipped_reason(
-                        obs.payload, latest_vqa_passed
+                    parsed_skipped = _extract_skipped_reason(
+                        obs.payload, parsed_passed
+                    )
+                    vqa_target = (
+                        obs.payload.get("video_path")
+                        if isinstance(obs.payload.get("video_path"), str)
+                        else None
+                    ) or _extract_tc_video_path(tc) or (
+                        latest_render.video_path if latest_render is not None else None
+                    )
+                    _record_vqa_result(
+                        vqa_target,
+                        parsed_passed,
+                        parsed_issues,
+                        parsed_skipped,
                     )
                     sheet_art = next(
                         (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
@@ -1492,12 +1680,13 @@ class AgentLoop:
                     )
                     if sheet_art is not None:
                         final_contact_sheet_artifact = sheet_art
-                    if latest_vqa_passed is True or _is_vqa_outage_bypass():
+                    if latest_vqa_passed is True or _is_vqa_outage_bypass(vqa_target):
                         _remove_open_work("Verify steady keyframes")
 
                 elif tc.name == "finish_scene" and obs.ok:
                     finish_succeeded = True
                     finish_summary = str(obs.payload.get("summary") or obs.summary)
+                    finish_video_path = str(obs.payload.get("video_path") or "") or None
                     vid_art = next(
                         (a for a in obs.artifacts if a.kind == "video_mp4"),
                         None,
@@ -1531,7 +1720,7 @@ class AgentLoop:
             premature_vqa_finish = (
                 finish_succeeded
                 and self.enable_vqa
-                and not (latest_vqa_passed is True or _is_vqa_outage_bypass())
+                and not (latest_vqa_passed is True or _is_vqa_outage_bypass(finish_video_path))
                 and state.step_count < active_budget.max_steps
             )
             if premature_timing_finish or premature_vqa_finish:

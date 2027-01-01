@@ -27,6 +27,7 @@ _MAX_EXTERNALIZED_SUMMARY_CHARS = 240
 _BULKY_TOOL_CONTENT_CHARS = 320
 _PROTECTED_GOAL_KEYS = frozenset(
     {
+        "run_id",
         "topic",
         "subject",
         "scene_label",
@@ -35,6 +36,15 @@ _PROTECTED_GOAL_KEYS = frozenset(
         "beats",
         "completed_scenes",
         "planned_scene_numbers",
+        "latest_stitched_path",
+    }
+)
+_PRESERVED_PATH_KEYS = frozenset(
+    {
+        "video_path",
+        "latest_stitched_path",
+        "run_id",
+        "scene_label",
     }
 )
 
@@ -168,27 +178,41 @@ def _shrink_list_from_front(
     return True
 
 
-def _trim_top_level_strings(mapping: dict[str, Any], max_chars: int) -> None:
+def _trim_top_level_strings(
+    mapping: dict[str, Any],
+    max_chars: int,
+    *,
+    skip_keys: frozenset[str] = _PRESERVED_PATH_KEYS,
+) -> None:
     for key, value in list(mapping.items()):
+        if key in skip_keys:
+            continue
         if isinstance(value, str) and len(value) > max_chars:
             mapping[key] = _trim_str(value, max_chars)
 
 
-def _trim_nested_strings(obj: Any, max_chars: int) -> None:
+def _trim_nested_strings(
+    obj: Any,
+    max_chars: int,
+    *,
+    skip_keys: frozenset[str] = _PRESERVED_PATH_KEYS,
+) -> None:
     if isinstance(obj, dict):
         for key, value in list(obj.items()):
+            if key in skip_keys:
+                continue
             if isinstance(value, str):
                 if len(value) > max_chars:
                     obj[key] = _trim_str(value, max_chars)
             elif isinstance(value, (dict, list)):
-                _trim_nested_strings(value, max_chars)
+                _trim_nested_strings(value, max_chars, skip_keys=skip_keys)
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
             if isinstance(item, str):
                 if len(item) > max_chars:
                     obj[idx] = _trim_str(item, max_chars)
             elif isinstance(item, (dict, list)):
-                _trim_nested_strings(item, max_chars)
+                _trim_nested_strings(item, max_chars, skip_keys=skip_keys)
 
 
 def _fit_checkpoint_payload(payload: dict[str, Any], max_tokens: int) -> dict[str, Any]:
@@ -243,7 +267,7 @@ def _fit_checkpoint_payload(payload: dict[str, Any], max_tokens: int) -> dict[st
             if _payload_fits(fitted, max_tokens):
                 return fitted
 
-    for cap in (240, 120, 60, 32):
+    for cap in (240, 120):
         if isinstance(goal, dict):
             _trim_nested_strings(goal, cap)
             if _payload_fits(fitted, max_tokens):
@@ -264,6 +288,10 @@ def _fit_checkpoint_payload(payload: dict[str, Any], max_tokens: int) -> dict[st
             return fitted
 
     if isinstance(continuity, dict):
+        for cap in (60, 32):
+            _trim_nested_strings(continuity, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
         by_size = sorted(
             continuity.keys(),
             key=lambda k: len(_canonical_json(continuity[k])),
@@ -292,10 +320,14 @@ def _fit_checkpoint_payload(payload: dict[str, Any], max_tokens: int) -> dict[st
             if _payload_fits(fitted, max_tokens):
                 return fitted
 
+        for cap in (60, 32):
+            _trim_nested_strings(goal, cap)
+            if _payload_fits(fitted, max_tokens):
+                return fitted
+
         protected_present = sorted(
             (k for k in goal.keys() if k in _PROTECTED_GOAL_KEYS),
-            key=lambda k: len(_canonical_json(goal[k])),
-            reverse=True,
+            key=lambda k: (k in _PRESERVED_PATH_KEYS, -len(_canonical_json(goal[k]))),
         )
         for key in protected_present:
             value = goal[key]
