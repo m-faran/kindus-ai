@@ -35,6 +35,7 @@ from kindus_agent.tools.manim_tools import (
     _handle_get_layout_skeleton,
     _handle_validate_scene_code,
 )
+from kindus_agent.tools.media_tools import InspectKeyframesVqaArgs
 from kindus_agent.memory.episodic import (
     EpisodeRecord,
     RecallEpisodesResult,
@@ -2438,6 +2439,561 @@ def test_build_bootstrap_message_direct_ledger_and_empty_facts_contract() -> Non
     assert no_facts_slot1.startswith("[SCENE_TASK]\n\n")
     no_facts_payload = json.loads(no_facts_slot1.split("\n\n", 1)[1])
     assert len(no_facts_payload["beats"]) == 4
+
+
+def _register_vqa_stub_render(
+    registry: ToolRegistry,
+    outcomes: list[dict[str, Any]],
+) -> None:
+    remaining = list(outcomes)
+
+    def _stub_render(args: RenderSceneGuardedArgs, sb: RunSandbox) -> ToolObservation:
+        outcome = remaining.pop(0)
+        mp4_ref = sb.write_artifact(
+            "video_mp4",
+            f"{args.scene_label}.mp4",
+            b"\x00\x00\x00\x18ftypmp42stub",
+            summary=f"Stub MP4 for {args.scene_label}",
+        )
+        prism_counts = dict(outcome.get("prism_counts", {"overlap": 0, "total": 0}))
+        violations = list(outcome.get("violations", []))
+        payload: dict[str, Any] = {
+            "exit_code": 0,
+            "scene_label": args.scene_label,
+            "video_path": mp4_ref.path,
+            "duration_seconds": outcome.get("duration_seconds", 6.0),
+            "prism_counts": prism_counts,
+            "violations": violations,
+            "violation_count": len(violations),
+            "hold_intervals": [[1.0, 2.0]],
+        }
+        if "vqa" in outcome:
+            payload["vqa"] = outcome["vqa"]
+        return ToolObservation(
+            call_id="",
+            tool_name="render_scene_guarded",
+            ok=True,
+            summary="Rendered scene.",
+            payload=payload,
+            artifacts=[mp4_ref],
+        )
+
+    registry.register(
+        name="render_scene_guarded",
+        description="Render scene.",
+        args_model=RenderSceneGuardedArgs,
+        handler=_stub_render,
+    )
+
+
+def test_vqa_outage_with_skipped_reason_at_zero_prism_allows_finish_and_no_tool_exit(
+    tmp_path: Path,
+) -> None:
+    outage_reason = "Visual QA transport error: 503 Service Unavailable"
+
+    sandbox_finish = RunSandbox("fix04_outage_finish", base_dir=tmp_path)
+    registry_finish = ToolRegistry(sandbox_finish)
+    _register_vqa_stub_render(
+        registry_finish,
+        [
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": None,
+                    "issues": [],
+                    "suggested_fix": "",
+                    "skipped_reason": outage_reason,
+                },
+            }
+        ],
+    )
+    scripted_finish = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "o1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "o2",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Clean 0-PRISM scene completed during VQA 503 outage.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop_finish = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted_finish),
+        registry=registry_finish,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix04_outage_finish",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop_finish.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.scene_summary.status == "completed"
+    assert result.state.step_count == 2
+    assert result.trace["frontier_calls_used"] == 0
+    assert result.scene_summary.vqa_passed is None
+    assert result.trace["vqa_skipped_reason"] == outage_reason
+    assert not any(r.failure_kind == "vqa_visual" for r in result.state.active_reflexions)
+    assert result.trace_artifact is not None
+    persisted = json.loads(
+        sandbox_finish.resolve_path(result.trace_artifact.path).read_text(encoding="utf-8")
+    )
+    assert persisted["vqa_skipped_reason"] == outage_reason
+
+    sandbox_notool = RunSandbox("fix04_outage_notool", base_dir=tmp_path)
+    registry_notool = ToolRegistry(sandbox_notool)
+    _register_vqa_stub_render(
+        registry_notool,
+        [
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": None,
+                    "issues": [],
+                    "suggested_fix": "",
+                    "skipped_reason": outage_reason,
+                },
+            }
+        ],
+    )
+    scripted_notool = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "nt1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                content="Scene rendered cleanly; Visual QA was unavailable.",
+                tool_calls=[],
+            ),
+        ]
+    )
+    loop_notool = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted_notool),
+        registry=registry_notool,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    result_notool = loop_notool.run(
+        goal.model_copy(update={"run_id": "fix04_outage_notool"}),
+        budget=AgentBudget(max_steps=8),
+    )
+
+    assert result_notool.state.phase == "COMPLETED"
+    assert result_notool.state.step_count == 2
+    assert result_notool.trace["frontier_calls_used"] == 0
+    assert result_notool.trace["vqa_skipped_reason"] == outage_reason
+
+    sandbox_standalone = RunSandbox("fix04_outage_standalone", base_dir=tmp_path)
+    registry_standalone = ToolRegistry(sandbox_standalone)
+    _register_vqa_stub_render(
+        registry_standalone,
+        [{"prism_counts": {"overlap": 0, "total": 0}}],
+    )
+
+    def _stub_vqa_outage(
+        args: InspectKeyframesVqaArgs,
+        sb: RunSandbox,
+    ) -> ToolObservation:
+        _ = (args, sb)
+        return ToolObservation(
+            call_id="",
+            tool_name="inspect_keyframes_vqa",
+            ok=True,
+            summary="Visual QA skipped: timeout",
+            payload={
+                "passed": None,
+                "issues": [],
+                "suggested_fix": "",
+                "contact_sheet_path": None,
+                "skipped_reason": "Visual QA transport error: request timed out",
+            },
+        )
+
+    registry_standalone.register(
+        name="inspect_keyframes_vqa",
+        description="Inspect keyframes VQA.",
+        args_model=InspectKeyframesVqaArgs,
+        handler=_stub_vqa_outage,
+    )
+    scripted_standalone = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "sa1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "sa2",
+                        "inspect_keyframes_vqa",
+                        {"video_path": "artifacts/scene_01.mp4", "topic": "Hooke's law"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "sa3",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Completed after standalone VQA timeout outage.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop_standalone = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted_standalone),
+        registry=registry_standalone,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    result_standalone = loop_standalone.run(
+        goal.model_copy(update={"run_id": "fix04_outage_standalone"}),
+        budget=AgentBudget(max_steps=8),
+    )
+
+    assert result_standalone.state.phase == "COMPLETED"
+    assert result_standalone.state.step_count == 3
+    assert result_standalone.trace["frontier_calls_used"] == 0
+    assert (
+        result_standalone.trace["vqa_skipped_reason"]
+        == "Visual QA transport error: request timed out"
+    )
+
+
+def test_vqa_outage_with_skipped_reason_still_blocks_when_prism_nonzero(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix04_outage_prism_nonzero", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_vqa_stub_render(
+        registry,
+        [
+            {
+                "prism_counts": {"overlap": 1, "total": 1},
+                "violations": ["Title overlaps equation box"],
+                "vqa": {
+                    "passed": None,
+                    "issues": [],
+                    "suggested_fix": "",
+                    "skipped_reason": "Visual QA transport error: 503 Service Unavailable",
+                },
+            },
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": True,
+                    "issues": [],
+                    "suggested_fix": "",
+                },
+            },
+        ],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "p1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "p2",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Attempted finish with PRISM=1 despite VQA outage.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "p3",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "p4",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Completed after fixing PRISM violation and VQA pass.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix04_outage_prism_nonzero",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.state.step_count == 4
+    assert result.scene_summary.prism_counts["total"] == 0
+    assert result.scene_summary.vqa_passed is True
+    assert result.trace["vqa_skipped_reason"] is None
+    assert any(r.failure_kind == "vqa_visual" for r in result.state.active_reflexions)
+
+
+def test_vqa_failed_at_zero_prism_still_blocks_finish_scene(tmp_path: Path) -> None:
+    sandbox = RunSandbox("fix04_vqa_false_blocks", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_vqa_stub_render(
+        registry,
+        [
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": False,
+                    "issues": ["Caption clipped at bottom edge"],
+                    "suggested_fix": "Shorten caption text",
+                    "skipped_reason": "should be ignored when passed is False",
+                },
+            },
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": True,
+                    "issues": [],
+                    "suggested_fix": "",
+                },
+            },
+        ],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "f1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "f2",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Premature finish while VQA returned passed=False.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "f3",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "f4",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Finalized after fixing VQA issue.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix04_vqa_false_blocks",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.state.step_count == 4
+    assert result.scene_summary.vqa_passed is True
+    assert result.trace["vqa_skipped_reason"] is None
+    assert any(
+        r.failure_kind == "vqa_visual" and "Caption clipped" in r.root_cause
+        for r in result.state.active_reflexions
+    )
+
+
+def test_fresh_render_without_vqa_key_resets_prior_vqa_skipped_reason(
+    tmp_path: Path,
+) -> None:
+    sandbox = RunSandbox("fix04_vqa_reset", base_dir=tmp_path)
+    registry = ToolRegistry(sandbox)
+    _register_vqa_stub_render(
+        registry,
+        [
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": None,
+                    "issues": [],
+                    "suggested_fix": "",
+                    "skipped_reason": "Visual QA transport error: 503 Service Unavailable",
+                },
+            },
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+            },
+            {
+                "prism_counts": {"overlap": 0, "total": 0},
+                "vqa": {
+                    "passed": True,
+                    "issues": [],
+                    "suggested_fix": "",
+                },
+            },
+        ],
+    )
+    scripted = _ScriptedOpenAIClient(
+        [
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "r1",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "r2",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "r3",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Attempted finish after fresh render without VQA key.",
+                        },
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "r4",
+                        "render_scene_guarded",
+                        {"code": _clean_manim_script(), "scene_label": "scene_01"},
+                    )
+                ]
+            ),
+            _fake_completion(
+                tool_calls=[
+                    _tool_call(
+                        "r5",
+                        "finish_scene",
+                        {
+                            "video_path": "artifacts/scene_01.mp4",
+                            "summary": "Completed after verified render.",
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    loop = AgentLoop(
+        llm_client=AgentLLMClient(_make_llm_config(), client=scripted),
+        registry=registry,
+        enable_vqa=True,
+        persist_episode=False,
+    )
+    goal = AgentGoal(
+        run_id="fix04_vqa_reset",
+        topic="Hooke's law",
+        subject="physics",
+        scene_number=1,
+        visual_archetype="geometric_diagram",
+    )
+    result = loop.run(goal, budget=AgentBudget(max_steps=8))
+
+    assert result.state.phase == "COMPLETED"
+    assert result.state.step_count == 5
+    assert result.scene_summary.vqa_passed is True
+    assert result.trace["vqa_skipped_reason"] is None
+    assert any(r.failure_kind == "vqa_visual" for r in result.state.active_reflexions)
+
 
 
 

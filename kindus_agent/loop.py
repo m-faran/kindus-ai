@@ -1078,6 +1078,7 @@ class AgentLoop:
         latest_muxed_artifact: ArtifactRef | None = None
         latest_vqa_passed: bool | None = None
         latest_vqa_issues: list[str] = []
+        latest_vqa_skipped_reason: str | None = None
         seen_reflexions: set[tuple[str, str]] = set()
         seen_artifact_ids: set[str] = set()
         seen_facts: set[str] = set(initial_facts)
@@ -1094,6 +1095,24 @@ class AgentLoop:
             if expected_audio_s is None or render is None or render.duration_seconds is None:
                 return True
             return render.duration_seconds >= expected_audio_s * 0.72
+
+        def _extract_skipped_reason(
+            vqa_payload: dict[str, Any],
+            passed: bool | None,
+        ) -> str | None:
+            if passed is not None:
+                return None
+            raw = vqa_payload.get("skipped_reason")
+            cleaned = raw.strip() if isinstance(raw, str) else ""
+            return cleaned or None
+
+        def _is_vqa_outage_bypass() -> bool:
+            return (
+                best_render is not None
+                and best_render.prism_total == 0
+                and latest_vqa_passed is None
+                and bool(latest_vqa_skipped_reason)
+            )
 
         def _transition(cur_state: AgentRunState, event: LoopEvent) -> AgentRunState:
             prev = cur_state.phase
@@ -1221,7 +1240,11 @@ class AgentLoop:
 
             if not turn.tool_calls:
                 tts_ready = (not self.enable_tts) or (latest_muxed_artifact is not None)
-                vqa_ready = (not self.enable_vqa) or (latest_vqa_passed is True)
+                vqa_ready = (
+                    (not self.enable_vqa)
+                    or (latest_vqa_passed is True)
+                    or _is_vqa_outage_bypass()
+                )
                 timing_ready = _is_timing_ok(best_render)
                 if (
                     best_render is not None
@@ -1408,17 +1431,21 @@ class AgentLoop:
                                 if isinstance(issues_raw, list)
                                 else []
                             )
+                            latest_vqa_skipped_reason = _extract_skipped_reason(
+                                inline_vqa, latest_vqa_passed
+                            )
                             sheet_art = next(
                                 (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
                                 None,
                             )
                             if sheet_art is not None:
                                 final_contact_sheet_artifact = sheet_art
-                            if latest_vqa_passed is True:
+                            if latest_vqa_passed is True or _is_vqa_outage_bypass():
                                 _remove_open_work("Verify steady keyframes")
                         else:
                             latest_vqa_passed = None
                             latest_vqa_issues = []
+                            latest_vqa_skipped_reason = None
 
                 elif tc.name == "synthesize_audio" and obs.ok:
                     audio_art = next(
@@ -1456,13 +1483,16 @@ class AgentLoop:
                         if isinstance(issues_raw, list)
                         else []
                     )
+                    latest_vqa_skipped_reason = _extract_skipped_reason(
+                        obs.payload, latest_vqa_passed
+                    )
                     sheet_art = next(
                         (a for a in obs.artifacts if a.kind == "contact_sheet_png"),
                         None,
                     )
                     if sheet_art is not None:
                         final_contact_sheet_artifact = sheet_art
-                    if latest_vqa_passed is True:
+                    if latest_vqa_passed is True or _is_vqa_outage_bypass():
                         _remove_open_work("Verify steady keyframes")
 
                 elif tc.name == "finish_scene" and obs.ok:
@@ -1501,7 +1531,7 @@ class AgentLoop:
             premature_vqa_finish = (
                 finish_succeeded
                 and self.enable_vqa
-                and latest_vqa_passed is not True
+                and not (latest_vqa_passed is True or _is_vqa_outage_bypass())
                 and state.step_count < active_budget.max_steps
             )
             if premature_timing_finish or premature_vqa_finish:
@@ -1759,6 +1789,7 @@ class AgentLoop:
             "tool_calls_total": state.tool_calls_total,
             "wall_seconds": round(elapsed_total, 3),
             "episode_id": episode_id,
+            "vqa_skipped_reason": latest_vqa_skipped_reason,
             "beat_sync_metrics": beat_sync_metrics,
         }
 
